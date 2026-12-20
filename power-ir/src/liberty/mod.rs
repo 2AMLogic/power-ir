@@ -1,0 +1,1223 @@
+//! Liberty (`.lib`) reader for the power-related subset of a cell library.
+//!
+//! The reader walks the `library`, `cell` and `pin` groups of one library and
+//! lifts only `cell_leakage_power`, `leakage_power()`, `internal_power()` and
+//! pin `capacitance` into typed, SI-normalized structs. Every other group is
+//! skipped by balanced-brace matching and never interpreted, so timing, noise
+//! and power-intent data cannot disturb the power data. Each table keeps the
+//! axis identity declared by its template, so a later lookup can resolve the
+//! axis order without reading the library again.
+//!
+//! # Specification
+//!
+//! Behaviour follows the *Liberty User Guides and Reference Manual Suite,
+//! Version 2017.06* (Synopsys, Inc.), cited below as Vol. 1 or Reference
+//! Manual with their printed page numbers:
+//!
+//! - Statement forms and backslash line continuation: Vol. 1, ch. 1,
+//!   "Statements", pp. 1-3 to 1-5. An escaped `\"` inside a string: Reference
+//!   Manual, ch. 2, `function` attribute, p. 2-35.
+//! - Library units: Vol. 1, ch. 2, "Defining Units", pp. 2-9 to 2-11, and
+//!   Reference Manual, ch. 1: `time_unit` and `voltage_unit` (p. 1-17),
+//!   `capacitive_load_unit` (pp. 1-19 to 1-20) and `leakage_power_unit`
+//!   (p. 1-12).
+//! - Leakage power: Vol. 1, ch. 8, "Modeling for Leakage Power", pp. 8-4 to
+//!   8-9, and Reference Manual, ch. 2: `cell_leakage_power` (p. 2-6) and the
+//!   `leakage_power` group (p. 2-101).
+//! - Internal power tables: Vol. 1, ch. 8, pp. 8-13 to 8-41, and Reference
+//!   Manual: ch. 1, `power_lut_template` group (pp. 1-69 to 1-71) and
+//!   `lu_table_template` group (pp. 1-50 to 1-55); ch. 3, `internal_power`
+//!   group (pp. 3-70 to 3-77) and the `fall_power`, `power` and `rise_power`
+//!   groups (pp. 3-78 to 3-81).
+//!
+//! # Units
+//!
+//! A unit is declared as `<multiplier><SI prefix><symbol>`, for example
+//! `1ns`, `100mV`, `(1.0, pf)` or `nW`. The suite enumerates particular
+//! entries (`1ps`, `10ps`, `100ps`, `1ns` for time; `ff` and `pf` for
+//! capacitance; Table 8-2 of Vol. 1 for leakage power). The reader accepts any
+//! SI prefix with the matching symbol, which covers the enumerated entries and
+//! the bare prefixed forms such as `nW`. Anything else, including a unit of
+//! the wrong quantity or a zero scale, is [`Error::UnknownUnit`].
+//!
+//! | Quantity | Declaration | Scale when absent |
+//! |---|---|---|
+//! | time | `time_unit` | `1ns` |
+//! | voltage | `voltage_unit` | `1V` |
+//! | capacitance | `capacitive_load_unit (value, unit)` | none; [`Error::MissingUnit`] once capacitance or internal energy is read |
+//! | leakage power | `leakage_power_unit` | none; [`Error::MissingUnit`] once leakage is read |
+//! | internal energy | `capacitive_load_unit x voltage_unit^2` | see below |
+//!
+//! ## Internal energy
+//!
+//! The published text fixes the meaning of a table value but not its unit.
+//! Reference Manual, ch. 3, `rise_power` and `fall_power` groups (pp. 3-78 to
+//! 3-80): the `values` are the amount of energy the cell consumes internally
+//! per transition, converted to power by multiplying by the transitions per
+//! unit time, with `nindex_1 x nindex_2` numbers for a two-dimensional table
+//! and each quoted group forming a row. Vol. 1, ch. 14, p. 14-2 likewise calls
+//! them the internal energy data of the nonlinear power model. No clause of
+//! the suite names the unit of that energy, and `leakage_power_unit` is
+//! defined only for leakage-power values.
+//!
+//! The reader uses the convention
+//!
+//! `1 table unit = capacitive_load_unit x voltage_unit^2`
+//!
+//! which the available evidence supports:
+//!
+//! - The worked table of Vol. 1 (p. 8-40) holds a few units per transition
+//!   against loads up to 20.0, in the capacitance unit of the guide's
+//!   complete library examples, `pf` (pp. 2-11, 8-9): picojoules under this
+//!   rule. The product `leakage_power_unit x time_unit` would instead make
+//!   those values zeptojoules in the guide's `1pW`, `1ns` example library
+//!   (p. 8-9), which no cell dissipates in one transition.
+//! - `report_power` of OpenROAD 26Q3-1510-g6cb3f2b704, run as an external
+//!   black box, scaled the internal power of a cell whose scalar rise and
+//!   fall tables are 1.0 by `capacitive_load_unit` and by the square of
+//!   `voltage_unit`, and by neither `current_unit`, `time_unit`,
+//!   `leakage_power_unit` nor the supply voltage (measured 2026-12-20). For
+//!   one such cell at `1V` and `1pF`, `create_clock -period 1`,
+//!   `set_power_activity -global -activity 1.0 -duty 0.5` and
+//!   `report_power -instances {u1} -digits 12` printed
+//!   `1.000000047497e-03` W: one picojoule per nanosecond.
+//! - Two public libraries declare units under which the candidate rules
+//!   disagree: Nangate45 (`1mA`, `1ns`, `1ff`) and IHP SG13G2 (`1uA`,
+//!   `1ns`, `1pf`). Read with this rule, their rising tables hold 1.8 to 3.8
+//!   fJ for a Nangate45 AND2_X1 and 6.9 to 13.4 fJ for an SG13G2 a21o_1.
+//!   Under `voltage_unit x current_unit x time_unit` the Nangate45 energies
+//!   would be 1000 times larger, several picojoules, where the `C x V^2`
+//!   switching energy of its largest tabulated load is only 73 fJ (60.6 ff at
+//!   the 1.1 V supply), and the SG13G2 energies 1000 times smaller.
+//!
+//! For a consistent unit set the rule equals `voltage_unit x current_unit x
+//! time_unit`: at `1V`, `1mA`, `1ns`, `1pF` one unit is `1e-12 F x (1 V)^2 =
+//! 1e-12 J`, the supply energy `C x V^2` of a 1 pF load charged to 1 V.
+//! With `1V` and `1ff` it is `1e-15 J`; with `100mV` and `1pF`, `1e-14 J`.
+//! These cases are asserted in `tests/liberty_parse.rs`.
+//!
+//! # Tables
+//!
+//! A table names its template, the predefined `scalar` or a
+//! `lu_table_template`/`power_lut_template` group. `index_1` and `index_2`
+//! given in the table replace the template breakpoints for that table
+//! (Reference Manual, ch. 1, p. 1-70). Breakpoints must be non-negative and
+//! strictly increasing (Vol. 1, ch. 8, "Template Breakpoints", p. 8-17). The
+//! quoted `values` groups are concatenated in order and read row-major: the
+//! first `nindex_2` numbers belong to the first `index_1` breakpoint. Only the
+//! total count is checked, against the product of the index lengths. Values
+//! are stored in joules, axes in seconds or farads.
+//!
+//! Supported axis variables are `input_net_transition` and
+//! `total_output_net_capacitance` (the `lu_table_template` names) and
+//! `input_transition_time` (the `power_lut_template` name, Reference Manual,
+//! ch. 1, p. 1-69). Three-dimensional tables and any other variable are
+//! rejected, but only for templates a power table actually references.
+//!
+//! # Scope of interpretation
+//!
+//! Inside `leakage_power` and `internal_power` groups the reader interprets
+//! `when`, `value`, `related_pin` and `related_pg_pin` and rejects anything
+//! else, so mode-dependent or three-dimensional data is refused rather than
+//! misread. `internal_power` groups are accepted inside a `pin` group, as
+//! published, and directly inside a `cell` group, where common libraries place
+//! them. A negative or missing `cell_leakage_power` falls back to
+//! `default_cell_leakage_power` (Reference Manual, ch. 2, p. 2-6).
+
+mod parse;
+
+use std::fmt;
+
+use parse::{Attribute, Group, Statement, Token, Value};
+
+/// Maximum number of distinct skipped group names kept in
+/// [`Library::skipped_groups`].
+pub const MAX_SKIPPED_GROUPS: usize = 32;
+
+/// Physical quantity of a lookup-table axis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Quantity {
+    /// Seconds.
+    Time,
+    /// Farads.
+    Capacitance,
+}
+
+/// Axis variable of a lookup-table template.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Variable {
+    /// `input_net_transition`, the transition time at the related input pin.
+    InputNetTransition,
+    /// `input_transition_time`, the `power_lut_template` spelling of the same
+    /// quantity.
+    InputTransitionTime,
+    /// `total_output_net_capacitance`, the load on the output net.
+    TotalOutputNetCapacitance,
+}
+
+impl Variable {
+    /// The Liberty keyword for the variable, or `None` for any other name.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "input_net_transition" => Some(Self::InputNetTransition),
+            "input_transition_time" => Some(Self::InputTransitionTime),
+            "total_output_net_capacitance" => Some(Self::TotalOutputNetCapacitance),
+            _ => None,
+        }
+    }
+
+    /// The Liberty keyword for the variable.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::InputNetTransition => "input_net_transition",
+            Self::InputTransitionTime => "input_transition_time",
+            Self::TotalOutputNetCapacitance => "total_output_net_capacitance",
+        }
+    }
+
+    /// The quantity measured along the axis.
+    pub fn quantity(self) -> Quantity {
+        match self {
+            Self::InputNetTransition | Self::InputTransitionTime => Quantity::Time,
+            Self::TotalOutputNetCapacitance => Quantity::Capacitance,
+        }
+    }
+}
+
+/// SI scale of the units declared by a library.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Units {
+    /// Seconds per library time unit.
+    pub time_s: f64,
+    /// Volts per library voltage unit.
+    pub voltage_v: f64,
+    /// Farads per library capacitance unit; absent when undeclared.
+    pub capacitance_f: Option<f64>,
+    /// Watts per library leakage power unit; absent when undeclared.
+    pub leakage_power_w: Option<f64>,
+}
+
+impl Default for Units {
+    fn default() -> Self {
+        Self {
+            time_s: 1e-9,
+            voltage_v: 1.0,
+            capacitance_f: None,
+            leakage_power_w: None,
+        }
+    }
+}
+
+impl Units {
+    /// Joules per internal-power table unit, the product of the capacitance
+    /// scale and the square of the voltage scale; absent when
+    /// `capacitive_load_unit` is undeclared.
+    pub fn internal_energy_j(&self) -> Option<f64> {
+        self.capacitance_f
+            .map(|capacitance| capacitance * self.voltage_v * self.voltage_v)
+    }
+}
+
+/// One axis of a lookup table: its variable and its breakpoints in SI units.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Axis {
+    /// The quantity measured along the axis.
+    pub variable: Variable,
+    /// Strictly increasing breakpoints, in seconds or farads.
+    pub breakpoints: Vec<f64>,
+}
+
+/// A `lu_table_template` or `power_lut_template` referenced by a power table.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TableTemplate {
+    /// Template name.
+    pub name: String,
+    /// Declared axes in `variable_1`, `variable_2` order.
+    pub axes: Vec<Axis>,
+}
+
+/// A `rise_power` or `fall_power` table with SI axes and joule values.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PowerTable {
+    /// Name of the template the table names.
+    pub template: String,
+    /// Axes in `index_1`, `index_2` order; empty for the `scalar` template.
+    pub axes: Vec<Axis>,
+    /// Energy per transition in joules, row-major over the axes.
+    pub values: Vec<f64>,
+    ncols: usize,
+}
+
+impl PowerTable {
+    /// Number of rows: one for each `index_1` breakpoint, or for each value of
+    /// a one-dimensional table.
+    pub fn rows(&self) -> usize {
+        self.values.len() / self.ncols
+    }
+
+    /// Number of columns: one for each `index_2` breakpoint, or 1 for a scalar
+    /// or one-dimensional table.
+    pub fn cols(&self) -> usize {
+        self.ncols
+    }
+
+    /// Energy in joules at a row and column, or `None` outside the table.
+    pub fn get(&self, row: usize, col: usize) -> Option<f64> {
+        (row < self.rows() && col < self.ncols).then(|| self.values[row * self.ncols + col])
+    }
+
+    /// The axis measuring `variable`, or `None` when the table has none.
+    pub fn axis(&self, variable: Variable) -> Option<&Axis> {
+        self.axes.iter().find(|axis| axis.variable == variable)
+    }
+}
+
+/// State-dependent leakage power of a cell.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StateLeakage {
+    /// Liberty Boolean expression selecting the state; `None` for the
+    /// unconditional value.
+    pub when: Option<String>,
+    /// `related_pg_pin`, kept as an identity only; `None` when absent.
+    pub related_pg_pin: Option<String>,
+    /// Leakage power in watts.
+    pub power_w: f64,
+}
+
+/// Internal energy of one pin transition.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InternalPower {
+    /// Pin whose group contains the `internal_power` group; `None` for a
+    /// cell-level group.
+    pub pin: Option<String>,
+    /// Names in `related_pin`.
+    pub related_pins: Vec<String>,
+    /// Liberty Boolean expression selecting the state; `None` when absent.
+    pub when: Option<String>,
+    /// `related_pg_pin`, kept as an identity only; `None` when absent.
+    pub related_pg_pin: Option<String>,
+    /// Energy per rising output transition.
+    pub rise_power: PowerTable,
+    /// Energy per falling output transition.
+    pub fall_power: PowerTable,
+}
+
+/// A cell pin.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pin {
+    /// Pin name.
+    pub name: String,
+    /// Pin capacitance in farads; `None` when the pin declares none.
+    pub capacitance_f: Option<f64>,
+}
+
+/// A cell of the library.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cell {
+    /// Cell name.
+    pub name: String,
+    /// `cell_leakage_power` in watts, or the library default when the
+    /// attribute is missing or negative.
+    pub leakage_power_w: f64,
+    /// `leakage_power` groups in document order.
+    pub state_leakage: Vec<StateLeakage>,
+    /// `pin` groups in document order.
+    pub pins: Vec<Pin>,
+    /// `internal_power` groups in document order, pin-level and cell-level.
+    pub internal_power: Vec<InternalPower>,
+}
+
+impl Cell {
+    /// The pin with the given name.
+    pub fn pin(&self, name: &str) -> Option<&Pin> {
+        self.pins.iter().find(|pin| pin.name == name)
+    }
+}
+
+/// The power-related content of one Liberty library.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Library {
+    /// Library name.
+    pub name: String,
+    /// Declared units.
+    pub units: Units,
+    /// `nom_voltage` in volts.
+    pub nom_voltage_v: Option<f64>,
+    /// `default_cell_leakage_power` in watts, 0.0 when undeclared.
+    pub default_cell_leakage_power_w: f64,
+    /// Templates referenced by power tables, in first-reference order.
+    pub templates: Vec<TableTemplate>,
+    /// Cells in document order.
+    pub cells: Vec<Cell>,
+    /// Distinct names of skipped groups, at most [`MAX_SKIPPED_GROUPS`].
+    pub skipped_groups: Vec<String>,
+    /// Distinct skipped group names beyond [`MAX_SKIPPED_GROUPS`].
+    pub skipped_groups_omitted: usize,
+}
+
+impl Library {
+    /// Reads the power-related content of the first `library` group in a
+    /// Liberty source.
+    pub fn parse(src: &str) -> Result<Self, Error> {
+        let statements = parse::parse(src)?;
+        let root = statements.iter().find_map(|statement| match statement {
+            Statement::Group(group) if group.name == "library" => Some(group),
+            _ => None,
+        });
+        read_library(root.ok_or(Error::MissingLibrary { line: 1 })?)
+    }
+
+    /// The cell with the given name.
+    pub fn cell(&self, name: &str) -> Option<&Cell> {
+        self.cells.iter().find(|cell| cell.name == name)
+    }
+
+    /// The referenced template with the given name.
+    pub fn template(&self, name: &str) -> Option<&TableTemplate> {
+        self.templates.iter().find(|template| template.name == name)
+    }
+}
+
+/// A malformed or unsupported Liberty input. Every variant names the line
+/// where the problem was found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    /// A string literal is never closed.
+    UnterminatedString {
+        /// Line of the opening quote.
+        line: usize,
+    },
+    /// A `/*` comment is never closed.
+    UnterminatedComment {
+        /// Line of the opening `/*`.
+        line: usize,
+    },
+    /// A `(` or `{` is never closed.
+    UnterminatedGroup {
+        /// Line of the opening parenthesis or brace.
+        line: usize,
+    },
+    /// A statement is malformed or an attribute has the wrong shape.
+    UnexpectedToken {
+        /// Line of the offending token.
+        line: usize,
+        /// What the reader expected instead.
+        expected: &'static str,
+    },
+    /// The input holds no `library` group.
+    MissingLibrary {
+        /// Line where the group was expected.
+        line: usize,
+    },
+    /// A unit declaration does not name a unit of the expected quantity.
+    UnknownUnit {
+        /// Line of the declaration.
+        line: usize,
+        /// Declared text.
+        text: String,
+    },
+    /// A quantity is read but its unit is not declared.
+    MissingUnit {
+        /// Line where the quantity is read.
+        line: usize,
+        /// Name of the missing unit attribute.
+        unit: &'static str,
+    },
+    /// A number does not parse.
+    InvalidNumber {
+        /// Line of the number.
+        line: usize,
+        /// Offending text.
+        text: String,
+    },
+    /// A number is `nan` or infinite.
+    NonFiniteValue {
+        /// Line of the number.
+        line: usize,
+        /// Offending text.
+        text: String,
+    },
+    /// A referenced template declares an axis variable the reader supports
+    /// neither.
+    UnknownAxisVariable {
+        /// Line of the `variable_n` attribute.
+        line: usize,
+        /// Declared variable name.
+        variable: String,
+    },
+    /// A referenced table or template has more than two axes.
+    UnsupportedTableDimension {
+        /// Line of the third variable or index.
+        line: usize,
+        /// Number of axes declared.
+        dimensions: usize,
+    },
+    /// A table names a template the library does not define.
+    UnknownTemplate {
+        /// Line of the table.
+        line: usize,
+        /// Template name.
+        name: String,
+    },
+    /// A table group names no template.
+    MissingTemplateName {
+        /// Line of the table group.
+        line: usize,
+    },
+    /// A group lacks an attribute the reader requires.
+    MissingAttribute {
+        /// Line of the group.
+        line: usize,
+        /// Name of the missing attribute.
+        attribute: &'static str,
+    },
+    /// An interpreted power group holds an attribute the reader does not
+    /// support.
+    UnsupportedAttribute {
+        /// Line of the attribute.
+        line: usize,
+        /// Attribute name.
+        attribute: String,
+    },
+    /// An interpreted power group holds a group the reader does not support.
+    UnsupportedGroup {
+        /// Line of the group.
+        line: usize,
+        /// Group name.
+        group: String,
+    },
+    /// The number of table values differs from the product of the index
+    /// lengths.
+    TableShapeMismatch {
+        /// Line of the table group.
+        line: usize,
+        /// Required number of values.
+        expected: usize,
+        /// Number of values found.
+        found: usize,
+    },
+    /// Axis breakpoints are negative or not strictly increasing.
+    InvalidAxis {
+        /// Line of the index attribute.
+        line: usize,
+        /// Variable name of the axis.
+        variable: String,
+    },
+}
+
+impl Error {
+    /// Line of the input where the error was found.
+    pub fn line(&self) -> usize {
+        match self {
+            Self::UnterminatedString { line }
+            | Self::UnterminatedComment { line }
+            | Self::UnterminatedGroup { line }
+            | Self::UnexpectedToken { line, .. }
+            | Self::MissingLibrary { line }
+            | Self::UnknownUnit { line, .. }
+            | Self::MissingUnit { line, .. }
+            | Self::InvalidNumber { line, .. }
+            | Self::NonFiniteValue { line, .. }
+            | Self::UnknownAxisVariable { line, .. }
+            | Self::UnsupportedTableDimension { line, .. }
+            | Self::UnknownTemplate { line, .. }
+            | Self::MissingTemplateName { line }
+            | Self::MissingAttribute { line, .. }
+            | Self::UnsupportedAttribute { line, .. }
+            | Self::UnsupportedGroup { line, .. }
+            | Self::TableShapeMismatch { line, .. }
+            | Self::InvalidAxis { line, .. } => *line,
+        }
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnterminatedString { line } => {
+                write!(f, "unterminated string literal at line {line}")
+            }
+            Self::UnterminatedComment { line } => write!(f, "unterminated comment at line {line}"),
+            Self::UnterminatedGroup { line } => {
+                write!(
+                    f,
+                    "group or argument list opened at line {line} is never closed"
+                )
+            }
+            Self::UnexpectedToken { line, expected } => {
+                write!(f, "expected {expected} at line {line}")
+            }
+            Self::MissingLibrary { line } => write!(f, "no library group at line {line}"),
+            Self::UnknownUnit { line, text } => {
+                write!(f, "unknown unit {text:?} at line {line}")
+            }
+            Self::MissingUnit { line, unit } => {
+                write!(f, "missing {unit} for a value read at line {line}")
+            }
+            Self::InvalidNumber { line, text } => {
+                write!(f, "invalid number {text:?} at line {line}")
+            }
+            Self::NonFiniteValue { line, text } => {
+                write!(f, "non-finite number {text:?} at line {line}")
+            }
+            Self::UnknownAxisVariable { line, variable } => {
+                write!(f, "unsupported axis variable {variable:?} at line {line}")
+            }
+            Self::UnsupportedTableDimension { line, dimensions } => {
+                write!(
+                    f,
+                    "{dimensions}-dimensional table at line {line} is not supported"
+                )
+            }
+            Self::UnknownTemplate { line, name } => {
+                write!(f, "unknown template {name:?} at line {line}")
+            }
+            Self::MissingTemplateName { line } => {
+                write!(f, "table at line {line} names no template")
+            }
+            Self::MissingAttribute { line, attribute } => {
+                write!(f, "missing {attribute} in the group at line {line}")
+            }
+            Self::UnsupportedAttribute { line, attribute } => {
+                write!(f, "unsupported attribute {attribute:?} at line {line}")
+            }
+            Self::UnsupportedGroup { line, group } => {
+                write!(f, "unsupported group {group:?} at line {line}")
+            }
+            Self::TableShapeMismatch {
+                line,
+                expected,
+                found,
+            } => {
+                write!(
+                    f,
+                    "table at line {line} holds {found} values where the index lengths require {expected}"
+                )
+            }
+            Self::InvalidAxis { line, variable } => {
+                write!(
+                    f,
+                    "axis {variable:?} at line {line} must be non-negative and strictly increasing"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+struct Reader<'a> {
+    units: Units,
+    default_leakage_w: f64,
+    templates: Vec<&'a Group>,
+    resolved: Vec<TableTemplate>,
+    skipped_groups: Vec<String>,
+    skipped_groups_omitted: usize,
+}
+
+fn read_library(group: &Group) -> Result<Library, Error> {
+    let units = read_units(group)?;
+    let mut reader = Reader {
+        units,
+        default_leakage_w: 0.0,
+        templates: group
+            .body
+            .iter()
+            .filter_map(|statement| match statement {
+                Statement::Group(template)
+                    if matches!(
+                        template.name.as_str(),
+                        "lu_table_template" | "power_lut_template"
+                    ) =>
+                {
+                    Some(template)
+                }
+                _ => None,
+            })
+            .collect(),
+        resolved: Vec::new(),
+        skipped_groups: Vec::new(),
+        skipped_groups_omitted: 0,
+    };
+    if let Some(attribute) = group.attribute("default_cell_leakage_power") {
+        reader.default_leakage_w =
+            single_number(attribute)? * leakage_scale(&units, attribute.line)?;
+    }
+    let nom_voltage_v = group
+        .attribute("nom_voltage")
+        .map(|attribute| single_number(attribute).map(|volts| volts * units.voltage_v))
+        .transpose()?;
+    let mut cells = Vec::new();
+    for statement in &group.body {
+        if let Statement::Group(sub) = statement {
+            match sub.name.as_str() {
+                "cell" => cells.push(read_cell(sub, &mut reader)?),
+                "lu_table_template" | "power_lut_template" => {}
+                _ => reader.skip(&sub.name),
+            }
+        }
+    }
+    Ok(Library {
+        name: group_name(group)?.to_owned(),
+        units,
+        nom_voltage_v,
+        default_cell_leakage_power_w: reader.default_leakage_w,
+        templates: reader.resolved,
+        cells,
+        skipped_groups: reader.skipped_groups,
+        skipped_groups_omitted: reader.skipped_groups_omitted,
+    })
+}
+
+fn read_units(group: &Group) -> Result<Units, Error> {
+    let mut units = Units::default();
+    if let Some(attribute) = group.attribute("time_unit") {
+        units.time_s = unit(attribute, "s")?;
+    }
+    if let Some(attribute) = group.attribute("voltage_unit") {
+        units.voltage_v = unit(attribute, "V")?;
+    }
+    units.capacitance_f = unit_attribute(group, "capacitive_load_unit", "F")?;
+    units.leakage_power_w = unit_attribute(group, "leakage_power_unit", "W")?;
+    Ok(units)
+}
+
+fn read_cell(group: &Group, reader: &mut Reader) -> Result<Cell, Error> {
+    let mut cell = Cell {
+        name: group_name(group)?.to_owned(),
+        leakage_power_w: reader.default_leakage_w,
+        state_leakage: Vec::new(),
+        pins: Vec::new(),
+        internal_power: Vec::new(),
+    };
+    for statement in &group.body {
+        match statement {
+            Statement::Attribute(attribute) if attribute.name == "cell_leakage_power" => {
+                let watts = single_number(attribute)?;
+                if watts >= 0.0 {
+                    cell.leakage_power_w = watts * leakage_scale(&reader.units, attribute.line)?;
+                }
+            }
+            Statement::Group(sub) => match sub.name.as_str() {
+                "leakage_power" => cell
+                    .state_leakage
+                    .push(read_leakage_power(sub, &reader.units)?),
+                "internal_power" => cell
+                    .internal_power
+                    .push(read_internal_power(sub, None, reader)?),
+                "pin" => read_pin(sub, &mut cell, reader)?,
+                _ => reader.skip(&sub.name),
+            },
+            Statement::Attribute(_) => {}
+        }
+    }
+    Ok(cell)
+}
+
+fn read_pin(group: &Group, cell: &mut Cell, reader: &mut Reader) -> Result<(), Error> {
+    let name = group_name(group)?;
+    let mut pin = Pin {
+        name: name.to_owned(),
+        capacitance_f: None,
+    };
+    for statement in &group.body {
+        match statement {
+            Statement::Attribute(attribute) if attribute.name == "capacitance" => {
+                pin.capacitance_f =
+                    Some(single_number(attribute)? * reader.capacitance_scale(attribute.line)?);
+            }
+            Statement::Group(sub) => match sub.name.as_str() {
+                "internal_power" => {
+                    cell.internal_power
+                        .push(read_internal_power(sub, Some(name), reader)?)
+                }
+                _ => reader.skip(&sub.name),
+            },
+            Statement::Attribute(_) => {}
+        }
+    }
+    cell.pins.push(pin);
+    Ok(())
+}
+
+fn read_leakage_power(group: &Group, units: &Units) -> Result<StateLeakage, Error> {
+    let mut when = None;
+    let mut related_pg_pin = None;
+    let mut watts = None;
+    for statement in &group.body {
+        match statement {
+            Statement::Attribute(attribute) => match attribute.name.as_str() {
+                "when" => {
+                    when = Some(string_attribute(attribute, "a Boolean expression")?.to_owned())
+                }
+                "related_pg_pin" => {
+                    related_pg_pin = Some(string_attribute(attribute, "a pin name")?.to_owned())
+                }
+                "value" => {
+                    watts = Some(single_number(attribute)? * leakage_scale(units, attribute.line)?)
+                }
+                other => {
+                    return Err(Error::UnsupportedAttribute {
+                        line: attribute.line,
+                        attribute: other.to_owned(),
+                    })
+                }
+            },
+            Statement::Group(sub) => {
+                return Err(Error::UnsupportedGroup {
+                    line: sub.line,
+                    group: sub.name.clone(),
+                })
+            }
+        }
+    }
+    Ok(StateLeakage {
+        when,
+        related_pg_pin,
+        power_w: watts.ok_or(Error::MissingAttribute {
+            line: group.line,
+            attribute: "value",
+        })?,
+    })
+}
+
+fn read_internal_power(
+    group: &Group,
+    pin: Option<&str>,
+    reader: &mut Reader,
+) -> Result<InternalPower, Error> {
+    let mut related_pins = Vec::new();
+    let mut when = None;
+    let mut related_pg_pin = None;
+    let mut rise_power = None;
+    let mut fall_power = None;
+    for statement in &group.body {
+        match statement {
+            Statement::Attribute(attribute) => match attribute.name.as_str() {
+                "related_pin" => {
+                    related_pins = string_attribute(attribute, "a pin name list")?
+                        .split_whitespace()
+                        .map(str::to_owned)
+                        .collect()
+                }
+                "when" => {
+                    when = Some(string_attribute(attribute, "a Boolean expression")?.to_owned())
+                }
+                "related_pg_pin" => {
+                    related_pg_pin = Some(string_attribute(attribute, "a pin name")?.to_owned())
+                }
+                other => {
+                    return Err(Error::UnsupportedAttribute {
+                        line: attribute.line,
+                        attribute: other.to_owned(),
+                    })
+                }
+            },
+            Statement::Group(sub) => match sub.name.as_str() {
+                "rise_power" => rise_power = Some(reader.read_power_table(sub)?),
+                "fall_power" => fall_power = Some(reader.read_power_table(sub)?),
+                other => {
+                    return Err(Error::UnsupportedGroup {
+                        line: sub.line,
+                        group: other.to_owned(),
+                    })
+                }
+            },
+        }
+    }
+    Ok(InternalPower {
+        pin: pin.map(str::to_owned),
+        related_pins,
+        when,
+        related_pg_pin,
+        rise_power: rise_power.ok_or(Error::MissingAttribute {
+            line: group.line,
+            attribute: "rise_power",
+        })?,
+        fall_power: fall_power.ok_or(Error::MissingAttribute {
+            line: group.line,
+            attribute: "fall_power",
+        })?,
+    })
+}
+
+impl Reader<'_> {
+    fn read_power_table(&mut self, group: &Group) -> Result<PowerTable, Error> {
+        let (template, template_line) = match group.args.as_slice() {
+            [] => return Err(Error::MissingTemplateName { line: group.line }),
+            [value] => (
+                string_value(value, "a template name")?.to_owned(),
+                value.line,
+            ),
+            _ => {
+                return Err(Error::UnexpectedToken {
+                    line: group.line,
+                    expected: "one template name",
+                })
+            }
+        };
+        let mut index: [Option<(usize, Vec<f64>)>; 2] = [None, None];
+        let mut values = None;
+        for statement in &group.body {
+            match statement {
+                Statement::Attribute(attribute) => match attribute.name.as_str() {
+                    "index_1" => index[0] = Some((attribute.line, number_list(attribute)?)),
+                    "index_2" => index[1] = Some((attribute.line, number_list(attribute)?)),
+                    "index_3" => {
+                        return Err(Error::UnsupportedTableDimension {
+                            line: attribute.line,
+                            dimensions: 3,
+                        })
+                    }
+                    "values" => values = Some(number_list(attribute)?),
+                    other => {
+                        return Err(Error::UnsupportedAttribute {
+                            line: attribute.line,
+                            attribute: other.to_owned(),
+                        })
+                    }
+                },
+                Statement::Group(sub) => {
+                    return Err(Error::UnsupportedGroup {
+                        line: sub.line,
+                        group: sub.name.clone(),
+                    })
+                }
+            }
+        }
+        let values = values.ok_or(Error::MissingAttribute {
+            line: group.line,
+            attribute: "values",
+        })?;
+        let joules = self.units.internal_energy_j().ok_or(Error::MissingUnit {
+            line: group.line,
+            unit: "capacitive_load_unit",
+        })?;
+        let values: Vec<f64> = values.into_iter().map(|value| value * joules).collect();
+        if template == "scalar" {
+            check_shape(values.len(), 1, group.line)?;
+            return Ok(PowerTable {
+                template,
+                axes: Vec::new(),
+                values,
+                ncols: 1,
+            });
+        }
+        let table_template = self.resolve_template(&template, template_line)?;
+        let mut axes = Vec::with_capacity(table_template.axes.len());
+        let mut expected = 1;
+        for (position, template_axis) in table_template.axes.iter().enumerate() {
+            let breakpoints = match index[position].take() {
+                Some((line, raw)) => self.scale_axis(template_axis.variable, raw, line)?,
+                None => template_axis.breakpoints.clone(),
+            };
+            expected *= breakpoints.len();
+            axes.push(Axis {
+                variable: template_axis.variable,
+                breakpoints,
+            });
+        }
+        if let Some((line, _)) = index.into_iter().flatten().next() {
+            return Err(Error::UnsupportedAttribute {
+                line,
+                attribute: "index_2".to_owned(),
+            });
+        }
+        check_shape(values.len(), expected, group.line)?;
+        let ncols = match axes.as_slice() {
+            [_, second] => second.breakpoints.len(),
+            _ => 1,
+        };
+        Ok(PowerTable {
+            ncols,
+            template,
+            axes,
+            values,
+        })
+    }
+
+    fn resolve_template(&mut self, name: &str, line: usize) -> Result<TableTemplate, Error> {
+        if let Some(found) = self.resolved.iter().find(|t| t.name == name) {
+            return Ok(found.clone());
+        }
+        let group = self
+            .templates
+            .iter()
+            .copied()
+            .find(|group| group_name(group).is_ok_and(|found| found == name))
+            .ok_or_else(|| Error::UnknownTemplate {
+                line,
+                name: name.to_owned(),
+            })?;
+        let template = self.read_template(group)?;
+        self.resolved.push(template.clone());
+        Ok(template)
+    }
+
+    fn read_template(&self, group: &Group) -> Result<TableTemplate, Error> {
+        if let Some(attribute) = group.attribute("variable_3") {
+            return Err(Error::UnsupportedTableDimension {
+                line: attribute.line,
+                dimensions: 3,
+            });
+        }
+        let mut axes = Vec::new();
+        for position in 1..=2 {
+            let variable = group
+                .attribute(&format!("variable_{position}"))
+                .map(axis_variable)
+                .transpose()?;
+            let index = group.attribute(&format!("index_{position}"));
+            match (variable, index) {
+                (None, None) => break,
+                (Some(variable), Some(index)) => axes.push(Axis {
+                    variable,
+                    breakpoints: self.scale_axis(variable, number_list(index)?, index.line)?,
+                }),
+                (None, Some(_)) => {
+                    return Err(Error::MissingAttribute {
+                        line: group.line,
+                        attribute: if position == 1 {
+                            "variable_1"
+                        } else {
+                            "variable_2"
+                        },
+                    })
+                }
+                (Some(_), None) => {
+                    return Err(Error::MissingAttribute {
+                        line: group.line,
+                        attribute: if position == 1 { "index_1" } else { "index_2" },
+                    })
+                }
+            }
+        }
+        Ok(TableTemplate {
+            name: group_name(group)?.to_owned(),
+            axes,
+        })
+    }
+
+    fn scale_axis(
+        &self,
+        variable: Variable,
+        raw: Vec<f64>,
+        line: usize,
+    ) -> Result<Vec<f64>, Error> {
+        if raw.iter().any(|value| *value < 0.0) || raw.windows(2).any(|w| w[0] >= w[1]) {
+            return Err(Error::InvalidAxis {
+                line,
+                variable: variable.name().to_owned(),
+            });
+        }
+        let scale = match variable.quantity() {
+            Quantity::Time => self.units.time_s,
+            Quantity::Capacitance => self.capacitance_scale(line)?,
+        };
+        Ok(raw.into_iter().map(|value| value * scale).collect())
+    }
+
+    fn capacitance_scale(&self, line: usize) -> Result<f64, Error> {
+        self.units.capacitance_f.ok_or(Error::MissingUnit {
+            line,
+            unit: "capacitive_load_unit",
+        })
+    }
+
+    fn skip(&mut self, name: &str) {
+        if self.skipped_groups.iter().any(|known| known == name) {
+            return;
+        }
+        if self.skipped_groups.len() < MAX_SKIPPED_GROUPS {
+            self.skipped_groups.push(name.to_owned());
+        } else {
+            self.skipped_groups_omitted += 1;
+        }
+    }
+}
+
+fn check_shape(found: usize, expected: usize, line: usize) -> Result<(), Error> {
+    if found == expected {
+        Ok(())
+    } else {
+        Err(Error::TableShapeMismatch {
+            line,
+            expected,
+            found,
+        })
+    }
+}
+
+impl Group {
+    fn attribute(&self, name: &str) -> Option<&Attribute> {
+        self.body.iter().find_map(|statement| match statement {
+            Statement::Attribute(attribute) if attribute.name == name => Some(attribute),
+            _ => None,
+        })
+    }
+}
+
+fn group_name(group: &Group) -> Result<&str, Error> {
+    match group.args.as_slice() {
+        [value] => string_value(value, "a group name"),
+        _ => Err(Error::UnexpectedToken {
+            line: group.line,
+            expected: "a group name",
+        }),
+    }
+}
+
+fn leakage_scale(units: &Units, line: usize) -> Result<f64, Error> {
+    units.leakage_power_w.ok_or(Error::MissingUnit {
+        line,
+        unit: "leakage_power_unit",
+    })
+}
+
+fn unit_attribute(group: &Group, name: &str, symbol: &str) -> Result<Option<f64>, Error> {
+    group
+        .attribute(name)
+        .map(|attribute| unit(attribute, symbol))
+        .transpose()
+}
+
+fn unit(attribute: &Attribute, symbol: &str) -> Result<f64, Error> {
+    let mut text = String::new();
+    for value in &attribute.values {
+        text.push_str(string_value(value, "a unit")?);
+    }
+    if text.is_empty() {
+        return Err(Error::UnexpectedToken {
+            line: attribute.line,
+            expected: "a unit",
+        });
+    }
+    unit_scale(&text, symbol, attribute.line)
+}
+
+fn si_prefix(prefix: char) -> Option<f64> {
+    match prefix {
+        'a' => Some(1e-18),
+        'f' => Some(1e-15),
+        'p' => Some(1e-12),
+        'n' => Some(1e-9),
+        'u' | 'µ' | 'μ' => Some(1e-6),
+        'm' => Some(1e-3),
+        'k' => Some(1e3),
+        'M' => Some(1e6),
+        'G' => Some(1e9),
+        'T' => Some(1e12),
+        _ => None,
+    }
+}
+
+fn unit_scale(text: &str, symbol: &str, line: usize) -> Result<f64, Error> {
+    let unknown = || Error::UnknownUnit {
+        line,
+        text: text.to_owned(),
+    };
+    let text = text.trim();
+    let multiplier_end = text
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(text.len());
+    let (multiplier, rest) = text.split_at(multiplier_end);
+    let multiplier = if multiplier.is_empty() {
+        1.0
+    } else {
+        multiplier.parse::<f64>().map_err(|_| unknown())?
+    };
+    let mut chars = rest.chars();
+    let (prefix, base) = match (chars.next(), chars.next()) {
+        (Some(first), Some(_)) => (
+            si_prefix(first).ok_or_else(unknown)?,
+            &rest[first.len_utf8()..],
+        ),
+        _ => (1.0, rest),
+    };
+    if !base.eq_ignore_ascii_case(symbol) {
+        return Err(unknown());
+    }
+    let scale = multiplier * prefix;
+    if scale.is_finite() && scale > 0.0 {
+        Ok(scale)
+    } else {
+        Err(unknown())
+    }
+}
+
+fn axis_variable(attribute: &Attribute) -> Result<Variable, Error> {
+    let name = string_attribute(attribute, "an axis variable name")?;
+    Variable::from_name(name).ok_or_else(|| Error::UnknownAxisVariable {
+        line: attribute.line,
+        variable: name.to_owned(),
+    })
+}
+
+fn number_list(attribute: &Attribute) -> Result<Vec<f64>, Error> {
+    let mut numbers = Vec::new();
+    for value in &attribute.values {
+        match &value.token {
+            Token::Str(text) => numbers.extend(
+                text.split(',')
+                    .map(|piece| number(piece, value.line))
+                    .collect::<Result<Vec<_>, _>>()?,
+            ),
+            Token::Word(word) => numbers.push(number(word, value.line)?),
+            _ => {
+                return Err(Error::UnexpectedToken {
+                    line: value.line,
+                    expected: "a number or a quoted number list",
+                })
+            }
+        }
+    }
+    Ok(numbers)
+}
+
+fn number(text: &str, line: usize) -> Result<f64, Error> {
+    let text = text.trim();
+    let value: f64 = text.parse().map_err(|_| Error::InvalidNumber {
+        line,
+        text: text.to_owned(),
+    })?;
+    if value.is_finite() {
+        Ok(value)
+    } else {
+        Err(Error::NonFiniteValue {
+            line,
+            text: text.to_owned(),
+        })
+    }
+}
+
+fn single<'a>(attribute: &'a Attribute, expected: &'static str) -> Result<&'a Value, Error> {
+    match attribute.values.as_slice() {
+        [value] => Ok(value),
+        _ => Err(Error::UnexpectedToken {
+            line: attribute.line,
+            expected,
+        }),
+    }
+}
+
+fn string_value<'a>(value: &'a Value, expected: &'static str) -> Result<&'a str, Error> {
+    match &value.token {
+        Token::Word(text) | Token::Str(text) => Ok(text),
+        _ => Err(Error::UnexpectedToken {
+            line: value.line,
+            expected,
+        }),
+    }
+}
+
+fn string_attribute<'a>(
+    attribute: &'a Attribute,
+    expected: &'static str,
+) -> Result<&'a str, Error> {
+    string_value(single(attribute, expected)?, expected)
+}
+
+fn single_number(attribute: &Attribute) -> Result<f64, Error> {
+    let value = single(attribute, "a number")?;
+    number(string_value(value, "a number")?, value.line)
+}

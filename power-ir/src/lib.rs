@@ -1,5 +1,8 @@
 //! `power-ir` — clean-room mit rust static/dynamic power analyzer, resistive/transient pdn ir-drop solver, and electromigration margin checker.
-//! Seed crate skeleton; implementation follows the workspace plan.
+//!
+//! - [`liberty`]: reader for the power-related subset of Liberty cell libraries.
+
+pub mod liberty;
 
 #[cfg(test)]
 mod tests {
