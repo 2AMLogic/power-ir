@@ -2,8 +2,10 @@
 
 Clean-room MIT Rust static/dynamic power analyzer, resistive/transient PDN IR-drop solver, and electromigration margin checker.
 
-**Status: seed skeleton only.** This repository holds the plan, the clean-room
-MIT licence boundary, and the Cargo workspace skeleton.
+**Status: early implementation.** The Rust library includes a resistive DC PDN
+solver with island detection, Liberty power-table parsing and interpolation,
+gate-level power calculation, bounded power reports and PDN current-tap export.
+The CI licence gate and IR-drop reporting with ngspice verification are pending.
 
 ## Why build this
 
