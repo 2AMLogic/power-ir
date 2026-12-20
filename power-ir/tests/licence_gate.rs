@@ -89,11 +89,15 @@ fn is_exempt(path: &str) -> bool {
 
 fn non_mit_header(head: &str) -> Option<(usize, String)> {
     let lines: Vec<_> = header_lines(head).collect();
+    let mut starts_statement = true;
     for (index, &(content, continued)) in lines.iter().enumerate() {
+        let at_start = starts_statement || !continued;
+        let mut lower = content.to_ascii_lowercase();
+        let metadata = is_header_metadata(&lower) || (at_start && is_filename_banner(content));
+        starts_statement = metadata || ends_sentence(content);
         if content.is_empty() {
             continue;
         }
-        let mut lower = content.to_ascii_lowercase();
         if lower.starts_with(SPDX_FIELD) {
             if let Some(reason) = spdx_problem(&content[SPDX_FIELD.len()..]) {
                 return Some((index + 1, reason));
@@ -104,15 +108,12 @@ fn non_mit_header(head: &str) -> Option<(usize, String)> {
         // A wrapped sentence retains its subject. An implicit grant or copy
         // attribution cannot start midway through a citation. Explicit
         // declarations about this file can also follow a header title.
-        if continued
-            && index > 0
-            && !ends_header_statement(lines[index - 1].0)
-            && lower.split_whitespace().next() != Some("this")
-        {
+        if metadata || (!at_start && lower.split_whitespace().next() != Some("this")) {
             continue;
         }
 
         let mut notice = Cow::Borrowed(content);
+        let mut last_line = content;
         let mut remaining = lines[index + 1..].iter();
         loop {
             if is_copyleft_boilerplate(&lower) {
@@ -124,31 +125,55 @@ fn non_mit_header(head: &str) -> Option<(usize, String)> {
                     format!("third-party source attribution: {notice}"),
                 ));
             }
+            if ends_sentence(last_line) {
+                break;
+            }
             let Some(&(next, true)) = remaining.next() else {
                 break;
             };
-            if next.is_empty() {
+            let next_lower = next.to_ascii_lowercase();
+            if next.is_empty() || is_header_metadata(&next_lower) {
                 break;
             }
             let text = notice.to_mut();
             text.push(' ');
             text.push_str(next);
             lower.push(' ');
-            lower.push_str(&next.to_ascii_lowercase());
+            lower.push_str(&next_lower);
+            last_line = next;
         }
     }
     None
 }
 
-// A blank line, completed sentence or standalone header field establishes
-// a new statement even when the surrounding comment style stays the same.
-fn ends_header_statement(line: &str) -> bool {
-    let lower = line.to_ascii_lowercase();
-    lower.is_empty()
-        || lower.ends_with(['.', '!', '?'])
-        || lower.starts_with("copyright ")
+// Sentence endings and standalone metadata delimit notices within a comment.
+fn ends_sentence(line: &str) -> bool {
+    line.is_empty() || line.ends_with(['.', '!', '?'])
+}
+
+fn is_header_metadata(lower: &str) -> bool {
+    lower.starts_with("copyright ")
         || lower.starts_with('©')
-        || lower.starts_with(SPDX_FIELD)
+        || ["copyright:", "file:", "filename:", "author:", "authors:"]
+            .iter()
+            .any(|field| lower.starts_with(field))
+        || lower.split_once(':').is_some_and(|(field, _)| {
+            field.starts_with("spdx-") && !field.contains(char::is_whitespace)
+        })
+}
+
+// A filename can form a header by itself. Only treat it as metadata at
+// the start of a statement, so a filename within a wrapped citation
+// does not lose the surrounding prose.
+fn is_filename_banner(line: &str) -> bool {
+    !line.contains(char::is_whitespace)
+        && Path::new(line)
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| {
+                extension.starts_with(|c: char| c.is_ascii_alphabetic())
+                    && extension.chars().all(|c| c.is_ascii_alphanumeric())
+            })
 }
 
 // Return each line's text and whether it belongs to the preceding text or comment.
@@ -262,9 +287,24 @@ fn is_copyleft_boilerplate(line: &str) -> bool {
     ]
     .iter()
     .find_map(|prefix| clause.strip_prefix(prefix));
-    licence.is_some_and(|name| titles.iter().any(|title| name.starts_with(title)))
-        || (clause.starts_with("free software")
-            && titles.iter().any(|title| clause.contains(title)))
+    if licence.is_some_and(|name| titles.iter().any(|title| name.starts_with(title))) {
+        return true;
+    }
+
+    // A standard redistribution grant can name the program instead of
+    // using "this program". Require its GNU licence in the same statement.
+    let grant = clause.strip_prefix("free software").or_else(|| {
+        let (_, grant) = line.split_once(" is free software")?;
+        let grant = grant.trim_start_matches([':', ';', ',', ' ']);
+        grant.starts_with("you can redistribute ").then_some(grant)
+    });
+    grant.is_some_and(|grant| {
+        let statement = grant.split(['.', '!', '?']).next().unwrap_or_default();
+        statement.split_once("under the ").is_some_and(|(_, name)| {
+            let name = name.strip_prefix("terms of the ").unwrap_or(name);
+            titles.iter().any(|title| name.starts_with(title))
+        })
+    })
 }
 
 fn is_source_copy_notice(line: &str) -> bool {
@@ -556,6 +596,26 @@ fn wrapped_notices_report_the_starting_line() {
             "GNU Public License boilerplate",
         ),
         (
+            "// ExampleTool is free software: you can redistribute it and/or modify\n// it under the terms of the GNU General Public License as published by\n// the Free Software Foundation, either version 3 of the License, or\n// (at your option) any later version.",
+            1,
+            "GNU Public License boilerplate",
+        ),
+        (
+            "// solver.rs\n// Copied verbatim from ExampleTool, src/solve.rs.",
+            2,
+            "third-party source attribution: Copied verbatim from ExampleTool, src/solve.rs.",
+        ),
+        (
+            "// SPDX-FileCopyrightText: 2026 Example Authors\n// GNU GENERAL PUBLIC LICENSE",
+            2,
+            "GNU Public License boilerplate",
+        ),
+        (
+            "# File: solver.py\n# Ported from\n# ExampleTool.",
+            2,
+            "third-party source attribution: Ported from ExampleTool.",
+        ),
+        (
             "<!-- This source file was copied verbatim from\nExampleTool, src/solve.rs. -->",
             1,
             "third-party source attribution: This source file was copied verbatim from ExampleTool, src/solve.rs.",
@@ -566,7 +626,7 @@ fn wrapped_notices_report_the_starting_line() {
             "third-party source attribution: This source file was copied verbatim from ExampleTool.",
         ),
     ] {
-        assert_eq!(non_mit_header(header), Some((line, expected.to_owned())));
+        assert_eq!(non_mit_header(header), Some((line, expected.to_owned())), "{header}");
     }
 }
 
@@ -585,6 +645,10 @@ fn wrapped_prose_and_separate_comments_pass() {
         "// This source file was copied verbatim from\n\n// ExampleTool.",
         "/* This source file was copied verbatim from */\n/* ExampleTool. */",
         "// SPDX-License-Identifier: MIT\n// Copyright 2026 Example Authors",
+        "// SPDX-License-Identifier: MIT\n// This program is free software.\n// We compare against ExampleTool, distributed under the GNU General Public License.",
+        "// This program is free software. We compare against ExampleTool, distributed under the GNU General Public License.",
+        "// We compare results from\n// solver.rs\n// copied verbatim from ExampleTool.",
+        "// ExampleTool is free software.\n// We compare against another tool distributed under the GNU General Public License.",
     ] {
         assert_eq!(non_mit_header(header), None, "{header}");
     }
@@ -600,6 +664,19 @@ fn classification_survives_word_boundary_wrapping() {
         (
             "This source file was copied verbatim from ExampleTool.",
             Some(1),
+        ),
+        (
+            "ExampleTool is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation.",
+            Some(1),
+        ),
+        (
+            "ExampleTool is free software; you can redistribute it under the terms of the GNU Lesser General Public License.",
+            Some(1),
+        ),
+        ("GNU GENERAL PUBLIC LICENSE", Some(1)),
+        (
+            "This program is free software. We compare against ExampleTool, distributed under the GNU General Public License.",
+            None,
         ),
         (
             "We use ExampleTool, distributed under the GNU General Public License, for comparisons.",
@@ -618,6 +695,14 @@ fn classification_survives_word_boundary_wrapping() {
                     expected,
                     "{wrapped}"
                 );
+                for metadata in ["solver.rs", "SPDX-FileCopyrightText: 2026 Example Authors"] {
+                    let header = format!("{marker}{metadata}\n{wrapped}");
+                    assert_eq!(
+                        non_mit_header(&header).map(|(line, _)| line),
+                        expected.map(|line| line + 1),
+                        "{header}"
+                    );
+                }
             }
         }
     }
