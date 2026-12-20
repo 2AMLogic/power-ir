@@ -557,6 +557,79 @@ fn zero_toggles_give_zero_dynamic_power_and_unchanged_leakage() {
 }
 
 #[test]
+fn quiet_power_pins_need_no_arc_attribution() {
+    let library = parse_library(
+        r#"cell (inv) {
+             cell_leakage_power : 2 ;
+             pin (A) {} pin (B) {}
+             pin (Z) {
+               internal_power () {
+                 related_pin : "A" ;
+                 rise_power (scalar) { values ("1") ; }
+                 fall_power (scalar) { values ("2") ; }
+               }
+               internal_power () {
+                 related_pin : "B" ;
+                 rise_power (scalar) { values ("3") ; }
+                 fall_power (scalar) { values ("4") ; }
+               }
+             }
+           }"#,
+    );
+    let mut netlist = driver_netlist();
+    netlist.nets.push(net("b", 0.0, 0.0, None));
+    netlist.instances[0]
+        .pins
+        .push(connection("B", "b", PinRole::Receiver));
+    for net in &mut netlist.nets {
+        net.activity = Some(aggregate(0.0, 0.5));
+    }
+    let report = analyze(&library, &netlist, CLAMP).unwrap();
+    assert_close!(report.total.leakage_w, 2.0 * NW);
+    assert_eq!(report.total.internal_w, 0.0);
+    assert_eq!(report.total.switching_w, 0.0);
+
+    netlist.nets[1].activity = Some(edges(0.0, MHZ, 0.5));
+    assert_eq!(
+        analyze(&library, &netlist, CLAMP).unwrap_err().items,
+        [Diagnostic::AmbiguousInternalPower {
+            instance: "u1".into(),
+            pin: "Z".into()
+        }]
+    );
+}
+
+#[test]
+fn only_an_active_edge_requires_its_table_and_coordinates() {
+    let mut library = parse_library(
+        r#"cell (inv) {
+             pin (A) {
+               internal_power () {
+                 rise_power (sl) { values ("1, 2", "3, 4") ; }
+                 fall_power (scalar) { values ("3") ; }
+               }
+             }
+             pin (Z) {} pin (W) {}
+           }"#,
+    );
+    let mut netlist = driver_netlist();
+    netlist.nets.push(net("nw", 0.0, 0.0, None));
+    netlist.instances[0]
+        .pins
+        .push(connection("W", "nw", PinRole::Driver));
+
+    netlist.nets[0].activity = Some(edges(0.0, MHZ, 0.5));
+    let report = analyze(&library, &netlist, CLAMP).unwrap();
+    assert_close!(report.total.internal_w, 3.0 * PJ * MHZ);
+
+    let group = &mut library.cells[0].internal_power[0];
+    std::mem::swap(&mut group.rise_power, &mut group.fall_power);
+    netlist.nets[0].activity = Some(edges(MHZ, 0.0, 0.5));
+    let report = analyze(&library, &netlist, CLAMP).unwrap();
+    assert_close!(report.total.internal_w, 3.0 * PJ * MHZ);
+}
+
+#[test]
 fn explicit_edge_rates_and_aggregate_toggles_supply_the_edge_frequencies() {
     let explicit = analyze(
         &main_library(),
@@ -657,6 +730,37 @@ fn conditional_leakage_blends_the_matching_state_with_the_cell_level_value() {
     netlist.nets[0].activity = Some(aggregate(1.0e3, 0.0));
     let report = analyze(&library, &netlist, CLAMP).unwrap();
     assert_close!(report.instance("u1").unwrap().power.leakage_w, 4.0 * NW);
+}
+
+#[test]
+fn whole_cell_leakage_and_its_resolved_fallback_must_be_nonnegative() {
+    let netlist = Netlist {
+        supply_v: 1.0,
+        default_activity: aggregate(0.0, 0.5),
+        nets: vec![],
+        instances: vec![instance("idle", "c", vec![])],
+    };
+    for (source, group) in [
+        ("cell (c) { leakage_power () { value : -3 ; } }", Some(0)),
+        ("default_cell_leakage_power : -3 ; cell (c) {}", None),
+    ] {
+        let diagnostics = analyze(&parse_library(source), &netlist, CLAMP).unwrap_err();
+        assert_eq!(
+            diagnostics.items,
+            [Diagnostic::InvalidCellLeakage {
+                instance: "idle".into(),
+                group,
+                power_w: -3.0 * NW,
+            }]
+        );
+    }
+
+    let library =
+        parse_library("default_cell_leakage_power : 7 ; cell (c) { cell_leakage_power : -3 ; }");
+    assert_close!(
+        analyze(&library, &netlist, CLAMP).unwrap().total.leakage_w,
+        7.0 * NW
+    );
 }
 
 #[test]

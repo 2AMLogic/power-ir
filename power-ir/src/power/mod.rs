@@ -81,7 +81,9 @@
 //! first unconditional group as a fallback. `L(s)` sums the selected rail
 //! values, or uses `cell_leakage_power` if no group is selected. Groups
 //! without a rail describe cell-wide leakage and cannot be mixed with
-//! rail-specific groups. For a single conditional group the rule is
+//! rail-specific groups. Cell-wide group values and the resolved
+//! `cell_leakage_power` fallback must be finite and non-negative.
+//! For a single conditional group the rule is
 //!
 //! `P_leak = P(when) * L_when + (1 - P(when)) * L_cell`
 //!
@@ -102,11 +104,11 @@
 //! same power pin, set of related pins, and supply use the first matching
 //! conditional group, falling back to the first unconditional group.
 //! Distinct supplies for an arc contribute separately. A mix of implicit
-//! and explicit supplies on an arc is ambiguous. When multiple arcs on one
-//! power pin match the same possible state, the net activity cannot assign
-//! the pin's transitions to those arcs and analysis reports a diagnostic.
-//! Each selected table is evaluated once per instance with
-//! [`crate::liberty::evaluate`].
+//! and explicit supplies on an arc is ambiguous. When multiple arcs on an
+//! active power pin match the same possible state, the net activity cannot
+//! assign the transitions to those arcs and analysis reports a diagnostic.
+//! Only edges with a positive rate require a lookup. Each selected table for
+//! such an edge is evaluated once per instance with [`crate::liberty::evaluate`].
 //!
 //! # Lookup policy
 //!
@@ -119,8 +121,8 @@
 //!   unique output can be identified, analysis reports a diagnostic.
 //! - A coordinate outside the breakpoints of its axis is clamped or
 //!   extrapolated as the [`Boundary`] argument of [`analyze`] says.
-//! - A disconnected power pin contributes nothing and its groups do not
-//!   require any condition pins to be connected.
+//! - A disconnected or quiet power pin contributes no internal power. Its
+//!   groups require neither arc selection nor condition pins.
 //!
 //! # Switching power
 //!
@@ -287,6 +289,12 @@ pub struct Instance {
     pub cell: String,
     /// Pin connections.
     pub pins: Vec<Connection>,
+}
+
+impl Instance {
+    fn connection(&self, pin: &str) -> Option<&Connection> {
+        self.pins.iter().find(|connection| connection.pin == pin)
+    }
 }
 
 /// A mapped gate-level netlist with its physical and activity inputs.
@@ -549,6 +557,15 @@ pub enum Diagnostic {
         /// Instance name.
         instance: String,
     },
+    /// A whole-cell leakage value is negative or non-finite.
+    InvalidCellLeakage {
+        /// Instance name.
+        instance: String,
+        /// Index in the cell's leakage groups, or `None` for the resolved fallback.
+        group: Option<usize>,
+        /// The leakage power in watts.
+        power_w: f64,
+    },
     /// A power component or its sum is non-finite for an instance.
     NonFiniteInstancePower {
         /// Instance name.
@@ -692,6 +709,13 @@ impl fmt::Display for Diagnostic {
                 f,
                 "instance {instance:?} mixes cell-wide and rail-specific leakage groups"
             ),
+            Self::InvalidCellLeakage { instance, group, power_w } => {
+                write!(f, "instance {instance:?} has invalid whole-cell leakage {power_w} W ")?;
+                match group {
+                    Some(index) => write!(f, "in leakage group {index}"),
+                    None => f.write_str("as its resolved cell leakage"),
+                }
+            }
             Self::NonFiniteInstancePower { instance } => {
                 write!(f, "power of instance {instance:?} is not finite")
             }
@@ -932,11 +956,13 @@ pub fn analyze(
             .iter()
             .enumerate()
             .filter_map(|(group, internal)| {
-                internal
-                    .pin
-                    .as_deref()
-                    .is_none_or(|pin| instance.pins.iter().any(|connection| connection.pin == pin))
-                    .then_some(group)
+                let active = internal.pin.as_deref().is_none_or(|pin| {
+                    instance
+                        .connection(pin)
+                        .and_then(|connection| nets.index.get(&connection.net))
+                        .is_some_and(|&net| nets.activity[net].edge_rates() != (0.0, 0.0))
+                });
+                active.then_some(group)
             })
             .collect();
         let compiled = cache
@@ -1011,14 +1037,10 @@ fn instance_power(
     diagnostics: &mut Diagnostics,
 ) -> Power {
     let name = instance.name.as_str();
-    let connection_of = |pin: &str| {
-        instance
-            .pins
-            .iter()
-            .find(|connection| connection.pin == pin)
-    };
     let net_of = |pin: &str| {
-        connection_of(pin).and_then(|connection| nets.index.get(&connection.net).copied())
+        instance
+            .connection(pin)
+            .and_then(|connection| nets.index.get(&connection.net).copied())
     };
 
     let mut signals: Vec<(usize, f64)> = Vec::new();
@@ -1140,20 +1162,26 @@ fn instance_power(
             continue;
         };
         let (rise_per_s, fall_per_s) = nets.activity[net].edge_rates();
-        let axes = || {
-            internal
-                .rise_power
-                .axes
-                .iter()
-                .chain(&internal.fall_power.axes)
+        let active_edges = [
+            (Edge::Rise, rise_per_s, &internal.rise_power),
+            (Edge::Fall, fall_per_s, &internal.fall_power),
+        ]
+        .into_iter()
+        .filter(|(_, rate, _)| *rate > 0.0);
+        let needs_coordinate = |quantity| {
+            active_edges
+                .clone()
+                .flat_map(|(_, _, table)| &table.axes)
+                .any(|axis| axis.variable.quantity() == quantity)
         };
         let mut slew_s = 0.0;
-        if axes().any(|axis| axis.variable.quantity() == Quantity::Time) {
+        if needs_coordinate(Quantity::Time) {
             let mut related_pins = internal.related_pins.iter().map(String::as_str);
             let slew_pin = related_pins.next().unwrap_or(pin);
             let slew_net = net_of(slew_pin).filter(|_| {
                 related_pins.all(|related| related == slew_pin)
-                    && connection_of(slew_pin)
+                    && instance
+                        .connection(slew_pin)
                         .is_some_and(|connection| connection.role == PinRole::Receiver)
             });
             let Some(slew_net) = slew_net else {
@@ -1167,8 +1195,8 @@ fn instance_power(
             slew_s = nets.slew_s[slew_net];
         }
         let mut load_f = 0.0;
-        if axes().any(|axis| axis.variable.quantity() == Quantity::Capacitance) {
-            let load_net = match (connection_of(pin), driven_nets.as_slice()) {
+        if needs_coordinate(Quantity::Capacitance) {
+            let load_net = match (instance.connection(pin), driven_nets.as_slice()) {
                 (Some(connection), _) if connection.role == PinRole::Driver => net,
                 (_, [output]) => *output,
                 _ => {
@@ -1185,33 +1213,23 @@ fn instance_power(
             };
             load_f = load;
         }
-        let rise_j = match liberty::evaluate(&internal.rise_power, slew_s, load_f, boundary) {
-            Ok(energy_j) => energy_j,
-            Err(source) => {
-                diagnostics.push(Diagnostic::Lookup {
-                    instance: name.to_owned(),
-                    pin: pin.to_owned(),
-                    group,
-                    edge: Edge::Rise,
-                    source,
-                });
-                continue;
+        let mut group_power_w = 0.0;
+        for (edge, rate, table) in active_edges {
+            match liberty::evaluate(table, slew_s, load_f, boundary) {
+                Ok(energy_j) => group_power_w += energy_j * (weight * rate),
+                Err(source) => {
+                    diagnostics.push(Diagnostic::Lookup {
+                        instance: name.to_owned(),
+                        pin: pin.to_owned(),
+                        group,
+                        edge,
+                        source,
+                    });
+                    break;
+                }
             }
-        };
-        let fall_j = match liberty::evaluate(&internal.fall_power, slew_s, load_f, boundary) {
-            Ok(energy_j) => energy_j,
-            Err(source) => {
-                diagnostics.push(Diagnostic::Lookup {
-                    instance: name.to_owned(),
-                    pin: pin.to_owned(),
-                    group,
-                    edge: Edge::Fall,
-                    source,
-                });
-                0.0
-            }
-        };
-        internal_w += rise_j * (weight * rise_per_s) + fall_j * (weight * fall_per_s);
+        }
+        internal_w += group_power_w;
     }
 
     Power {
@@ -1376,7 +1394,7 @@ impl Groups {
 type Supplies<'a> = BTreeMap<Option<&'a str>, Groups>;
 type Arcs<'a> = BTreeMap<Vec<&'a str>, Supplies<'a>>;
 
-/// Parsed groups for a cell and a set of connected power pins.
+/// Parsed groups for a cell and a set of active power pins.
 #[derive(Default)]
 struct Compiled<'a> {
     leakage: Supplies<'a>,
@@ -1410,6 +1428,10 @@ enum Problem {
         pin: String,
     },
     MixedLeakageSupplies,
+    InvalidCellLeakage {
+        group: Option<usize>,
+        power_w: f64,
+    },
 }
 
 impl Problem {
@@ -1445,6 +1467,11 @@ impl Problem {
             Self::MixedLeakageSupplies => Diagnostic::MixedLeakageSupplies {
                 instance: instance.to_owned(),
             },
+            Self::InvalidCellLeakage { group, power_w } => Diagnostic::InvalidCellLeakage {
+                instance: instance.to_owned(),
+                group: *group,
+                power_w: *power_w,
+            },
         }
     }
 }
@@ -1452,7 +1479,19 @@ impl Problem {
 impl<'a> Compiled<'a> {
     fn compile(cell: &'a Cell, groups: &[usize]) -> Self {
         let mut compiled = Self::default();
+        if !is_non_negative(cell.leakage_power_w) {
+            compiled.problems.push(Problem::InvalidCellLeakage {
+                group: None,
+                power_w: cell.leakage_power_w,
+            });
+        }
         for (index, group) in cell.state_leakage.iter().enumerate() {
+            if group.related_pg_pin.is_none() && !is_non_negative(group.power_w) {
+                compiled.problems.push(Problem::InvalidCellLeakage {
+                    group: Some(index),
+                    power_w: group.power_w,
+                });
+            }
             let condition = group
                 .when
                 .as_deref()
