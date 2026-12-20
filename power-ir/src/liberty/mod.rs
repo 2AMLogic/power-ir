@@ -123,9 +123,13 @@
 //! published, and directly inside a `cell` group, where common libraries place
 //! them. A negative or missing `cell_leakage_power` falls back to
 //! `default_cell_leakage_power` (Reference Manual, ch. 2, p. 2-6).
+//! Cell names must be unique within the library, pin names within their cell,
+//! and each referenced template name must identify exactly one definition
+//! across both supported template group types.
 
 mod parse;
 
+use std::collections::HashSet;
 use std::fmt;
 
 use parse::{Attribute, Group, Statement, Token, Value};
@@ -479,6 +483,16 @@ pub enum Error {
         /// Name of the repeated attribute.
         attribute: String,
     },
+    /// More than one cell, pin or referenced template has the same name
+    /// within its parent.
+    DuplicateGroupName {
+        /// Line of the repeated group declaration.
+        line: usize,
+        /// Type of the repeated group.
+        group: String,
+        /// The ambiguous name.
+        name: String,
+    },
     /// An interpreted power group holds an attribute the reader does not
     /// support.
     UnsupportedAttribute {
@@ -548,6 +562,7 @@ impl Error {
             | Self::MissingTemplateName { line }
             | Self::MissingAttribute { line, .. }
             | Self::DuplicateAttribute { line, .. }
+            | Self::DuplicateGroupName { line, .. }
             | Self::UnsupportedAttribute { line, .. }
             | Self::UnsupportedGroup { line, .. }
             | Self::DuplicatePowerTable { line, .. }
@@ -607,6 +622,9 @@ impl fmt::Display for Error {
             }
             Self::DuplicateAttribute { line, attribute } => {
                 write!(f, "duplicate attribute {attribute:?} at line {line}")
+            }
+            Self::DuplicateGroupName { line, group, name } => {
+                write!(f, "duplicate {group} name {name:?} at line {line}")
             }
             Self::UnsupportedAttribute { line, attribute } => {
                 write!(f, "unsupported attribute {attribute:?} at line {line}")
@@ -689,10 +707,14 @@ fn read_library(group: &Group) -> Result<Library, Error> {
         .map(|attribute| scaled_number(attribute, units.voltage_v))
         .transpose()?;
     let mut cells = Vec::new();
+    let mut cell_names = HashSet::new();
     for statement in &group.body {
         if let Statement::Group(sub) = statement {
             match sub.name.as_str() {
-                "cell" => cells.push(read_cell(sub, &mut reader)?),
+                "cell" => {
+                    let name = unique_group_name(sub, &mut cell_names)?;
+                    cells.push(read_cell(sub, name, &mut reader)?);
+                }
                 "lu_table_template" | "power_lut_template" => {}
                 _ => reader.skip(&sub.name),
             }
@@ -729,14 +751,15 @@ fn read_units(group: &Group) -> Result<Units, Error> {
     Ok(units)
 }
 
-fn read_cell(group: &Group, reader: &mut Reader) -> Result<Cell, Error> {
+fn read_cell(group: &Group, name: &str, reader: &mut Reader) -> Result<Cell, Error> {
     let mut cell = Cell {
-        name: group_name(group)?.to_owned(),
+        name: name.to_owned(),
         leakage_power_w: reader.default_leakage_w,
         state_leakage: Vec::new(),
         pins: Vec::new(),
         internal_power: Vec::new(),
     };
+    let mut pin_names = HashSet::new();
     for statement in &group.body {
         match statement {
             Statement::Attribute(attribute) if attribute.name == "cell_leakage_power" => {
@@ -756,7 +779,10 @@ fn read_cell(group: &Group, reader: &mut Reader) -> Result<Cell, Error> {
                 "internal_power" => cell
                     .internal_power
                     .push(read_internal_power(sub, None, reader)?),
-                "pin" => read_pin(sub, &mut cell, reader)?,
+                "pin" => {
+                    let name = unique_group_name(sub, &mut pin_names)?;
+                    read_pin(sub, name, &mut cell, reader)?;
+                }
                 _ => reader.skip(&sub.name),
             },
             Statement::Attribute(_) => {}
@@ -765,8 +791,7 @@ fn read_cell(group: &Group, reader: &mut Reader) -> Result<Cell, Error> {
     Ok(cell)
 }
 
-fn read_pin(group: &Group, cell: &mut Cell, reader: &mut Reader) -> Result<(), Error> {
-    let name = group_name(group)?;
+fn read_pin(group: &Group, name: &str, cell: &mut Cell, reader: &mut Reader) -> Result<(), Error> {
     let mut pin = Pin {
         name: name.to_owned(),
         capacitance_f: None,
@@ -1039,15 +1064,22 @@ impl Reader<'_> {
         if let Some(found) = self.resolved.iter().find(|t| t.name == name) {
             return Ok(found.clone());
         }
-        let group = self
+        let mut matching = self
             .templates
             .iter()
             .copied()
-            .find(|group| group_name(group).is_ok_and(|found| found == name))
-            .ok_or_else(|| Error::UnknownTemplate {
-                line,
+            .filter(|group| group_name(group).is_ok_and(|found| found == name));
+        let group = matching.next().ok_or_else(|| Error::UnknownTemplate {
+            line,
+            name: name.to_owned(),
+        })?;
+        if let Some(duplicate) = matching.next() {
+            return Err(Error::DuplicateGroupName {
+                line: duplicate.line,
+                group: duplicate.name.clone(),
                 name: name.to_owned(),
-            })?;
+            });
+        }
         let template = self.read_template(group)?;
         self.resolved.push(template.clone());
         Ok(template)
@@ -1194,6 +1226,18 @@ fn group_name(group: &Group) -> Result<&str, Error> {
             expected: "a group name",
         }),
     }
+}
+
+fn unique_group_name<'a>(group: &'a Group, seen: &mut HashSet<&'a str>) -> Result<&'a str, Error> {
+    let name = group_name(group)?;
+    if !seen.insert(name) {
+        return Err(Error::DuplicateGroupName {
+            line: group.line,
+            group: group.name.clone(),
+            name: name.to_owned(),
+        });
+    }
+    Ok(name)
 }
 
 fn leakage_scale(units: &Units, line: usize) -> Result<f64, Error> {

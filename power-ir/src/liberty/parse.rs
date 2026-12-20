@@ -32,6 +32,8 @@ pub(crate) enum Token {
     Colon,
     Comma,
     Semi,
+    Slash,
+    Backslash,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -196,10 +198,18 @@ fn lex(src: &str) -> Result<Vec<Value>, Error> {
                 i += 1;
             }
         } else if byte == b'/' {
+            tokens.push(Value {
+                token: Token::Slash,
+                line,
+            });
             i += 1;
         } else if byte == b'\\' {
             let skipped = continuation_ahead(bytes, i);
             if skipped == 0 {
+                tokens.push(Value {
+                    token: Token::Backslash,
+                    line,
+                });
                 i += 1;
             } else {
                 line += 1;

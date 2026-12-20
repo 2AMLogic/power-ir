@@ -180,7 +180,7 @@ library (syn) {
   define (bork, pin, string) ;
   cell (c) {
     test_cell () {
-      vendor_extension ;
+      vendor_extension / \ ;
       arbitrary_payload ( "quoted } ) { (" ) { data ; }
 
       pin (TA) {
@@ -1424,6 +1424,167 @@ fn template_problems_are_structured_errors() {
             line: line_of(&src, "lu_table_template (t)"),
             attribute: "variable_2"
         }
+    );
+}
+
+#[test]
+fn referenced_template_names_must_be_unique() {
+    let rise = "rise_power (t) { values (3,5); }";
+    for kind in ["lu_table_template", "power_lut_template"] {
+        let load = format!(
+            "{kind} (\"t\") {{ variable_1 : total_output_net_capacitance; index_1 (0.1,0.2); }}"
+        );
+        for slew_kind in ["lu_table_template", "power_lut_template"] {
+            let slew = SLEW_TEMPLATE.replace("lu_table_template", slew_kind);
+            for (first, second, duplicate_kind) in [
+                (slew.as_str(), load.as_str(), kind),
+                (load.as_str(), slew.as_str(), slew_kind),
+            ] {
+                let template = format!("{first}\n/* duplicate */ {second}");
+                let src = power_lib(&template, rise);
+                assert_eq!(
+                    parse_error(&src),
+                    Error::DuplicateGroupName {
+                        line: line_of(&src, "/* duplicate */"),
+                        group: duplicate_kind.to_owned(),
+                        name: "t".to_owned(),
+                    }
+                );
+
+                // Templates that no power table refers to need no validation.
+                let src = power_lib(&template, "rise_power (scalar) { values (1); }");
+                assert!(Library::parse(&src).unwrap().templates.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn cell_names_must_be_unique_within_the_library() {
+    let src = r#"
+library (syn) {
+  leakage_power_unit : "nW";
+  cell (C) { cell_leakage_power : 1; }
+  cell ("C") { cell_leakage_power : 7; }
+}
+"#;
+    assert_eq!(
+        parse_error(src),
+        Error::DuplicateGroupName {
+            line: line_of(src, "cell (\"C\")"),
+            group: "cell".to_owned(),
+            name: "C".to_owned(),
+        }
+    );
+}
+
+#[test]
+fn pin_names_must_be_unique_within_each_cell() {
+    let src = r#"
+library (syn) {
+  capacitive_load_unit (1, pf);
+  cell (C) {
+    pin (A) { capacitance : 2; }
+    pin ("A") { capacitance : 8; }
+  }
+}
+"#;
+    assert_eq!(
+        parse_error(src),
+        Error::DuplicateGroupName {
+            line: line_of(src, "pin (\"A\")"),
+            group: "pin".to_owned(),
+            name: "A".to_owned(),
+        }
+    );
+
+    let src = r#"
+library (syn) {
+  capacitive_load_unit (1, pf);
+  cell (C) { pin (A) { capacitance : 2; } }
+  cell (D) { pin (A) { capacitance : 8; } }
+}
+"#;
+    let library = Library::parse(src).unwrap();
+    assert_close!(
+        library
+            .cell("C")
+            .unwrap()
+            .pin("A")
+            .unwrap()
+            .capacitance_f
+            .unwrap(),
+        2e-12
+    );
+    assert_close!(
+        library
+            .cell("D")
+            .unwrap()
+            .pin("A")
+            .unwrap()
+            .capacitance_f
+            .unwrap(),
+        8e-12
+    );
+}
+
+#[test]
+fn stray_punctuation_in_numeric_lists_is_rejected_at_its_source_line() {
+    for punctuation in ['/', '\\'] {
+        let rise = format!("rise_power (t) {{ values (3\n{punctuation}5); }}");
+        let src = power_lib(SLEW_TEMPLATE, &rise);
+        assert_eq!(
+            parse_error(&src),
+            Error::UnexpectedToken {
+                line: line_of(&src, &format!("{punctuation}5")),
+                expected: "a number or a quoted number list",
+            }
+        );
+
+        let index = format!("index_1 (1\n{punctuation}2)");
+        let template = SLEW_TEMPLATE.replace(r#"index_1 ("0.1, 0.2")"#, &index);
+        for (template, rise) in [
+            (template, "rise_power (t) { values (3,5); }".to_owned()),
+            (
+                SLEW_TEMPLATE.to_owned(),
+                format!("rise_power (t) {{ {index}; values (3,5); }}"),
+            ),
+        ] {
+            let src = power_lib(&template, &rise);
+            assert_eq!(
+                parse_error(&src),
+                Error::UnexpectedToken {
+                    line: line_of(&src, &format!("{punctuation}2")),
+                    expected: "a number or a quoted number list",
+                }
+            );
+        }
+    }
+}
+
+#[test]
+fn comments_and_continuations_in_numeric_lists_are_accepted() {
+    let template = r#"lu_table_template (t) {
+        variable_1 : input_net_transition;
+        index_1 (1 /* comment */, \
+                 2);
+    }"#;
+    let rise = r#"rise_power (t) {
+        values (3, // comment
+                \
+                5);
+    }"#;
+    let src = power_lib(template, rise);
+    let library = Library::parse(&src).unwrap();
+    assert_close_slice!(
+        library.template("t").unwrap().axes[0].breakpoints,
+        [1e-9, 2e-9]
+    );
+    assert_close_slice!(
+        library.cell("c").unwrap().internal_power[0]
+            .rise_power
+            .values,
+        [3e-12, 5e-12]
     );
 }
 
