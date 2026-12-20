@@ -151,12 +151,30 @@
 //! the analysis of each instance, keeps at most [`MAX_DIAGNOSTICS`] and counts
 //! the rest in [`Diagnostics::omitted`]. A nonempty list is returned as the
 //! error of [`analyze`]; an `Ok` report rests on no invalid quantity.
+//!
+//! # Reports and PDN taps
+//!
+//! [`Summary`] is the bounded report of a [`Report`]: the component totals
+//! of the design, the same totals over the slash-separated hierarchy of the
+//! instance names, and the `k` instances with the highest total power. Every
+//! sum is taken in ascending instance-name order, so the JSON its `Display`
+//! renders is byte-identical for equivalent reports whatever their instance
+//! order. [`current_taps`] turns the instances into the
+//! [`CurrentTap`](crate::pdn::CurrentTap)s a PDN
+//! [`Model`](crate::pdn::Model) draws from the nodes the caller maps them
+//! to.
+
+mod report;
+mod taps;
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 
 use crate::liberty::{self, Boundary, Cell, Library, LookupError, Quantity};
+
+pub use report::{HierarchyGroup, PowerTotal, RankedPower, Summary, SummaryError};
+pub use taps::{current_taps, TapError, TapMapping};
 
 /// Transitions per clock cycle of the vectorless default activity.
 pub const VECTORLESS_TOGGLES_PER_CYCLE: f64 = 0.1;
