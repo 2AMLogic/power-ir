@@ -27,6 +27,7 @@ SOFTWARE."#;
 const HEADER_LINES: usize = 30;
 const HEADER_BYTES: u64 = 64 * 1024;
 const MAX_REPORTED: usize = 40;
+const SPDX_FIELD: &str = "spdx-license-identifier:";
 
 /// Tracked paths the licence-header scan skips; every other tracked file is
 /// scanned, so a path added later is covered without editing this list.
@@ -87,10 +88,8 @@ fn is_exempt(path: &str) -> bool {
 }
 
 fn non_mit_header(head: &str) -> Option<(usize, String)> {
-    const SPDX_FIELD: &str = "spdx-license-identifier:";
-
     let lines: Vec<_> = header_lines(head).collect();
-    for (index, &(content, _)) in lines.iter().enumerate() {
+    for (index, &(content, continued)) in lines.iter().enumerate() {
         if content.is_empty() {
             continue;
         }
@@ -99,6 +98,17 @@ fn non_mit_header(head: &str) -> Option<(usize, String)> {
             if let Some(reason) = spdx_problem(&content[SPDX_FIELD.len()..]) {
                 return Some((index + 1, reason));
             }
+            continue;
+        }
+
+        // A wrapped sentence retains its subject. An implicit grant or copy
+        // attribution cannot start midway through a citation. Explicit
+        // declarations about this file can also follow a header title.
+        if continued
+            && index > 0
+            && !ends_header_statement(lines[index - 1].0)
+            && lower.split_whitespace().next() != Some("this")
+        {
             continue;
         }
 
@@ -130,7 +140,18 @@ fn non_mit_header(head: &str) -> Option<(usize, String)> {
     None
 }
 
-// Return each line's text and whether it belongs to the preceding comment.
+// A blank line, completed sentence or standalone header field establishes
+// a new statement even when the surrounding comment style stays the same.
+fn ends_header_statement(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.is_empty()
+        || lower.ends_with(['.', '!', '?'])
+        || lower.starts_with("copyright ")
+        || lower.starts_with('©')
+        || lower.starts_with(SPDX_FIELD)
+}
+
+// Return each line's text and whether it belongs to the preceding text or comment.
 fn header_lines(head: &str) -> impl Iterator<Item = (&str, bool)> {
     let mut block_end = None;
     let mut previous_marker = None;
@@ -146,11 +167,11 @@ fn header_lines(head: &str) -> impl Iterator<Item = (&str, bool)> {
         } else {
             let marker = ["///", "//!", "//", "*", "#", "--", ";"]
                 .into_iter()
-                .find(|marker| line.starts_with(marker));
-            let continues = marker.is_some() && marker == previous_marker;
-            previous_marker = marker;
-            let content = marker.map_or(line, |marker| &line[marker.len()..]);
-            return (content.trim(), continues);
+                .find(|marker| line.starts_with(marker))
+                .unwrap_or("");
+            let continues = previous_marker == Some(marker);
+            previous_marker = Some(marker);
+            return (line[marker.len()..].trim(), continues);
         };
 
         previous_marker = None;
@@ -221,7 +242,7 @@ fn is_copyleft_boilerplate(line: &str) -> bool {
     }) {
         return true;
     }
-    // A grant may start on a continuation line in a comment.
+    // Recognize a grant with an explicit subject or a standalone clause.
     let clause = [
         "this file is ",
         "this program is ",
@@ -500,6 +521,26 @@ fn explicit_source_copy_notices_are_flagged() {
 fn wrapped_notices_report_the_starting_line() {
     for (header, line, expected) in [
         (
+            "This file is licensed under the terms of the GNU General\nPublic License.",
+            1,
+            "GNU Public License boilerplate",
+        ),
+        (
+            "Copyright 2026 Example Authors\nThis library is distributed under the GNU Lesser\nGeneral Public License.",
+            2,
+            "GNU Public License boilerplate",
+        ),
+        (
+            "// Module entry point\n// This file is licensed under the terms of the GNU General\n// Public License.",
+            2,
+            "GNU Public License boilerplate",
+        ),
+        (
+            "An introductory sentence.\nCopied verbatim from\nExampleTool.",
+            2,
+            "third-party source attribution: Copied verbatim from ExampleTool.",
+        ),
+        (
             "// Copyright 2026 Example Authors\n// This file is licensed under the terms of the GNU General\n// Public License as published by the Free Software Foundation.",
             2,
             "GNU Public License boilerplate",
@@ -532,6 +573,12 @@ fn wrapped_notices_report_the_starting_line() {
 #[test]
 fn wrapped_prose_and_separate_comments_pass() {
     for header in [
+        "We use ExampleTool,\ndistributed under the GNU General Public License, for comparisons.",
+        "// We use ExampleTool,\n// distributed under the GNU General Public License, for comparisons.",
+        "We test against tools licensed under the\nGNU General Public License",
+        "/* We use ExampleTool,\n * distributed under the GNU General Public License, for comparisons. */",
+        "We compare results from reference code\ncopied verbatim from ExampleTool.",
+        "// We compare results from reference\n// code copied verbatim from ExampleTool.",
         "We use ExampleTool, distributed under the GNU General\nPublic License, for comparisons.",
         "// We use ExampleTool, distributed under the GNU General\n// Public License, for comparisons.",
         "// Based on the Liberty specification,\n// section 4.2.",
@@ -540,6 +587,39 @@ fn wrapped_prose_and_separate_comments_pass() {
         "// SPDX-License-Identifier: MIT\n// Copyright 2026 Example Authors",
     ] {
         assert_eq!(non_mit_header(header), None, "{header}");
+    }
+}
+
+#[test]
+fn classification_survives_word_boundary_wrapping() {
+    for (text, expected) in [
+        (
+            "This file is licensed under the terms of the GNU General Public License.",
+            Some(1),
+        ),
+        (
+            "This source file was copied verbatim from ExampleTool.",
+            Some(1),
+        ),
+        (
+            "We use ExampleTool, distributed under the GNU General Public License, for comparisons.",
+            None,
+        ),
+        (
+            "We compare results from reference code copied verbatim from ExampleTool.",
+            None,
+        ),
+    ] {
+        for (split, _) in text.match_indices(' ') {
+            for marker in ["", "// "] {
+                let wrapped = format!("{marker}{}\n{marker}{}", &text[..split], &text[split + 1..]);
+                assert_eq!(
+                    non_mit_header(&wrapped).map(|(line, _)| line),
+                    expected,
+                    "{wrapped}"
+                );
+            }
+        }
     }
 }
 
