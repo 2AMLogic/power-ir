@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -86,39 +87,87 @@ fn is_exempt(path: &str) -> bool {
 }
 
 fn non_mit_header(head: &str) -> Option<(usize, String)> {
-    head.split('\n')
-        .take(HEADER_LINES)
-        .enumerate()
-        .find_map(|(index, line)| {
-            let content = header_content(line);
-            let lower = content.to_ascii_lowercase();
-            let reason = if lower.starts_with("spdx-license-identifier:") {
-                spdx_problem(&content["SPDX-License-Identifier:".len()..])
-            } else if is_copyleft_boilerplate(&lower) {
-                Some("GNU Public License boilerplate".to_owned())
-            } else if is_source_copy_notice(&lower) {
-                Some(format!("third-party source attribution: {content}"))
-            } else {
-                None
-            }?;
-            Some((index + 1, reason))
-        })
+    const SPDX_FIELD: &str = "spdx-license-identifier:";
+
+    let lines: Vec<_> = header_lines(head).collect();
+    for (index, &(content, _)) in lines.iter().enumerate() {
+        if content.is_empty() {
+            continue;
+        }
+        let mut lower = content.to_ascii_lowercase();
+        if lower.starts_with(SPDX_FIELD) {
+            if let Some(reason) = spdx_problem(&content[SPDX_FIELD.len()..]) {
+                return Some((index + 1, reason));
+            }
+            continue;
+        }
+
+        let mut notice = Cow::Borrowed(content);
+        let mut remaining = lines[index + 1..].iter();
+        loop {
+            if is_copyleft_boilerplate(&lower) {
+                return Some((index + 1, "GNU Public License boilerplate".to_owned()));
+            }
+            if is_source_copy_notice(&lower) {
+                return Some((
+                    index + 1,
+                    format!("third-party source attribution: {notice}"),
+                ));
+            }
+            let Some(&(next, true)) = remaining.next() else {
+                break;
+            };
+            if next.is_empty() {
+                break;
+            }
+            let text = notice.to_mut();
+            text.push(' ');
+            text.push_str(next);
+            lower.push(' ');
+            lower.push_str(&next.to_ascii_lowercase());
+        }
+    }
+    None
 }
 
-// Strip only leading comment syntax. An identifier inside prose or a quoted
-// Rust fixture is not a licence declaration for the file containing it.
-fn header_content(line: &str) -> &str {
-    let line = line.trim_start_matches('\u{feff}').trim();
-    let content = [
-        "<!--", "///", "//!", "//", "/**", "/*!", "/*", "*", "#", "--", ";",
-    ]
-    .iter()
-    .find_map(|prefix| line.strip_prefix(prefix))
-    .unwrap_or(line);
-    content
-        .trim_end_matches("-->")
-        .trim_end_matches("*/")
-        .trim()
+// Return each line's text and whether it belongs to the preceding comment.
+fn header_lines(head: &str) -> impl Iterator<Item = (&str, bool)> {
+    let mut block_end = None;
+    let mut previous_marker = None;
+    head.lines().take(HEADER_LINES).map(move |line| {
+        let line = line.trim_start_matches('\u{feff}').trim();
+        let continued_block = block_end.is_some();
+        let (content, end) = if let Some(end) = block_end {
+            (line, end)
+        } else if let Some(content) = line.strip_prefix("<!--") {
+            (content, "-->")
+        } else if let Some(content) = line.strip_prefix("/*") {
+            (content, "*/")
+        } else {
+            let marker = ["///", "//!", "//", "*", "#", "--", ";"]
+                .into_iter()
+                .find(|marker| line.starts_with(marker));
+            let continues = marker.is_some() && marker == previous_marker;
+            previous_marker = marker;
+            let content = marker.map_or(line, |marker| &line[marker.len()..]);
+            return (content.trim(), continues);
+        };
+
+        previous_marker = None;
+        let content = if let Some((content, _)) = content.split_once(end) {
+            block_end = None;
+            content
+        } else {
+            block_end = Some(end);
+            content
+        };
+        let content = match (end, continued_block) {
+            ("*/", true) => content.strip_prefix('*').unwrap_or(content),
+            ("*/", false) => content.strip_prefix(['*', '!']).unwrap_or(content),
+            _ => content,
+        };
+        (content.trim(), continued_block)
+    })
 }
 
 fn spdx_problem(expression: &str) -> Option<String> {
@@ -172,7 +221,7 @@ fn is_copyleft_boilerplate(line: &str) -> bool {
     }) {
         return true;
     }
-    // A grant may wrap to a continuation line in a block comment.
+    // A grant may start on a continuation line in a comment.
     let clause = [
         "this file is ",
         "this program is ",
@@ -256,9 +305,10 @@ fn is_mit_licence(text: &str) -> bool {
         .eq(MIT_BODY.split_whitespace())
 }
 
-fn read_manifest(root: &Path, path: &str) -> toml::Table {
-    let text = fs::read_to_string(root.join(path)).unwrap_or_else(|err| panic!("{path}: {err}"));
-    text.parse().unwrap_or_else(|err| panic!("{path}: {err}"))
+fn read_manifest(path: &Path) -> toml::Table {
+    let text = fs::read_to_string(path).unwrap_or_else(|err| panic!("{}: {err}", path.display()));
+    text.parse()
+        .unwrap_or_else(|err| panic!("{}: {err}", path.display()))
 }
 
 fn workspace_licence(root: &toml::Table) -> Option<&str> {
@@ -268,7 +318,10 @@ fn workspace_licence(root: &toml::Table) -> Option<&str> {
         .as_str()
 }
 
-fn manifest_licence_problem(manifest: &toml::Table, workspace: Option<&str>) -> Option<String> {
+fn manifest_licence_problem(
+    manifest: &toml::Table,
+    inherited_licence: impl FnOnce() -> Option<String>,
+) -> Option<String> {
     // Virtual workspaces have no package of their own. Cargo also accepts
     // the legacy [project] spelling for the package table.
     let package = manifest
@@ -280,15 +333,44 @@ fn manifest_licence_problem(manifest: &toml::Table, workspace: Option<&str>) -> 
         .and_then(toml::Value::as_bool)
         == Some(true)
     {
-        workspace
+        inherited_licence()
     } else {
-        licence.and_then(toml::Value::as_str)
+        licence.and_then(toml::Value::as_str).map(str::to_owned)
     };
-    match resolved {
+    match resolved.as_deref() {
         Some("MIT") => None,
         Some(other) => Some(format!("declares licence `{other}`, expected MIT")),
         None => Some("has no resolved package licence".to_owned()),
     }
+}
+
+fn tracked_manifest_licence_problem(root: &Path, path: &str) -> Option<String> {
+    let manifest_path = root.join(path);
+    let manifest = read_manifest(&manifest_path);
+    manifest_licence_problem(&manifest, || {
+        // Cargo handles nested workspaces and explicit package.workspace paths.
+        let output = Command::new(env!("CARGO"))
+            .current_dir(root)
+            .args([
+                "locate-project",
+                "--workspace",
+                "--message-format",
+                "plain",
+                "--manifest-path",
+            ])
+            .arg(&manifest_path)
+            .output()
+            .unwrap_or_else(|err| panic!("{path}: could not run cargo locate-project: {err}"));
+        assert!(
+            output.status.success(),
+            "{path}: cargo locate-project failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        let workspace_path = std::str::from_utf8(&output.stdout)
+            .unwrap_or_else(|err| panic!("{path}: invalid workspace manifest path: {err}"))
+            .trim_end_matches(['\n', '\r']);
+        workspace_licence(&read_manifest(Path::new(workspace_path))).map(str::to_owned)
+    })
 }
 
 #[test]
@@ -316,7 +398,7 @@ fn licence_files_are_mit() {
 #[test]
 fn manifests_declare_mit() {
     let root = workspace_root();
-    let manifest = read_manifest(&root, "Cargo.toml");
+    let manifest = read_manifest(&root.join("Cargo.toml"));
     let workspace = workspace_licence(&manifest);
     assert_eq!(
         workspace,
@@ -331,8 +413,7 @@ fn manifests_declare_mit() {
                 .is_some_and(|name| name == "Cargo.toml")
         })
         .filter_map(|path| {
-            let manifest = read_manifest(&root, &path);
-            manifest_licence_problem(&manifest, workspace)
+            tracked_manifest_licence_problem(&root, &path)
                 .map(|problem| format!("{path} {problem}"))
         })
         .collect();
@@ -412,6 +493,53 @@ fn explicit_source_copy_notices_are_flagged() {
         "//! This implementation was ported from ExampleTool's solver.",
     ] {
         assert!(matches!(non_mit_header(line), Some((1, _))), "{line}");
+    }
+}
+
+#[test]
+fn wrapped_notices_report_the_starting_line() {
+    for (header, line, expected) in [
+        (
+            "// Copyright 2026 Example Authors\n// This file is licensed under the terms of the GNU General\n// Public License as published by the Free Software Foundation.",
+            2,
+            "GNU Public License boilerplate",
+        ),
+        (
+            "// This source file was copied verbatim from\n// ExampleTool, src/solve.rs.",
+            1,
+            "third-party source attribution: This source file was copied verbatim from ExampleTool, src/solve.rs.",
+        ),
+        (
+            "/*\n * This program is free software: you can redistribute it\n * under the terms of the GNU General Public License.\n */",
+            2,
+            "GNU Public License boilerplate",
+        ),
+        (
+            "<!-- This source file was copied verbatim from\nExampleTool, src/solve.rs. -->",
+            1,
+            "third-party source attribution: This source file was copied verbatim from ExampleTool, src/solve.rs.",
+        ),
+        (
+            "/**/\n// This source file was copied verbatim from\n// ExampleTool.",
+            2,
+            "third-party source attribution: This source file was copied verbatim from ExampleTool.",
+        ),
+    ] {
+        assert_eq!(non_mit_header(header), Some((line, expected.to_owned())));
+    }
+}
+
+#[test]
+fn wrapped_prose_and_separate_comments_pass() {
+    for header in [
+        "We use ExampleTool, distributed under the GNU General\nPublic License, for comparisons.",
+        "// We use ExampleTool, distributed under the GNU General\n// Public License, for comparisons.",
+        "// Based on the Liberty specification,\n// section 4.2.",
+        "// This source file was copied verbatim from\n\n// ExampleTool.",
+        "/* This source file was copied verbatim from */\n/* ExampleTool. */",
+        "// SPDX-License-Identifier: MIT\n// Copyright 2026 Example Authors",
+    ] {
+        assert_eq!(non_mit_header(header), None, "{header}");
     }
 }
 
@@ -539,7 +667,7 @@ fn manifests_accept_explicit_or_inherited_mit() {
         "[workspace]\nmembers = [\"a\"]\n",
     ] {
         assert_eq!(
-            manifest_licence_problem(&manifest.parse().unwrap(), Some("MIT")),
+            manifest_licence_problem(&manifest.parse().unwrap(), || Some("MIT".to_owned())),
             None,
             "{manifest}"
         );
@@ -561,8 +689,66 @@ fn manifests_reject_other_or_missing_licences() {
         ("[package]\nlicense.workspace = true\n", inherited_from_bsd),
     ] {
         assert!(
-            manifest_licence_problem(&manifest.parse().unwrap(), root).is_some(),
+            manifest_licence_problem(&manifest.parse().unwrap(), || root.map(str::to_owned))
+                .is_some(),
             "{manifest}"
         );
     }
+}
+
+#[test]
+fn manifests_inherit_from_their_actual_workspace() {
+    let fixture = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("licence-workspaces-{}", std::process::id()));
+    for (path, manifest) in [
+        (
+            "Cargo.toml",
+            r#"[workspace]
+resolver = "2"
+members = ["nested/redirected"]
+
+[workspace.package]
+license = "MIT"
+"#,
+        ),
+        (
+            "nested/Cargo.toml",
+            r#"[package]
+name = "nested"
+version = "0.1.0"
+license.workspace = true
+
+[workspace]
+resolver = "2"
+
+[workspace.package]
+license = "Apache-2.0"
+"#,
+        ),
+        (
+            "nested/redirected/Cargo.toml",
+            r#"[package]
+name = "redirected"
+version = "0.1.0"
+workspace = "../.."
+license.workspace = true
+"#,
+        ),
+    ] {
+        let manifest_path = fixture.join(path);
+        let directory = manifest_path.parent().unwrap();
+        fs::create_dir_all(directory.join("src")).unwrap();
+        fs::write(directory.join("src/lib.rs"), "").unwrap();
+        fs::write(manifest_path, manifest).unwrap();
+    }
+
+    let nested = tracked_manifest_licence_problem(&fixture, "nested/Cargo.toml");
+    let redirected = tracked_manifest_licence_problem(&fixture, "nested/redirected/Cargo.toml");
+    fs::remove_dir_all(&fixture).unwrap();
+
+    assert_eq!(
+        nested.as_deref(),
+        Some("declares licence `Apache-2.0`, expected MIT")
+    );
+    assert_eq!(redirected, None);
 }
