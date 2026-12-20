@@ -179,8 +179,10 @@ library (syn) {
   leakage_power_unit : "nW" ;
   define (bork, pin, string) ;
   cell (c) {
-    cell_leakage_power : 1.0 ;
     test_cell () {
+      vendor_extension ;
+      arbitrary_payload ( "quoted } ) { (" ) { data ; }
+
       pin (TA) {
         direction : input
         timing () { related_pin : "TZ" timing_sense : positive_unate }
@@ -188,7 +190,11 @@ library (syn) {
       }
       ff (IQ, QN) { clock : "CLK" ; }
     }
-    pin (A) { direction : input ; capacitance : 1.0 ; }
+    pin (A) {
+      timing () { vendor_extension ; }
+      direction : input ; capacitance : 1.0 ;
+    }
+    cell_leakage_power : 1.0 ;
     internal_power () {
       related_pin : "A" ;
       related_pg_pin : VDD ;
@@ -209,7 +215,7 @@ library (syn) {
         Some("VDD")
     );
     assert_eq!(cell.state_leakage[0].related_pg_pin.as_deref(), Some("VDD"));
-    assert_eq!(lib.skipped_groups, ["test_cell"]);
+    assert_eq!(lib.skipped_groups, ["test_cell", "timing"]);
 }
 
 #[test]
@@ -218,10 +224,12 @@ fn skipped_group_names_are_bounded() {
     for n in 0..40 {
         src.push_str(&format!("  grp{n} () {{ }}\n"));
     }
+    // Once the name limit is reached, count each omitted group occurrence.
+    src.push_str("  grp0 () { }\n  grp39 () { }\n");
     src.push_str("  cell (c) { cell_leakage_power : 1.0 ; }\n}\n");
     let lib = Library::parse(&src).unwrap();
     assert_eq!(lib.skipped_groups.len(), MAX_SKIPPED_GROUPS);
-    assert_eq!(lib.skipped_groups_omitted, 40 - MAX_SKIPPED_GROUPS);
+    assert_eq!(lib.skipped_groups_omitted, 41 - MAX_SKIPPED_GROUPS);
     assert_eq!(lib.skipped_groups[0], "grp0");
     assert_close!(lib.cell("c").unwrap().leakage_power_w, 1.0e-9);
 }
@@ -1025,6 +1033,18 @@ fn invalid_numbers_are_structured_errors() {
 }
 
 #[test]
+fn nested_value_lists_are_not_silently_discarded() {
+    let src = power_lib("", r#"rise_power (scalar) { values ("1", ("2")) ; }"#);
+    assert_eq!(
+        parse_error(&src),
+        Error::UnexpectedToken {
+            line: line_of(&src, "values ("),
+            expected: "a number or a quoted number list",
+        }
+    );
+}
+
+#[test]
 fn axis_breakpoints_must_be_nonnegative_and_strictly_increasing() {
     let template = |index: &str| {
         format!("lu_table_template (t) {{ variable_1 : input_net_transition ; index_1 (\"{index}\") ; }}")
@@ -1389,4 +1409,200 @@ fn unterminated_constructs_are_structured_errors() {
 
     let src = "library (syn) {\n  /* never closed\n  cell (c) { area : 1.0 ; }\n}\n";
     assert_eq!(parse_error(src), Error::UnterminatedComment { line: 2 });
+}
+
+#[test]
+fn empty_axes_are_rejected_in_templates_and_overrides() {
+    let cases = [
+        (
+            SLEW_TEMPLATE.replace("index_1 (\"0.1, 0.2\")", "index_1 ()"),
+            "rise_power (t) { values () ; }",
+            "index_1 ()",
+        ),
+        (
+            TWO_D_TEMPLATE.replace("index_2 (\"1.0, 2.0, 3.0\")", "index_2 ()"),
+            "rise_power (t) { values () ; }",
+            "index_2 ()",
+        ),
+        (
+            SLEW_TEMPLATE.to_owned(),
+            "rise_power (t) { index_1 () ; values () ; }",
+            "index_1 ()",
+        ),
+        (
+            TWO_D_TEMPLATE.to_owned(),
+            "rise_power (t) { index_2 () ; values () ; }",
+            "index_2 ()",
+        ),
+    ];
+    for (template, rise, needle) in cases {
+        let src = power_lib(&template, rise);
+        let error = parse_error(&src);
+        assert!(matches!(error, Error::InvalidAxis { .. }));
+        assert_eq!(error.line(), line_of(&src, needle));
+    }
+}
+
+#[test]
+fn two_dimensional_tables_require_each_row_to_match_even_with_the_right_total() {
+    for values in [
+        r#""1", "2, 3, 4, 5, 6""#,
+        r#""1, 2, 3, 4, 5, 6""#,
+        r#""1, 2", "3, 4", "5, 6""#,
+    ] {
+        let rise = format!("rise_power (t) {{ values ({values}) ; }}");
+        let src = power_lib(TWO_D_TEMPLATE, &rise);
+        assert_eq!(
+            parse_error(&src),
+            Error::TableRowShapeMismatch {
+                line: line_of(&src, "values ("),
+                expected_rows: 2,
+                expected_cols: 3,
+            }
+        );
+    }
+
+    let src = power_lib(
+        TWO_D_TEMPLATE,
+        r#"rise_power (t) {
+            index_2 ("1, 2") ;
+            values (
+                "1",
+                "2, 3, 4"
+            ) ;
+        }"#,
+    );
+    assert_eq!(
+        parse_error(&src),
+        Error::TableRowShapeMismatch {
+            line: line_of(&src, r#""1","#),
+            expected_rows: 2,
+            expected_cols: 2,
+        }
+    );
+}
+
+#[test]
+fn scalar_tables_and_templates_cannot_discard_declared_axes() {
+    for index in ["index_1", "index_2"] {
+        let rise = format!(r#"rise_power (scalar) {{ {index} ("1, 2") ; values ("1") ; }}"#);
+        let src = power_lib("", &rise);
+        assert_eq!(
+            parse_error(&src),
+            Error::UnsupportedAttribute {
+                line: line_of(&src, &rise),
+                attribute: index.to_owned(),
+            }
+        );
+    }
+    for template in [
+        r#"lu_table_template (t) { variable_2 : input_net_transition ; index_2 ("1") ; }"#,
+        r#"lu_table_template (t) { index_2 ("1") ; }"#,
+        r#"lu_table_template (t) { }"#,
+    ] {
+        let src = power_lib(template, r#"rise_power (t) { values ("1") ; }"#);
+        assert_eq!(
+            parse_error(&src),
+            Error::MissingAttribute {
+                line: line_of(&src, template),
+                attribute: "variable_1",
+            }
+        );
+    }
+
+    for (extra, dimension) in [
+        (r#"index_3 ("1") ;"#, 3),
+        (r#"variable_4 : input_net_transition ; index_4 ("1") ;"#, 4),
+    ] {
+        let template = SLEW_TEMPLATE.replace(" }", &format!(" {extra} }}"));
+        let src = power_lib(&template, r#"rise_power (t) { values ("1, 2") ; }"#);
+        assert_eq!(
+            parse_error(&src),
+            Error::UnsupportedTableDimension {
+                line: line_of(&src, extra),
+                dimensions: dimension,
+            }
+        );
+    }
+}
+
+#[test]
+fn si_conversion_must_produce_finite_quantities() {
+    let cases = [
+        ("voltage_unit : \"10V\" ;", "nom_voltage : 1e308 ;"),
+        (
+            "leakage_power_unit : \"10W\" ;",
+            "default_cell_leakage_power : 1e308 ;",
+        ),
+        (
+            "leakage_power_unit : \"10W\" ;",
+            "cell (c) { cell_leakage_power : 1e308 ; }",
+        ),
+        (
+            "leakage_power_unit : \"10W\" ;",
+            "cell (c) { leakage_power () { value : 1e308 ; } }",
+        ),
+        (
+            "capacitive_load_unit (10, F) ;",
+            "cell (c) { pin (A) { capacitance : 1e308 ; } }",
+        ),
+    ];
+    for (unit, body) in cases {
+        let src = format!("library (syn) {{\n{unit}\n{body}\n}}");
+        let error = parse_error(&src);
+        assert!(matches!(error, Error::NonFiniteValue { .. }));
+        assert_eq!(error.line(), 3);
+    }
+
+    let src = power_lib(SLEW_TEMPLATE, r#"rise_power (t) { values ("1e308, 2") ; }"#)
+        .replace("1.0, pf", "10, F");
+    let error = parse_error(&src);
+    assert!(matches!(error, Error::NonFiniteValue { .. }));
+    assert_eq!(error.line(), line_of(&src, "1e308"));
+
+    let src = power_lib(
+        &SLEW_TEMPLATE.replace("0.1, 0.2", "0, 1e308"),
+        r#"rise_power (t) { values ("1, 2") ; }"#,
+    )
+    .replace("1ns", "10s");
+    let error = parse_error(&src);
+    assert!(matches!(error, Error::NonFiniteValue { .. }));
+    assert_eq!(error.line(), line_of(&src, "1e308"));
+}
+
+#[test]
+fn effective_axes_must_be_strictly_increasing_after_si_conversion() {
+    let template = SLEW_TEMPLATE.replace("0.1, 0.2", "0, 1e-316");
+    let cases = [
+        (template.as_str(), r#"rise_power (t) { values ("1, 2") ; }"#),
+        (
+            SLEW_TEMPLATE,
+            r#"rise_power (t) { index_1 ("0, 1e-316") ; values ("1, 2") ; }"#,
+        ),
+    ];
+    for (template, rise) in cases {
+        let src = power_lib(template, rise);
+        assert_eq!(
+            parse_error(&src),
+            Error::InvalidAxis {
+                line: line_of(&src, "1e-316"),
+                variable: "input_net_transition".to_owned(),
+            }
+        );
+    }
+}
+
+#[test]
+fn skipped_groups_still_require_balanced_delimiters() {
+    for body in ["vendor_extension (", "nested {"] {
+        let src = format!("library (syn) {{\ncell (c) {{\npin (A) {{\ntiming () {{ {body}");
+        let error = parse_error(&src);
+        assert!(matches!(error, Error::UnterminatedGroup { .. }));
+        assert_eq!(error.line(), 4);
+    }
+    let src = "library (syn) { cell (c) { pin (A) { timing () { payload ( } } } }";
+    assert!(matches!(
+        parse_error(src),
+        Error::UnterminatedGroup { .. } | Error::UnexpectedToken { .. }
+    ));
 }

@@ -1,7 +1,6 @@
-//! Generic Liberty statement reader: a tokenizer and a recursive group parser.
+//! Liberty statement reader: a tokenizer and a recursive group parser.
 //!
-//! The reader accepts the two statement forms of the Liberty syntax and keeps
-//! every group, power-related or not, in one tree:
+//! The reader accepts the two statement forms of the Liberty syntax:
 //!
 //! - `group_name (name) { ... statements ... }`
 //! - `attribute_name : attribute_value ;` and `attribute_name (parameters) ;`
@@ -12,9 +11,9 @@
 //! missing ends at a line break or at the start of the next statement, as in
 //! published examples that omit the terminator.
 //!
-//! Nothing here interprets an attribute. Malformed content inside a group that
-//! the caller never inspects cannot fail the parse unless it leaves a string,
-//! comment, parenthesis or brace open.
+//! Attribute values are interpreted by the caller. Only power-related group
+//! bodies are parsed as statements. Other groups keep their name and arguments
+//! for diagnostics; their bodies are skipped while checking balanced delimiters.
 
 use super::Error;
 
@@ -200,12 +199,12 @@ struct Parser {
 }
 
 impl Parser {
-    fn statements(&mut self, open: Option<usize>) -> Result<Vec<Statement>, Error> {
+    fn statements(&mut self, open: Option<(&str, usize)>) -> Result<Vec<Statement>, Error> {
         let mut statements = Vec::new();
         loop {
             let Some(next) = self.tokens.get(self.pos) else {
                 return match open {
-                    Some(line) => Err(Error::UnterminatedGroup { line }),
+                    Some((_, line)) => Err(Error::UnterminatedGroup { line }),
                     None => Ok(statements),
                 };
             };
@@ -216,7 +215,7 @@ impl Parser {
                 }
                 Token::Word(name) => {
                     let name = name.clone();
-                    let statement = self.statement(&name, next.line)?;
+                    let statement = self.statement(&name, next.line, open.map(|(name, _)| name))?;
                     statements.push(statement);
                 }
                 _ => {
@@ -229,7 +228,12 @@ impl Parser {
         }
     }
 
-    fn statement(&mut self, name: &str, line: usize) -> Result<Statement, Error> {
+    fn statement(
+        &mut self,
+        name: &str,
+        line: usize,
+        parent: Option<&str>,
+    ) -> Result<Statement, Error> {
         self.pos += 1;
         match self.tokens.get(self.pos) {
             Some(Value {
@@ -244,14 +248,14 @@ impl Parser {
                 ..
             }) => {
                 self.pos += 1;
-                self.parenthesized(name, line)
+                self.parenthesized(name, line, parent)
             }
             Some(Value {
                 token: Token::LBrace,
                 ..
             }) => {
                 self.pos += 1;
-                self.group(name, line, Vec::new())
+                self.group(name, line, Vec::new(), parent)
             }
             _ => Err(Error::UnexpectedToken {
                 line,
@@ -260,7 +264,12 @@ impl Parser {
         }
     }
 
-    fn parenthesized(&mut self, name: &str, line: usize) -> Result<Statement, Error> {
+    fn parenthesized(
+        &mut self,
+        name: &str,
+        line: usize,
+        parent: Option<&str>,
+    ) -> Result<Statement, Error> {
         let mut args = Vec::new();
         let mut depth = 1;
         loop {
@@ -276,12 +285,12 @@ impl Parser {
                         break;
                     }
                 }
-                _ => {
-                    if depth == 1 {
-                        args.push(value.clone());
-                    }
-                }
+                Token::LBrace | Token::RBrace => return Err(Error::UnterminatedGroup { line }),
+                _ => {}
             }
+            // Preserve nested tokens so typed attributes cannot silently
+            // discard malformed nested lists.
+            args.push(value.clone());
         }
         let attribute = Attribute {
             name: name.to_owned(),
@@ -294,7 +303,7 @@ impl Parser {
                 ..
             }) => {
                 self.pos += 1;
-                self.group(name, line, attribute.values)
+                self.group(name, line, attribute.values, parent)
             }
             Some(Value {
                 token: Token::Semi, ..
@@ -306,15 +315,52 @@ impl Parser {
         }
     }
 
-    fn group(&mut self, name: &str, line: usize, args: Vec<Value>) -> Result<Statement, Error> {
+    fn group(
+        &mut self,
+        name: &str,
+        line: usize,
+        args: Vec<Value>,
+        parent: Option<&str>,
+    ) -> Result<Statement, Error> {
         let brace_line = self.tokens.get(self.pos - 1).map_or(line, |v| v.line);
-        let body = self.statements(Some(brace_line))?;
+        let body = if interpreted_group(parent, name) {
+            self.statements(Some((name, brace_line)))?
+        } else {
+            self.skip_body(brace_line)?;
+            Vec::new()
+        };
         Ok(Statement::Group(Group {
             name: name.to_owned(),
             line,
             args,
             body,
         }))
+    }
+
+    fn skip_body(&mut self, line: usize) -> Result<(), Error> {
+        let mut delimiters = vec![(Token::RBrace, line)];
+        while let Some((closing, opening_line)) = delimiters.last() {
+            let Some(next) = self.tokens.get(self.pos) else {
+                return Err(Error::UnterminatedGroup {
+                    line: *opening_line,
+                });
+            };
+            self.pos += 1;
+            match next.token {
+                Token::LBrace => delimiters.push((Token::RBrace, next.line)),
+                Token::LParen => delimiters.push((Token::RParen, next.line)),
+                Token::RBrace | Token::RParen => {
+                    if next.token != *closing {
+                        return Err(Error::UnterminatedGroup {
+                            line: *opening_line,
+                        });
+                    }
+                    delimiters.pop();
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     fn starts_statement_after(&self, index: usize) -> bool {
@@ -362,4 +408,20 @@ impl Parser {
             values,
         })
     }
+}
+
+// Match the group hierarchy consumed by the typed reader in mod.rs. Names
+// nested in skipped groups never enter the power model.
+fn interpreted_group(parent: Option<&str>, name: &str) -> bool {
+    matches!(
+        (parent, name),
+        (None, "library")
+            | (
+                Some("library"),
+                "cell" | "lu_table_template" | "power_lut_template"
+            )
+            | (Some("cell"), "pin" | "leakage_power" | "internal_power")
+            | (Some("pin"), "internal_power")
+            | (Some("internal_power"), "rise_power" | "fall_power")
+    )
 }

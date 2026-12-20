@@ -102,11 +102,11 @@
 //! `lu_table_template`/`power_lut_template` group. `index_1` and `index_2`
 //! given in the table replace the template breakpoints for that table
 //! (Reference Manual, ch. 1, p. 1-70). Breakpoints must be non-negative and
-//! strictly increasing (Vol. 1, ch. 8, "Template Breakpoints", p. 8-17). The
-//! quoted `values` groups are concatenated in order and read row-major: the
-//! first `nindex_2` numbers belong to the first `index_1` breakpoint. Only the
-//! total count is checked, against the product of the index lengths. Values
-//! are stored in joules, axes in seconds or farads.
+//! strictly increasing (Vol. 1, ch. 8, "Template Breakpoints", p. 8-17), including
+//! after conversion to SI. Every axis must contain at least one breakpoint.
+//! Two-dimensional tables require one row per `index_1` breakpoint and one
+//! value per `index_2` breakpoint in every row. Validated values are stored
+//! row-major in joules, axes in seconds or farads.
 //!
 //! Supported axis variables are `input_net_transition` and
 //! `total_output_net_capacitance` (the `lu_table_template` names) and
@@ -223,7 +223,7 @@ impl Units {
 pub struct Axis {
     /// The quantity measured along the axis.
     pub variable: Variable,
-    /// Strictly increasing breakpoints, in seconds or farads.
+    /// Nonempty, strictly increasing breakpoints, in seconds or farads.
     pub breakpoints: Vec<f64>,
 }
 
@@ -351,7 +351,8 @@ pub struct Library {
     pub cells: Vec<Cell>,
     /// Distinct names of skipped groups, at most [`MAX_SKIPPED_GROUPS`].
     pub skipped_groups: Vec<String>,
-    /// Distinct skipped group names beyond [`MAX_SKIPPED_GROUPS`].
+    /// Skipped group occurrences whose names could not be retained after
+    /// reaching [`MAX_SKIPPED_GROUPS`], including repeated omitted names.
     pub skipped_groups_omitted: usize,
 }
 
@@ -430,7 +431,7 @@ pub enum Error {
         /// Offending text.
         text: String,
     },
-    /// A number is `nan` or infinite.
+    /// A number or its SI conversion is `nan` or infinite.
     NonFiniteValue {
         /// Line of the number.
         line: usize,
@@ -489,14 +490,23 @@ pub enum Error {
     /// The number of table values differs from the product of the index
     /// lengths.
     TableShapeMismatch {
-        /// Line of the table group.
+        /// Line of the values attribute.
         line: usize,
         /// Required number of values.
         expected: usize,
         /// Number of values found.
         found: usize,
     },
-    /// Axis breakpoints are negative or not strictly increasing.
+    /// A two-dimensional table has an incorrect row count or row width.
+    TableRowShapeMismatch {
+        /// Line of the values attribute or offending row.
+        line: usize,
+        /// Required number of rows.
+        expected_rows: usize,
+        /// Required number of values per row.
+        expected_cols: usize,
+    },
+    /// Axis breakpoints are empty, negative or not strictly increasing.
     InvalidAxis {
         /// Line of the index attribute.
         line: usize,
@@ -526,6 +536,7 @@ impl Error {
             | Self::UnsupportedAttribute { line, .. }
             | Self::UnsupportedGroup { line, .. }
             | Self::TableShapeMismatch { line, .. }
+            | Self::TableRowShapeMismatch { line, .. }
             | Self::InvalidAxis { line, .. } => *line,
         }
     }
@@ -594,10 +605,18 @@ impl fmt::Display for Error {
                     "table at line {line} holds {found} values where the index lengths require {expected}"
                 )
             }
+            Self::TableRowShapeMismatch {
+                line,
+                expected_rows,
+                expected_cols,
+            } => write!(
+                f,
+                "table at line {line} must have {expected_rows} rows of {expected_cols} values each"
+            ),
             Self::InvalidAxis { line, variable } => {
                 write!(
                     f,
-                    "axis {variable:?} at line {line} must be non-negative and strictly increasing"
+                    "axis {variable:?} at line {line} must be nonempty, non-negative and strictly increasing"
                 )
             }
         }
@@ -641,11 +660,11 @@ fn read_library(group: &Group) -> Result<Library, Error> {
     };
     if let Some(attribute) = group.attribute("default_cell_leakage_power") {
         reader.default_leakage_w =
-            single_number(attribute)? * leakage_scale(&units, attribute.line)?;
+            scaled_number(attribute, leakage_scale(&units, attribute.line)?)?;
     }
     let nom_voltage_v = group
         .attribute("nom_voltage")
-        .map(|attribute| single_number(attribute).map(|volts| volts * units.voltage_v))
+        .map(|attribute| scaled_number(attribute, units.voltage_v))
         .transpose()?;
     let mut cells = Vec::new();
     for statement in &group.body {
@@ -695,7 +714,11 @@ fn read_cell(group: &Group, reader: &mut Reader) -> Result<Cell, Error> {
             Statement::Attribute(attribute) if attribute.name == "cell_leakage_power" => {
                 let watts = single_number(attribute)?;
                 if watts >= 0.0 {
-                    cell.leakage_power_w = watts * leakage_scale(&reader.units, attribute.line)?;
+                    cell.leakage_power_w = scale_value(
+                        watts,
+                        leakage_scale(&reader.units, attribute.line)?,
+                        attribute.line,
+                    )?;
                 }
             }
             Statement::Group(sub) => match sub.name.as_str() {
@@ -723,8 +746,10 @@ fn read_pin(group: &Group, cell: &mut Cell, reader: &mut Reader) -> Result<(), E
     for statement in &group.body {
         match statement {
             Statement::Attribute(attribute) if attribute.name == "capacitance" => {
-                pin.capacitance_f =
-                    Some(single_number(attribute)? * reader.capacitance_scale(attribute.line)?);
+                pin.capacitance_f = Some(scaled_number(
+                    attribute,
+                    reader.capacitance_scale(attribute.line)?,
+                )?);
             }
             Statement::Group(sub) => match sub.name.as_str() {
                 "internal_power" => {
@@ -754,7 +779,10 @@ fn read_leakage_power(group: &Group, units: &Units) -> Result<StateLeakage, Erro
                     related_pg_pin = Some(string_attribute(attribute, "a pin name")?.to_owned())
                 }
                 "value" => {
-                    watts = Some(single_number(attribute)? * leakage_scale(units, attribute.line)?)
+                    watts = Some(scaled_number(
+                        attribute,
+                        leakage_scale(units, attribute.line)?,
+                    )?)
                 }
                 other => {
                     return Err(Error::UnsupportedAttribute {
@@ -869,7 +897,14 @@ impl Reader<'_> {
                             dimensions: 3,
                         })
                     }
-                    "values" => values = Some(number_list(attribute)?),
+                    "values" => {
+                        let rows = attribute
+                            .values
+                            .iter()
+                            .map(numbers_in_value)
+                            .collect::<Result<Vec<_>, _>>()?;
+                        values = Some((attribute, rows));
+                    }
                     other => {
                         return Err(Error::UnsupportedAttribute {
                             line: attribute.line,
@@ -885,7 +920,7 @@ impl Reader<'_> {
                 }
             }
         }
-        let values = values.ok_or(Error::MissingAttribute {
+        let (values, rows) = values.ok_or(Error::MissingAttribute {
             line: group.line,
             attribute: "values",
         })?;
@@ -893,46 +928,67 @@ impl Reader<'_> {
             line: group.line,
             unit: "capacitive_load_unit",
         })?;
-        let values: Vec<f64> = values.into_iter().map(|value| value * joules).collect();
-        if template == "scalar" {
-            check_shape(values.len(), 1, group.line)?;
-            return Ok(PowerTable {
-                template,
-                axes: Vec::new(),
-                values,
-                ncols: 1,
-            });
-        }
-        let table_template = self.resolve_template(&template, template_line)?;
-        let mut axes = Vec::with_capacity(table_template.axes.len());
-        let mut expected = 1;
-        for (position, template_axis) in table_template.axes.iter().enumerate() {
+        let template_axes = if template == "scalar" {
+            Vec::new()
+        } else {
+            self.resolve_template(&template, template_line)?.axes
+        };
+        let mut axes = Vec::with_capacity(template_axes.len());
+        for (position, template_axis) in template_axes.into_iter().enumerate() {
             let breakpoints = match index[position].take() {
                 Some((line, raw)) => self.scale_axis(template_axis.variable, raw, line)?,
-                None => template_axis.breakpoints.clone(),
+                None => template_axis.breakpoints,
             };
-            expected *= breakpoints.len();
             axes.push(Axis {
                 variable: template_axis.variable,
                 breakpoints,
             });
         }
-        if let Some((line, _)) = index.into_iter().flatten().next() {
-            return Err(Error::UnsupportedAttribute {
-                line,
-                attribute: "index_2".to_owned(),
-            });
+        for (position, extra) in index.into_iter().enumerate() {
+            if let Some((line, _)) = extra {
+                return Err(Error::UnsupportedAttribute {
+                    line,
+                    attribute: format!("index_{}", position + 1),
+                });
+            }
         }
-        check_shape(values.len(), expected, group.line)?;
-        let ncols = match axes.as_slice() {
-            [_, second] => second.breakpoints.len(),
-            _ => 1,
-        };
+
+        let nrows = axes.first().map_or(1, |axis| axis.breakpoints.len());
+        let ncols = axes.get(1).map_or(1, |axis| axis.breakpoints.len());
+        let expected = nrows.checked_mul(ncols).ok_or(Error::UnexpectedToken {
+            line: values.line,
+            expected: "table dimensions that fit in usize",
+        })?;
+        check_shape(rows.iter().map(Vec::len).sum(), expected, values.line)?;
+        if axes.len() == 2 {
+            if rows.len() != nrows {
+                return Err(Error::TableRowShapeMismatch {
+                    line: values.line,
+                    expected_rows: nrows,
+                    expected_cols: ncols,
+                });
+            }
+            for (row, source) in rows.iter().zip(&values.values) {
+                if row.len() != ncols {
+                    return Err(Error::TableRowShapeMismatch {
+                        line: source.line,
+                        expected_rows: nrows,
+                        expected_cols: ncols,
+                    });
+                }
+            }
+        }
+        let mut scaled = Vec::with_capacity(expected);
+        for (row, source) in rows.into_iter().zip(&values.values) {
+            for value in row {
+                scaled.push(scale_value(value, joules, source.line)?);
+            }
+        }
         Ok(PowerTable {
             ncols,
             template,
             axes,
-            values,
+            values: scaled,
         })
     }
 
@@ -955,11 +1011,32 @@ impl Reader<'_> {
     }
 
     fn read_template(&self, group: &Group) -> Result<TableTemplate, Error> {
-        if let Some(attribute) = group.attribute("variable_3") {
-            return Err(Error::UnsupportedTableDimension {
-                line: attribute.line,
-                dimensions: 3,
-            });
+        for statement in &group.body {
+            let Statement::Attribute(attribute) = statement else {
+                continue;
+            };
+            let Some(suffix) = attribute
+                .name
+                .strip_prefix("variable_")
+                .or_else(|| attribute.name.strip_prefix("index_"))
+            else {
+                continue;
+            };
+            match suffix.parse::<usize>() {
+                Ok(dimensions) if dimensions > 2 => {
+                    return Err(Error::UnsupportedTableDimension {
+                        line: attribute.line,
+                        dimensions,
+                    });
+                }
+                _ if matches!(suffix, "1" | "2") => {}
+                _ => {
+                    return Err(Error::UnsupportedAttribute {
+                        line: attribute.line,
+                        attribute: attribute.name.clone(),
+                    });
+                }
+            }
         }
         let mut axes = Vec::new();
         for position in 1..=2 {
@@ -969,12 +1046,12 @@ impl Reader<'_> {
                 .transpose()?;
             let index = group.attribute(&format!("index_{position}"));
             match (variable, index) {
-                (None, None) => break,
+                (None, None) if position == 2 => break,
                 (Some(variable), Some(index)) => axes.push(Axis {
                     variable,
                     breakpoints: self.scale_axis(variable, number_list(index)?, index.line)?,
                 }),
-                (None, Some(_)) => {
+                (None, _) => {
                     return Err(Error::MissingAttribute {
                         line: group.line,
                         attribute: if position == 1 {
@@ -1004,17 +1081,25 @@ impl Reader<'_> {
         raw: Vec<f64>,
         line: usize,
     ) -> Result<Vec<f64>, Error> {
-        if raw.iter().any(|value| *value < 0.0) || raw.windows(2).any(|w| w[0] >= w[1]) {
-            return Err(Error::InvalidAxis {
-                line,
-                variable: variable.name().to_owned(),
-            });
+        let invalid_axis = || Error::InvalidAxis {
+            line,
+            variable: variable.name().to_owned(),
+        };
+        if raw.is_empty() || raw.iter().any(|value| *value < 0.0) {
+            return Err(invalid_axis());
         }
         let scale = match variable.quantity() {
             Quantity::Time => self.units.time_s,
             Quantity::Capacitance => self.capacitance_scale(line)?,
         };
-        Ok(raw.into_iter().map(|value| value * scale).collect())
+        let scaled = raw
+            .into_iter()
+            .map(|value| scale_value(value, scale, line))
+            .collect::<Result<Vec<_>, _>>()?;
+        if scaled.windows(2).any(|w| w[0] >= w[1]) {
+            return Err(invalid_axis());
+        }
+        Ok(scaled)
     }
 
     fn capacitance_scale(&self, line: usize) -> Result<f64, Error> {
@@ -1156,22 +1241,23 @@ fn axis_variable(attribute: &Attribute) -> Result<Variable, Error> {
 fn number_list(attribute: &Attribute) -> Result<Vec<f64>, Error> {
     let mut numbers = Vec::new();
     for value in &attribute.values {
-        match &value.token {
-            Token::Str(text) => numbers.extend(
-                text.split(',')
-                    .map(|piece| number(piece, value.line))
-                    .collect::<Result<Vec<_>, _>>()?,
-            ),
-            Token::Word(word) => numbers.push(number(word, value.line)?),
-            _ => {
-                return Err(Error::UnexpectedToken {
-                    line: value.line,
-                    expected: "a number or a quoted number list",
-                })
-            }
-        }
+        numbers.extend(numbers_in_value(value)?);
     }
     Ok(numbers)
+}
+
+fn numbers_in_value(value: &Value) -> Result<Vec<f64>, Error> {
+    match &value.token {
+        Token::Str(text) => text
+            .split(',')
+            .map(|piece| number(piece, value.line))
+            .collect(),
+        Token::Word(word) => Ok(vec![number(word, value.line)?]),
+        _ => Err(Error::UnexpectedToken {
+            line: value.line,
+            expected: "a number or a quoted number list",
+        }),
+    }
 }
 
 fn number(text: &str, line: usize) -> Result<f64, Error> {
@@ -1220,4 +1306,20 @@ fn string_attribute<'a>(
 fn single_number(attribute: &Attribute) -> Result<f64, Error> {
     let value = single(attribute, "a number")?;
     number(string_value(value, "a number")?, value.line)
+}
+
+fn scale_value(value: f64, scale: f64, line: usize) -> Result<f64, Error> {
+    let scaled = value * scale;
+    if scaled.is_finite() {
+        Ok(scaled)
+    } else {
+        Err(Error::NonFiniteValue {
+            line,
+            text: format!("{value:e} x {scale:e}"),
+        })
+    }
+}
+
+fn scaled_number(attribute: &Attribute, scale: f64) -> Result<f64, Error> {
+    scale_value(single_number(attribute)?, scale, attribute.line)
 }
