@@ -472,6 +472,13 @@ pub enum Error {
         /// Name of the missing attribute.
         attribute: &'static str,
     },
+    /// A group declares a single-valued power attribute more than once.
+    DuplicateAttribute {
+        /// Line of the repeated declaration.
+        line: usize,
+        /// Name of the repeated attribute.
+        attribute: String,
+    },
     /// An interpreted power group holds an attribute the reader does not
     /// support.
     UnsupportedAttribute {
@@ -540,6 +547,7 @@ impl Error {
             | Self::UnknownTemplate { line, .. }
             | Self::MissingTemplateName { line }
             | Self::MissingAttribute { line, .. }
+            | Self::DuplicateAttribute { line, .. }
             | Self::UnsupportedAttribute { line, .. }
             | Self::UnsupportedGroup { line, .. }
             | Self::DuplicatePowerTable { line, .. }
@@ -596,6 +604,9 @@ impl fmt::Display for Error {
             }
             Self::MissingAttribute { line, attribute } => {
                 write!(f, "missing {attribute} in the group at line {line}")
+            }
+            Self::DuplicateAttribute { line, attribute } => {
+                write!(f, "duplicate attribute {attribute:?} at line {line}")
             }
             Self::UnsupportedAttribute { line, attribute } => {
                 write!(f, "unsupported attribute {attribute:?} at line {line}")
@@ -926,7 +937,10 @@ impl Reader<'_> {
                     "values" => {
                         let rows = attribute
                             .list_items()
-                            .map(numbers_in_value)
+                            .map(|item| {
+                                let source = item?;
+                                Ok((source.line, numbers_in_value(source)?))
+                            })
                             .collect::<Result<Vec<_>, _>>()?;
                         values = Some((attribute, rows));
                     }
@@ -984,7 +998,11 @@ impl Reader<'_> {
             line: values.line,
             expected: "table dimensions that fit in usize",
         })?;
-        check_shape(rows.iter().map(Vec::len).sum(), expected, values.line)?;
+        check_shape(
+            rows.iter().map(|(_, row)| row.len()).sum(),
+            expected,
+            values.line,
+        )?;
         if axes.len() == 2 {
             if rows.len() != nrows {
                 return Err(Error::TableRowShapeMismatch {
@@ -993,10 +1011,10 @@ impl Reader<'_> {
                     expected_cols: ncols,
                 });
             }
-            for (row, source) in rows.iter().zip(values.list_items()) {
+            for (line, row) in &rows {
                 if row.len() != ncols {
                     return Err(Error::TableRowShapeMismatch {
-                        line: source.line,
+                        line: *line,
                         expected_rows: nrows,
                         expected_cols: ncols,
                     });
@@ -1004,9 +1022,9 @@ impl Reader<'_> {
             }
         }
         let mut scaled = Vec::with_capacity(expected);
-        for (row, source) in rows.into_iter().zip(values.list_items()) {
+        for (line, row) in rows {
             for value in row {
-                scaled.push(scale_value(value, joules, source.line)?);
+                scaled.push(scale_value(value, joules, line)?);
             }
         }
         Ok(PowerTable {
@@ -1036,8 +1054,8 @@ impl Reader<'_> {
     }
 
     fn read_template(&self, group: &Group) -> Result<TableTemplate, Error> {
+        parse::check_declarations(Some(&group.name), &group.body)?;
         for statement in &group.body {
-            statement.check_form(Some(&group.name))?;
             let Statement::Attribute(attribute) = statement else {
                 continue;
             };
@@ -1263,7 +1281,7 @@ fn axis_variable(attribute: &Attribute) -> Result<Variable, Error> {
 fn number_list(attribute: &Attribute) -> Result<Vec<f64>, Error> {
     let mut numbers = Vec::new();
     for value in attribute.list_items() {
-        numbers.extend(numbers_in_value(value)?);
+        numbers.extend(numbers_in_value(value?)?);
     }
     Ok(numbers)
 }

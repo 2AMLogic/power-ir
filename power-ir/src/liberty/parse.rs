@@ -15,6 +15,8 @@
 //! bodies are parsed as statements. Other groups keep their name and arguments
 //! for diagnostics; their bodies are skipped while checking balanced delimiters.
 
+use std::collections::HashSet;
+
 use super::Error;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,10 +49,18 @@ pub(crate) struct Attribute {
 }
 
 impl Attribute {
-    pub fn list_items(&self) -> impl Iterator<Item = &Value> {
-        self.values
-            .iter()
-            .filter(|value| value.token != Token::Comma)
+    pub fn list_items(&self) -> impl Iterator<Item = Result<&Value, Error>> {
+        self.values.iter().enumerate().filter_map(|(i, value)| {
+            if value.token != Token::Comma {
+                return Some(Ok(value));
+            }
+            let empty_entry =
+                i == 0 || self.values[i - 1].token == Token::Comma || i + 1 == self.values.len();
+            empty_entry.then_some(Err(Error::UnexpectedToken {
+                line: value.line,
+                expected: "a nonempty numeric list entry",
+            }))
+        })
     }
 }
 
@@ -75,24 +85,37 @@ enum Form {
     Complex,
 }
 
-impl Statement {
-    pub fn check_form(&self, parent: Option<&str>) -> Result<(), Error> {
-        let (name, line, actual) = match self {
-            Self::Group(group) => (group.name.as_str(), group.line, Form::Group),
-            Self::Attribute(attr) => (attr.name.as_str(), attr.line, attr.form),
+pub(super) fn check_declarations(
+    parent: Option<&str>,
+    statements: &[Statement],
+) -> Result<(), Error> {
+    let mut attributes = HashSet::new();
+    for statement in statements {
+        let (name, line, actual) = match statement {
+            Statement::Group(group) => (group.name.as_str(), group.line, Form::Group),
+            Statement::Attribute(attr) => (attr.name.as_str(), attr.line, attr.form),
         };
-        match expected_form(parent, name) {
-            Some(expected) if expected != actual => Err(Error::UnexpectedToken {
+        let Some(expected) = expected_form(parent, name) else {
+            continue;
+        };
+        if expected != actual {
+            return Err(Error::UnexpectedToken {
                 line,
                 expected: match expected {
                     Form::Group => "a group with a body",
                     Form::Simple => "a simple attribute with `:`",
                     Form::Complex => "a parenthesized attribute",
                 },
-            }),
-            _ => Ok(()),
+            });
+        }
+        if actual != Form::Group && !attributes.insert(name) {
+            return Err(Error::DuplicateAttribute {
+                line,
+                attribute: name.to_owned(),
+            });
         }
     }
+    Ok(())
 }
 
 pub(crate) fn parse(src: &str) -> Result<Vec<Statement>, Error> {
@@ -239,28 +262,22 @@ struct Parser {
 impl Parser {
     fn statements(&mut self, open: Option<(&str, usize)>) -> Result<Vec<Statement>, Error> {
         let mut statements = Vec::new();
+        let parent = open.map(|(name, _)| name);
         loop {
             let Some(next) = self.tokens.get(self.pos) else {
-                return match open {
-                    Some((_, line)) => Err(Error::UnterminatedGroup { line }),
-                    None => Ok(statements),
-                };
+                if let Some((_, line)) = open {
+                    return Err(Error::UnterminatedGroup { line });
+                }
+                break;
             };
             match &next.token {
                 Token::RBrace if open.is_some() => {
                     self.pos += 1;
-                    return Ok(statements);
+                    break;
                 }
                 Token::Word(name) => {
                     let name = name.clone();
-                    let parent = open.map(|(name, _)| name);
-                    let statement = self.statement(&name, next.line, parent)?;
-                    // A timing template may never be referenced by a power table.
-                    // Check its axis declarations when the reader resolves it.
-                    if !matches!(parent, Some("lu_table_template" | "power_lut_template")) {
-                        statement.check_form(parent)?;
-                    }
-                    statements.push(statement);
+                    statements.push(self.statement(&name, next.line, parent)?);
                 }
                 _ => {
                     return Err(Error::UnexpectedToken {
@@ -270,6 +287,12 @@ impl Parser {
                 }
             }
         }
+        // A timing template may never be referenced by a power table.
+        // Check its axis declarations when the reader resolves it.
+        if !matches!(parent, Some("lu_table_template" | "power_lut_template")) {
+            check_declarations(parent, &statements)?;
+        }
+        Ok(statements)
     }
 
     fn statement(

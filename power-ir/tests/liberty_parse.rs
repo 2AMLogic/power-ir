@@ -770,6 +770,96 @@ fn duplicate_power_tables_report_the_second_edge() {
     }
 }
 
+fn assert_duplicate_attribute(src: &str, declaration: &str, other: &str) {
+    assert!(src.contains(declaration), "fixture lacks {declaration}");
+    for (first, second) in [(declaration, other), (other, declaration)] {
+        let pair = format!("{first}\n/* repeated */ {second}");
+        let src = src.replacen(declaration, &pair, 1);
+        let error = parse_error(&src);
+        assert_eq!(
+            error,
+            Error::DuplicateAttribute {
+                line: line_of(&src, "/* repeated */"),
+                attribute: declaration.split_whitespace().next().unwrap().to_owned(),
+            },
+            "{pair}"
+        );
+    }
+}
+
+#[test]
+fn duplicate_library_and_cell_power_attributes_report_the_second_declaration() {
+    let src = LEAKAGE_LIB.replace(
+        r#"when : "!A !B" ;"#,
+        r#"when : "!A !B" ; related_pg_pin : VDD ;"#,
+    );
+    for (declaration, other) in [
+        (r#"time_unit : "1ns" ;"#, r#"time_unit : "1ps" ;"#),
+        (r#"voltage_unit : "1V" ;"#, r#"voltage_unit : "bogus" ;"#),
+        (
+            "capacitive_load_unit (1.0, pf) ;",
+            "capacitive_load_unit (1, ff) ;",
+        ),
+        (
+            r#"leakage_power_unit : "nW" ;"#,
+            r#"leakage_power_unit : "mW" ;"#,
+        ),
+        (
+            "default_cell_leakage_power : 0.25 ;",
+            "default_cell_leakage_power : 1 ;",
+        ),
+        ("nom_voltage : 0.9 ;", "nom_voltage : 1 ;"),
+        ("cell_leakage_power : 12.5 ;", "cell_leakage_power : -1 ;"),
+        ("capacitance : 1.5 ;", "capacitance : 2 ;"),
+        (r#"when : "!A !B" ;"#, r#"when : "A" ;"#),
+        ("related_pg_pin : VDD ;", "related_pg_pin : VCC ;"),
+        ("value : 20.0 ;", "value : 1 ;"),
+    ] {
+        assert_duplicate_attribute(&src, declaration, other);
+    }
+}
+
+#[test]
+fn duplicate_internal_power_and_axis_attributes_report_the_second_declaration() {
+    let src = POWER_LIB.replace(
+        r#"when : "!A" ;"#,
+        r#"when : "!A" ; related_pg_pin : VDD ;"#,
+    );
+    for (declaration, other) in [
+        (r#"related_pin : "A" ;"#, r#"related_pin : "B C" ;"#),
+        (r#"when : "!A" ;"#, r#"when : "A" ;"#),
+        ("related_pg_pin : VDD ;", "related_pg_pin : VCC ;"),
+        (
+            "variable_1 : input_net_transition ;",
+            "variable_1 : total_output_net_capacitance ;",
+        ),
+        (
+            "variable_2 : total_output_net_capacitance ;",
+            "variable_2 : input_net_transition ;",
+        ),
+        (r#"index_1 ("0.01, 0.05, 0.2") ;"#, "index_1 (0) ;"),
+        (r#"index_2 ("0.0, 5.0, 20.0") ;"#, "index_2 (0) ;"),
+        (r#"index_1 ("0.02, 0.1") ;"#, "index_1 (0) ;"),
+        (r#"index_2 ("1.0, 2.0") ;"#, "index_2 (0) ;"),
+        (r#"values ("0.5, 0.25") ;"#, "values (100, 200, 300) ;"),
+    ] {
+        assert_duplicate_attribute(&src, declaration, other);
+    }
+}
+
+#[test]
+fn duplicate_attributes_in_unused_templates_and_unrelated_groups_are_ignored() {
+    let src = POWER_LIB.replace(
+        "variable_1 : related_pin_transition ;",
+        "variable_1 : related_pin_transition ; variable_1 : other ;",
+    );
+    let src = src.replace(
+        "direction : input ;",
+        "direction : input ; direction : input ; timing () { when : A ; when : B ; }",
+    );
+    Library::parse(&src).unwrap();
+}
+
 #[test]
 fn unknown_units_are_structured_errors() {
     let cases: [(String, &str, &str); 7] = [
@@ -1116,6 +1206,51 @@ fn invalid_numbers_are_structured_errors() {
             text: String::new(),
         }
     );
+}
+
+#[test]
+fn empty_entries_in_table_values_report_the_comma_line() {
+    for (template, values) in [
+        (TWO_D_TEMPLATE, "\"1,2,3\",\n, \"4,5,6\""),
+        (SLEW_TEMPLATE, "1,\n,3"),
+        (SLEW_TEMPLATE, "\n,1,3"),
+        (SLEW_TEMPLATE, "1,3\n,"),
+    ] {
+        let rise = format!("rise_power (t) {{ values ({values}); }}");
+        let src = power_lib(template, &rise);
+        assert_eq!(
+            parse_error(&src),
+            Error::UnexpectedToken {
+                line: line_of(&src, "values (") + 1,
+                expected: "a nonempty numeric list entry",
+            },
+            "{values}"
+        );
+    }
+}
+
+#[test]
+fn empty_entries_in_template_and_table_indices_report_the_comma_line() {
+    let bad_index = "index_1 (1,\n,2)";
+    for (template, rise) in [
+        (
+            SLEW_TEMPLATE.replace(r#"index_1 ("0.1, 0.2")"#, bad_index),
+            "rise_power (t) { values (1,2); }".to_owned(),
+        ),
+        (
+            SLEW_TEMPLATE.to_owned(),
+            format!("rise_power (t) {{ {bad_index}; values (1,2); }}"),
+        ),
+    ] {
+        let src = power_lib(&template, &rise);
+        assert_eq!(
+            parse_error(&src),
+            Error::UnexpectedToken {
+                line: line_of(&src, ",2)"),
+                expected: "a nonempty numeric list entry",
+            }
+        );
+    }
 }
 
 #[test]
