@@ -1,13 +1,9 @@
-//! `power-ir` — clean-room mit rust static/dynamic power analyzer, resistive/transient pdn ir-drop solver, and electromigration margin checker.
+//! `power-ir` — clean-room MIT Rust static/dynamic power analyzer,
+//! resistive/transient PDN IR-drop solver, and electromigration margin checker.
 //!
+//! Modules:
 //! - [`liberty`]: reader for the power-related subset of Liberty cell libraries.
+//! - [`pdn`]: resistive PDN model and its DC IR-drop solve.
 
 pub mod liberty;
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn skeleton_builds() {
-        assert_eq!(2 + 2, 4);
-    }
-}
+pub mod pdn;
