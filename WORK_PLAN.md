@@ -7,12 +7,12 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-20T08:13:52Z (snapshot; compare against live labels)_
+_Generated: 2026-12-20T15:58:41Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
-_None._
+- **#12**: test: add clean-room licence and provenance gate *(held: champion critical-file hold)*
 
 ## Very Important
 
@@ -43,8 +43,7 @@ _None._
 Issues currently being built (`loom:building`).
 
 - **#4**: CI clean-room licence and provenance gate
-- **#5**: Multi-layer PDN resistive mesh DC IR-drop solver with island detection
-- **#7**: Parse Liberty cell power data into normalized SI tables
+- **#6**: PDN IR-drop JSON summary and ngspice .op differential test
 
 ## PRs Awaiting Review
 
@@ -56,15 +55,14 @@ _None._
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
 
-_None._
+- **#12**: test: add clean-room licence and provenance gate — closes #4 *(held: champion critical-file hold)*
 
 ## Proposed
 
 Issues carrying `loom:curated`.
 
 - **#4**: CI clean-room licence and provenance gate *(curated)*
-- **#5**: Multi-layer PDN resistive mesh DC IR-drop solver with island detection *(curated)*
-- **#7**: Parse Liberty cell power data into normalized SI tables *(curated)*
+- **#6**: PDN IR-drop JSON summary and ngspice .op differential test *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -78,15 +76,15 @@ _None._
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 0 |
+| Operator merge-risk holds | 1 |
 | Very important | 0 |
 | Important | 0 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 3 |
-| Held, no other bucket | 6 |
+| In Progress (`loom:building`) | 2 |
+| Held, no other bucket | 3 |
 | PRs awaiting review | 0 |
-| Approved PRs awaiting merge | 0 |
-| Curated | 3 |
+| Approved PRs awaiting merge | 1 |
+| Curated | 2 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->

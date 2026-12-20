@@ -12,6 +12,11 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-20
 
+- **Issue #2** (closed): Liberty (.lib) cell leakage, 2-D internal energy, and net switching power engine
+- **Issue #10** (closed): Bounded deterministic gate-power JSON reports and PDN current-tap export
+- **PR #22**: feat: add deterministic gate-power JSON summary and PDN current taps
+- **Issue #9** (closed): Compute gate-level leakage, internal and net switching power
+- **PR #21**: feat: compute gate-level leakage, internal and switching power
 - **PR #19**: feat: interpolate Liberty power tables at a slew and load
 - **Issue #8** (closed): Evaluate Liberty 1-D and 2-D internal-energy lookup tables
 - **PR #15**: feat: add Liberty power reader with SI-normalized tables
