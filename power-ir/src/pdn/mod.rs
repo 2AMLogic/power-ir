@@ -11,12 +11,18 @@
 //! positive-definite conductance system `G v = i` with a Jacobi-preconditioned
 //! conjugate gradient (Hestenes and Stiefel, 1952). Matrix storage is sparse
 //! (compressed rows) throughout.
+//!
+//! [`Model::ir_drop_report`] summarizes a solution against a nominal supply
+//! voltage as an [`IrDropReport`], whose JSON lists the worst-drop nodes.
 
 use std::collections::VecDeque;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+mod report;
 mod solve;
+
+pub use report::{IrDropReport, NodeDrop, ReportError};
 
 /// Bound on how many unpowered components a [`SolveError`] message lists.
 pub const MAX_LISTED_ISLANDS: usize = 8;
