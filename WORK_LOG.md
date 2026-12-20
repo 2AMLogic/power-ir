@@ -12,3 +12,5 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-20
 
+- **PR #14**: feat: add resistive PDN mesh DC solver with island detection
+- **Issue #5** (closed): Multi-layer PDN resistive mesh DC IR-drop solver with island detection
