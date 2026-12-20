@@ -114,6 +114,10 @@
 //! ch. 1, p. 1-69). Three-dimensional tables and any other variable are
 //! rejected, but only for templates a power table actually references.
 //!
+//! [`evaluate`] returns the energy a table holds at an input slew and an
+//! output load, interpolating between the breakpoints and treating a
+//! coordinate beyond them as the caller's [`Boundary`] choice.
+//!
 //! # Scope of interpretation
 //!
 //! Inside `leakage_power` and `internal_power` groups the reader interprets
@@ -127,12 +131,15 @@
 //! and each referenced template name must identify exactly one definition
 //! across both supported template group types.
 
+mod lookup;
 mod parse;
 
 use std::collections::HashSet;
 use std::fmt;
 
 use parse::{Attribute, Group, Statement, Token, Value};
+
+pub use lookup::{evaluate, Boundary, LookupError};
 
 /// Maximum number of distinct skipped group names kept in
 /// [`Library::skipped_groups`].
