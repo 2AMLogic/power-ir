@@ -1,13 +1,28 @@
-use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const MIT_GRANT: &str =
-    "Permission is hereby granted, free of charge, to any person obtaining a copy";
-const COPYLEFT_FAMILIES: &[&str] = &["GPL", "LGPL", "AGPL"];
-const COPYLEFT_BOILERPLATE: &[&str] = &["general public license", "gnu public license"];
+// Independent reference: a change to either tracked LICENSE must be checked
+// against the complete grant, notice condition and disclaimer.
+const MIT_BODY: &str = r#"Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE."#;
+
 const HEADER_LINES: usize = 30;
 const HEADER_BYTES: u64 = 64 * 1024;
 const MAX_REPORTED: usize = 40;
@@ -25,8 +40,6 @@ const EXEMPT_PATHS: &[&str] = &[
     ".loom/",
     ".claude/",
     ".agents/",
-    // This gate's own source: its fixtures carry the headers it searches for.
-    "power-ir/tests/licence_gate.rs",
 ];
 
 fn workspace_root() -> PathBuf {
@@ -36,7 +49,7 @@ fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
-fn tracked_paths(root: &Path) -> Vec<String> {
+fn tracked_project_paths(root: &Path) -> Vec<String> {
     let output = Command::new("git")
         .current_dir(root)
         .args(["ls-files", "-z", "--cached"])
@@ -52,6 +65,7 @@ fn tracked_paths(root: &Path) -> Vec<String> {
         .split(|byte| *byte == 0)
         .filter(|entry| !entry.is_empty())
         .map(|entry| String::from_utf8_lossy(entry).into_owned())
+        .filter(|path| !is_exempt(path))
         .collect();
     assert!(!paths.is_empty(), "`git ls-files` listed no files");
     paths
@@ -76,95 +90,137 @@ fn non_mit_header(head: &str) -> Option<(usize, String)> {
         .take(HEADER_LINES)
         .enumerate()
         .find_map(|(index, line)| {
-            let reason = spdx_licences(line)
-                .and_then(|licences| licence_problem(&licences))
-                .or_else(|| {
-                    is_copyleft_boilerplate(line)
-                        .then(|| "GNU Public License boilerplate".to_owned())
-                })?;
+            let content = header_content(line);
+            let lower = content.to_ascii_lowercase();
+            let reason = if lower.starts_with("spdx-license-identifier:") {
+                spdx_problem(&content["SPDX-License-Identifier:".len()..])
+            } else if is_copyleft_boilerplate(&lower) {
+                Some("GNU Public License boilerplate".to_owned())
+            } else if is_source_copy_notice(&lower) {
+                Some(format!("third-party source attribution: {content}"))
+            } else {
+                None
+            }?;
             Some((index + 1, reason))
         })
 }
 
-fn spdx_licences(line: &str) -> Option<Vec<String>> {
-    let key = "spdx-license-identifier";
-    let start = line.to_ascii_lowercase().find(key)? + key.len();
-    let expression = line[start..]
-        .trim_start()
-        .trim_start_matches(':')
-        .trim_start();
-    let end = ["*/", "-->", "#", "//"]
+// Strip only leading comment syntax. An identifier inside prose or a quoted
+// Rust fixture is not a licence declaration for the file containing it.
+fn header_content(line: &str) -> &str {
+    let line = line.trim_start_matches('\u{feff}').trim();
+    let content = [
+        "<!--", "///", "//!", "//", "/**", "/*!", "/*", "*", "#", "--", ";",
+    ]
+    .iter()
+    .find_map(|prefix| line.strip_prefix(prefix))
+    .unwrap_or(line);
+    content
+        .trim_end_matches("-->")
+        .trim_end_matches("*/")
+        .trim()
+}
+
+fn spdx_problem(expression: &str) -> Option<String> {
+    // Permit an explanatory comment after the identifier.
+    let end = ["#", "//"]
         .iter()
         .filter_map(|marker| expression.find(marker))
         .min()
         .unwrap_or(expression.len());
-    Some(
-        expression[..end]
-            .split_whitespace()
-            .filter(|token| !is_spdx_operator(token))
-            .map(|token| {
-                token
-                    .trim_matches(|c: char| matches!(c, '(' | ')' | ',' | ';' | '.'))
-                    .to_owned()
-            })
-            .filter(|token| !token.is_empty())
-            .collect(),
-    )
-}
-
-fn is_spdx_operator(token: &str) -> bool {
-    ["AND", "OR", "WITH"]
-        .iter()
-        .any(|operator| token.eq_ignore_ascii_case(operator))
-}
-
-fn licence_problem(licences: &[String]) -> Option<String> {
-    let copyleft: Vec<&str> = licences
-        .iter()
-        .filter(|licence| is_copyleft(licence))
-        .map(String::as_str)
-        .collect();
-    if !copyleft.is_empty() {
-        return Some(format!(
-            "SPDX licence identifier names copyleft {}",
-            copyleft.join(", ")
-        ));
+    let expression = expression[..end].trim();
+    let mut unwrapped = expression;
+    while let Some(inner) = unwrapped
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        unwrapped = inner.trim();
     }
-    if licences.is_empty() {
+    if unwrapped == "MIT" {
+        return None;
+    }
+    if expression.is_empty() {
         return Some("SPDX licence identifier is empty".to_owned());
     }
-    (licences.iter().map(String::as_str).ne(["MIT"])).then(|| {
-        format!(
-            "SPDX licence identifier `{}` is not MIT",
-            licences.join(" ")
-        )
-    })
-}
-
-fn is_copyleft(licence: &str) -> bool {
-    let family = licence
-        .split('-')
-        .next()
-        .unwrap_or_default()
-        .to_ascii_uppercase();
-    COPYLEFT_FAMILIES.contains(&family.as_str())
+    for licence in expression.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')')) {
+        let family = licence.split('-').next().unwrap_or_default();
+        if ["GPL", "LGPL", "AGPL"]
+            .iter()
+            .any(|name| family.eq_ignore_ascii_case(name))
+        {
+            return Some(format!("SPDX licence identifier names copyleft {licence}"));
+        }
+    }
+    Some(format!("SPDX licence identifier `{expression}` is not MIT"))
 }
 
 fn is_copyleft_boilerplate(line: &str) -> bool {
-    let lower = line.to_ascii_lowercase();
-    COPYLEFT_BOILERPLATE
-        .iter()
-        .any(|phrase| lower.contains(phrase))
+    let titles = [
+        "gnu general public license",
+        "gnu lesser general public license",
+        "gnu library general public license",
+        "gnu affero general public license",
+        "gnu public license",
+    ];
+    if titles.iter().any(|title| {
+        line == *title
+            || line.strip_prefix(title).is_some_and(|rest| {
+                rest.strip_prefix(", version ")
+                    .or_else(|| rest.strip_prefix(" version "))
+                    .is_some_and(|version| version.starts_with(|c: char| c.is_ascii_digit()))
+            })
+    }) {
+        return true;
+    }
+    // A grant may wrap to a continuation line in a block comment.
+    let clause = [
+        "this file is ",
+        "this program is ",
+        "this library is ",
+        "this software is ",
+    ]
+    .iter()
+    .find_map(|subject| line.strip_prefix(subject))
+    .unwrap_or(line);
+    let licence = [
+        "it under the terms of the ",
+        "under the terms of the ",
+        "licensed under the terms of the ",
+        "distributed under the terms of the ",
+        "licensed under the ",
+        "distributed under the ",
+    ]
+    .iter()
+    .find_map(|prefix| clause.strip_prefix(prefix));
+    licence.is_some_and(|name| titles.iter().any(|title| name.starts_with(title)))
+        || (clause.starts_with("free software")
+            && titles.iter().any(|title| clause.contains(title)))
 }
 
-fn scan(files: &[(&str, &str)]) -> Vec<String> {
-    files
-        .iter()
-        .filter(|(path, _)| !is_exempt(path))
-        .filter_map(|(path, head)| {
-            non_mit_header(head).map(|(line, reason)| format!("{path}:{line}: {reason}"))
-        })
-        .collect()
+fn is_source_copy_notice(line: &str) -> bool {
+    // Restrict these verbs to attribution headers about code. Algorithm,
+    // paper and specification citations are normal clean-room documentation.
+    let subject = [
+        "this source file ",
+        "this source code ",
+        "this file ",
+        "this implementation ",
+        "this code ",
+        "source code ",
+        "source ",
+        "code ",
+    ]
+    .iter()
+    .find_map(|prefix| line.strip_prefix(prefix));
+    let predicate = subject.unwrap_or(line);
+    let predicate = predicate
+        .strip_prefix("was ")
+        .or_else(|| predicate.strip_prefix("is "))
+        .unwrap_or(predicate);
+    predicate.starts_with("copied verbatim from ")
+        || predicate.starts_with("copied from ")
+        || predicate.starts_with("ported from ")
+        || predicate.starts_with("transliterated from ")
 }
 
 fn report(violations: &[String]) -> String {
@@ -184,97 +240,61 @@ fn report(violations: &[String]) -> String {
 }
 
 fn is_mit_licence(text: &str) -> bool {
-    text.trim_start()
-        .lines()
-        .next()
-        .is_some_and(|title| title.trim() == "MIT License")
-        && text.contains(MIT_GRANT)
-        && !text.lines().any(is_copyleft_boilerplate)
-}
-
-fn strip_comment(line: &str) -> &str {
-    let mut quote = None;
-    for (index, ch) in line.char_indices() {
-        match (quote, ch) {
-            (Some(open), _) if ch == open => quote = None,
-            (Some(_), _) => {}
-            (None, '"' | '\'') => quote = Some(ch),
-            (None, '#') => return &line[..index],
-            (None, _) => {}
-        }
+    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+    let is_notice = |line: &str| {
+        line.split_whitespace()
+            .next()
+            .is_some_and(|word| word.eq_ignore_ascii_case("Copyright") || word == "©")
+    };
+    let title = lines.next().unwrap_or_default();
+    if !title.split_whitespace().eq(["MIT", "License"]) || !lines.next().is_some_and(is_notice) {
+        return false;
     }
-    line
+    lines
+        .skip_while(|line| is_notice(line))
+        .flat_map(str::split_whitespace)
+        .eq(MIT_BODY.split_whitespace())
 }
 
-fn tables(text: &str) -> BTreeMap<String, Vec<String>> {
-    let mut tables: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut current = String::new();
-    for raw in text.lines() {
-        let line = strip_comment(raw).trim();
-        if line.is_empty() {
-            continue;
-        }
-        if let Some(header) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
-            current = header.trim().to_owned();
-        } else {
-            tables
-                .entry(current.clone())
-                .or_default()
-                .push(line.to_owned());
-        }
-    }
-    tables
+fn read_manifest(root: &Path, path: &str) -> toml::Table {
+    let text = fs::read_to_string(root.join(path)).unwrap_or_else(|err| panic!("{path}: {err}"));
+    text.parse().unwrap_or_else(|err| panic!("{path}: {err}"))
 }
 
-fn string_field(tables: &BTreeMap<String, Vec<String>>, table: &str, key: &str) -> Option<String> {
-    tables.get(table)?.iter().find_map(|line| {
-        let (name, value) = line.split_once('=')?;
-        (name.trim() == key).then(|| {
-            value
-                .trim()
-                .trim_matches(|quote| quote == '"' || quote == '\'')
-                .to_owned()
-        })
-    })
+fn workspace_licence(root: &toml::Table) -> Option<&str> {
+    root.get("workspace")?
+        .get("package")?
+        .get("license")?
+        .as_str()
 }
 
-fn inherits_workspace(tables: &BTreeMap<String, Vec<String>>, table: &str, key: &str) -> bool {
-    tables.get(table).is_some_and(|lines| {
-        lines.iter().any(|line| {
-            let Some((name, value)) = line.split_once('=') else {
-                return false;
-            };
-            let dotted = name.trim() == format!("{key}.workspace") && value.trim() == "true";
-            let inline = name.trim() == key && value.replace(' ', "") == "{workspace=true}";
-            dotted || inline
-        })
-    })
-}
-
-fn manifest_licence_problem(
-    manifest: &str,
-    root_tables: &BTreeMap<String, Vec<String>>,
-) -> Option<String> {
-    let manifest = tables(manifest);
-    manifest.get("package")?;
-    if inherits_workspace(&manifest, "package", "license") {
-        return (string_field(root_tables, "workspace.package", "license").as_deref()
-            != Some("MIT"))
-        .then(|| {
-            "inherits `license` from [workspace.package], which does not declare MIT".to_owned()
-        });
-    }
-    match string_field(&manifest, "package", "license").as_deref() {
+fn manifest_licence_problem(manifest: &toml::Table, workspace: Option<&str>) -> Option<String> {
+    // Virtual workspaces have no package of their own. Cargo also accepts
+    // the legacy [project] spelling for the package table.
+    let package = manifest
+        .get("package")
+        .or_else(|| manifest.get("project"))?;
+    let licence = package.get("license");
+    let resolved = if licence
+        .and_then(|v| v.get("workspace"))
+        .and_then(toml::Value::as_bool)
+        == Some(true)
+    {
+        workspace
+    } else {
+        licence.and_then(toml::Value::as_str)
+    };
+    match resolved {
         Some("MIT") => None,
-        Some(other) => Some(format!("declares `license = \"{other}\"`, expected MIT")),
-        None => Some("declares no `license`".to_owned()),
+        Some(other) => Some(format!("declares licence `{other}`, expected MIT")),
+        None => Some("has no resolved package licence".to_owned()),
     }
 }
 
 #[test]
 fn licence_files_are_mit() {
     let root = workspace_root();
-    let licences: Vec<String> = tracked_paths(&root)
+    let licences: Vec<String> = tracked_project_paths(&root)
         .into_iter()
         .filter(|path| {
             Path::new(path)
@@ -296,18 +316,14 @@ fn licence_files_are_mit() {
 #[test]
 fn manifests_declare_mit() {
     let root = workspace_root();
-    let root_tables =
-        tables(&fs::read_to_string(root.join("Cargo.toml")).expect("root Cargo.toml"));
-    assert!(
-        root_tables.contains_key("workspace"),
-        "root Cargo.toml is not a workspace manifest"
-    );
+    let manifest = read_manifest(&root, "Cargo.toml");
+    let workspace = workspace_licence(&manifest);
     assert_eq!(
-        string_field(&root_tables, "workspace.package", "license").as_deref(),
+        workspace,
         Some("MIT"),
         "[workspace.package] must declare `license = \"MIT\"`"
     );
-    let problems: Vec<String> = tracked_paths(&root)
+    let problems: Vec<String> = tracked_project_paths(&root)
         .into_iter()
         .filter(|path| {
             Path::new(path)
@@ -315,33 +331,33 @@ fn manifests_declare_mit() {
                 .is_some_and(|name| name == "Cargo.toml")
         })
         .filter_map(|path| {
-            let manifest =
-                fs::read_to_string(root.join(&path)).unwrap_or_else(|err| panic!("{path}: {err}"));
-            manifest_licence_problem(&manifest, &root_tables)
+            let manifest = read_manifest(&root, &path);
+            manifest_licence_problem(&manifest, workspace)
                 .map(|problem| format!("{path} {problem}"))
         })
         .collect();
     assert!(problems.is_empty(), "{}", report(&problems));
 }
 
+fn scan_project_headers(
+    root: &Path,
+    read: impl Fn(&Path, &str) -> std::io::Result<String>,
+) -> Vec<String> {
+    tracked_project_paths(root)
+        .into_iter()
+        .filter_map(|path| {
+            let head = read(root, &path).unwrap_or_else(|err| panic!("{path}: {err}"));
+            non_mit_header(&head).map(|(line, reason)| format!("{path}:{line}: {reason}"))
+        })
+        .collect()
+}
+
 #[test]
 fn tracked_files_carry_no_copyleft_headers() {
-    let root = workspace_root();
-    let files: Vec<(String, String)> = tracked_paths(&root)
-        .into_iter()
-        .map(|path| {
-            let head = read_header(&root, &path).unwrap_or_else(|err| panic!("{path}: {err}"));
-            (path, head)
-        })
-        .collect();
-    let scanned: Vec<(&str, &str)> = files
-        .iter()
-        .map(|(path, head)| (path.as_str(), head.as_str()))
-        .collect();
-    let violations = scan(&scanned);
+    let violations = scan_project_headers(&workspace_root(), read_header);
     assert!(
         violations.is_empty(),
-        "licence headers outside the MIT licence:\n{}",
+        "licence or provenance violations:\n{}",
         report(&violations)
     );
 }
@@ -379,6 +395,21 @@ fn copyleft_boilerplate_is_flagged() {
         "GNU Affero General Public License",
         "GNU GENERAL PUBLIC LICENSE",
         "GNU Public License",
+        "/* This file is licensed under the GNU General Public License. */",
+        "// GNU GENERAL PUBLIC LICENSE, Version 3",
+    ] {
+        assert!(matches!(non_mit_header(line), Some((1, _))), "{line}");
+    }
+}
+
+#[test]
+fn explicit_source_copy_notices_are_flagged() {
+    for line in [
+        "// This source file was copied verbatim from ExampleTool, src/solve.rs.",
+        "/* Code copied from ExampleTool's solver. */",
+        "// Copied verbatim from ExampleTool.",
+        "// Ported from ExampleTool/src/solve.rs.",
+        "//! This implementation was ported from ExampleTool's solver.",
     ] {
         assert!(matches!(non_mit_header(line), Some((1, _))), "{line}");
     }
@@ -389,10 +420,19 @@ fn mit_headers_and_bare_mentions_pass() {
     for line in [
         "// SPDX-License-Identifier: MIT",
         "/* SPDX-License-Identifier: MIT */",
+        "// SPDX-License-Identifier: ( MIT )",
         "<!-- SPDX-License-Identifier: MIT -->",
         "# SPDX-License-Identifier: MIT # see LICENSE",
         "Copyleft tool sources (OpenSTA (GPL-3.0) or any GPL/LGPL/AGPL tool)",
         "Licence:   GPL-3.0",
+        "We use ExampleTool, distributed under the GNU General Public License, for comparisons.",
+        "We test against tools licensed under the terms of the GNU General Public License.",
+        r#"const EXAMPLE: &str = "under the terms of the GNU General Public License";"#,
+        "The SPDX-License-Identifier: GPL-3.0 line is an example.",
+        "// SPDX-License-Identifier without a colon is prose.",
+        r#"const EXAMPLE: &str = "SPDX-License-Identifier: GPL-3.0";"#,
+        "//! Implements the method of Black (1969), equation 2.",
+        "// Based on the Liberty specification, section 4.2.",
         "OpenSTA is GPL-3.0: run it as an external black-box binary.",
     ] {
         assert_eq!(non_mit_header(line), None, "{line}");
@@ -417,22 +457,23 @@ fn only_leading_lines_are_scanned() {
 }
 
 #[test]
-fn scan_reports_a_planted_header_outside_specs_only() {
-    let planted = "// SPDX-License-Identifier: GPL-3.0\n//! module\n";
-    let scanned = [
-        ("power-ir/src/lib.rs", planted),
-        ("docs/specs/opensta.md", planted),
-        ("CLAUDE.md", "GNU General Public License\n"),
-        (".loom/scripts/lib.sh", planted),
-        ("Cargo.toml", "[workspace]\n"),
-        (
-            "README.md",
-            "OpenSTA (GPL-3.0) is run as an external black box.\n",
-        ),
-    ];
+fn scan_reports_planted_headers_including_its_own_and_never_opens_exempt_paths() {
+    let violations = scan_project_headers(&workspace_root(), |_, path| {
+        assert!(!is_exempt(path), "opened exempt path {path}");
+        let header = match path {
+            "power-ir/src/lib.rs" | "power-ir/tests/licence_gate.rs" => {
+                "// SPDX-License-Identifier: GPL-3.0"
+            }
+            _ => "",
+        };
+        Ok(header.to_owned())
+    });
     assert_eq!(
-        scan(&scanned),
-        ["power-ir/src/lib.rs:1: SPDX licence identifier names copyleft GPL-3.0"]
+        violations,
+        [
+            "power-ir/src/lib.rs:1: SPDX licence identifier names copyleft GPL-3.0",
+            "power-ir/tests/licence_gate.rs:1: SPDX licence identifier names copyleft GPL-3.0",
+        ]
     );
 }
 
@@ -441,9 +482,11 @@ fn exempt_paths_are_exact_files_or_whole_directories() {
     for path in [
         "docs/specs/README.md",
         "docs/specs/opensta/report-power.md",
+        "CONTRIBUTING.md",
+        ".claude/commands/example.md",
+        ".agents/skills/example.md",
         ".loom/scripts/tests/test-loom-daemon-watchdog.sh",
         "CLAUDE.md",
-        "power-ir/tests/licence_gate.rs",
     ] {
         assert!(is_exempt(path), "{path}");
     }
@@ -451,7 +494,7 @@ fn exempt_paths_are_exact_files_or_whole_directories() {
         "docs/README.md",
         "docs/specs.md",
         "power-ir/src/lib.rs",
-        "power-ir/tests/other.rs",
+        "power-ir/tests/licence_gate.rs",
         "Cargo.toml",
         "CLAUDE.md.bak",
         "crates/new-crate/src/lib.rs",
@@ -462,21 +505,28 @@ fn exempt_paths_are_exact_files_or_whole_directories() {
 
 #[test]
 fn mit_licence_text_is_recognised() {
-    assert!(is_mit_licence(include_str!("../LICENSE")));
+    let original = format!("MIT License\n\nCopyright (c) 2026 Example Authors\n\n{MIT_BODY}");
+    assert!(is_mit_licence(&original));
+    let (truncated, _) = original.split_once("of this software").unwrap();
+    assert!(!is_mit_licence(truncated));
+    assert!(!is_mit_licence(
+        &original.replace("WITHOUT WARRANTY", "WITH WARRANTY")
+    ));
+    assert!(is_mit_licence(
+        &original
+            .replace(
+                "Copyright (c) 2026 Example Authors",
+                "© 2030 Another Author"
+            )
+            .replace("Permission is hereby", "Permission\r\n  is\thereby")
+    ));
     assert!(!is_mit_licence(""));
     assert!(!is_mit_licence(
         "GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n"
     ));
     assert!(!is_mit_licence(&format!(
-        "GNU GENERAL PUBLIC LICENSE\n\n{}",
-        include_str!("../LICENSE")
+        "GNU GENERAL PUBLIC LICENSE\n\n{original}"
     )));
-}
-
-fn root_tables() -> BTreeMap<String, Vec<String>> {
-    tables(
-        "[workspace]\nmembers = [\"power-ir\"]\n\n[workspace.package]\nlicense = \"MIT\" # inherited by crates\n",
-    )
 }
 
 #[test]
@@ -489,7 +539,7 @@ fn manifests_accept_explicit_or_inherited_mit() {
         "[workspace]\nmembers = [\"a\"]\n",
     ] {
         assert_eq!(
-            manifest_licence_problem(manifest, &root_tables()),
+            manifest_licence_problem(&manifest.parse().unwrap(), Some("MIT")),
             None,
             "{manifest}"
         );
@@ -498,18 +548,20 @@ fn manifests_accept_explicit_or_inherited_mit() {
 
 #[test]
 fn manifests_reject_other_or_missing_licences() {
-    let inherited_from_bsd = tables("[workspace.package]\nlicense = \"BSD-3-Clause\"\n");
+    let root = "[workspace.'package']\n'license' = 'BSD-3-Clause'"
+        .parse()
+        .unwrap();
+    let inherited_from_bsd = workspace_licence(&root);
+    assert_eq!(inherited_from_bsd, Some("BSD-3-Clause"));
     for (manifest, root) in [
-        ("[package]\nlicense = \"Apache-2.0\"\n", root_tables()),
-        (
-            "[package]\nlicense = \"MIT OR Apache-2.0\"\n",
-            root_tables(),
-        ),
-        ("[package]\nname = \"a\"\n", root_tables()),
+        ("[package]\nlicense = \"Apache-2.0\"\n", Some("MIT")),
+        ("[\"package\"]\n\"license\" = \"Apache-2.0\"", Some("MIT")),
+        ("[package]\nlicense = \"MIT OR Apache-2.0\"\n", Some("MIT")),
+        ("[package]\nname = \"a\"\n", Some("MIT")),
         ("[package]\nlicense.workspace = true\n", inherited_from_bsd),
     ] {
         assert!(
-            manifest_licence_problem(manifest, &root).is_some(),
+            manifest_licence_problem(&manifest.parse().unwrap(), root).is_some(),
             "{manifest}"
         );
     }
