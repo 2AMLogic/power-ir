@@ -948,7 +948,9 @@ fn assert_drop(
 /// The list is ranked by descending drop, and equal drops by node index.
 fn assert_ranked(report: &IrDropReport) {
     for pair in report.worst_drop_nodes.windows(2) {
-        let order = pair[0].drop_mv.total_cmp(&pair[1].drop_mv);
+        let first_drop = report.supply_volts - pair[0].voltage;
+        let second_drop = report.supply_volts - pair[1].voltage;
+        let order = first_drop.total_cmp(&second_drop);
         assert_ne!(
             order,
             Ordering::Less,
@@ -1386,6 +1388,95 @@ fn balanced_current_taps_cancel_exactly() {
 }
 
 #[test]
+fn large_opposing_current_taps_cancel_in_the_solver_and_report() {
+    let large = 2.0_f64.powi(1023);
+    // The intermediate sum of either sign alone overflows. Include an
+    // unequal-magnitude case with a small nonzero residual as well.
+    for (currents, expected) in [
+        (vec![1e308, -1e308, 1e308, -1e308], 0.0),
+        (vec![large, large, -1.5 * large, -0.5 * large, 0.25], 0.25),
+    ] {
+        for ideal in [false, true] {
+            let mut json = None;
+            for reverse in [false, true] {
+                let mut model = Model::new();
+                let x = model.add_node("x");
+                if ideal {
+                    model.add_ideal_pad(x, 0.0);
+                } else {
+                    model.add_thevenin_pad(x, 0.0, 1.0);
+                }
+                let mut taps = currents.clone();
+                if reverse {
+                    taps.reverse();
+                }
+                for current in taps {
+                    model.add_current_sink(x, current);
+                }
+                let solution = model.solve(&SolveOptions::default()).expect("solves");
+                assert_eq!(volts(&solution, x), if ideal { 0.0 } else { -expected });
+                let report = model.ir_drop_report(&solution, 1.0, 1).expect("report");
+                assert_eq!(report.supply_current_a, expected);
+                let encoded = report.to_json();
+                if let Some(previous) = &json {
+                    assert_eq!(&encoded, previous);
+                }
+                json = Some(encoded);
+            }
+        }
+    }
+}
+
+#[test]
+fn report_preserves_a_finite_current_at_the_floating_point_limit() {
+    let step = 2.0_f64.powi(969);
+    // The exact total is MAX, although rounding the partial sums in
+    // magnitude order overflows on the final addition.
+    let currents = [
+        2.0_f64.powi(1021) + step,
+        2.0_f64.powi(1021) + 2.0 * step,
+        2.0_f64.powi(1022) - 5.0 * step,
+        2.0_f64.powi(1023) - 2.0 * step,
+    ];
+    for sign in [-1.0, 1.0] {
+        let mut model = Model::new();
+        let pad = model.add_node("pad");
+        model.add_ideal_pad(pad, 0.0);
+        for current in currents {
+            model.add_current_sink(pad, sign * current);
+        }
+        let report = decoded_report(&model, 1.0, 1);
+        assert_eq!(report.supply_current_a, sign * f64::MAX);
+    }
+}
+
+#[test]
+fn unrepresentable_current_total_is_diagnosed() {
+    for sign in [-1.0, 1.0] {
+        let mut ideal = Model::new();
+        let node = ideal.add_node("pad");
+        ideal.add_ideal_pad(node, 0.0);
+        ideal.add_current_sink(node, sign * f64::MAX);
+        ideal.add_current_sink(node, sign * f64::MAX);
+        let solution = ideal.solve(&SolveOptions::default()).expect("solves");
+        assert_error(
+            ideal.ir_drop_report(&solution, 1.0, 1).unwrap_err(),
+            ReportError::NonFinite { node: None },
+        );
+
+        let mut thevenin = Model::new();
+        let node = thevenin.add_node("pad");
+        thevenin.add_thevenin_pad(node, 0.0, 1.0);
+        thevenin.add_current_sink(node, sign * f64::MAX);
+        thevenin.add_current_sink(node, sign * f64::MAX);
+        assert_error(
+            thevenin.solve(&SolveOptions::default()).unwrap_err(),
+            SolveError::DegenerateSystem { row: 0 },
+        );
+    }
+}
+
+#[test]
 fn worst_node_uses_unrounded_drop_when_millivolts_tie() {
     // Drops of 0.938 V and 0.9380000000000001 V both print as 938.0 mV; the
     // second pad has the larger drop and must be named worst.
@@ -1399,4 +1490,12 @@ fn worst_node_uses_unrounded_drop_when_millivolts_tie() {
     let worst = report.worst_drop.as_ref().expect("worst node");
     assert_eq!(worst.index, b.index());
     assert_eq!(report.worst_drop_nodes[0].index, b.index());
+
+    let full = model.ir_drop_report(&solution, 1.0, 2).expect("report");
+    assert_eq!(
+        full.worst_drop_nodes[0].drop_mv,
+        full.worst_drop_nodes[1].drop_mv
+    );
+    assert_eq!(full.worst_drop_nodes[1].index, a.index());
+    assert_ranked(&full);
 }

@@ -6,9 +6,10 @@
 //! values, so the oracle never sees the solver's arithmetic. Without an
 //! `ngspice` executable on `PATH` the tests skip.
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io::ErrorKind;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use power_ir::pdn::{DcSolution, Model, NodeId, Pad, SolveOptions};
@@ -103,13 +104,29 @@ fn operating_point(output: &str) -> Result<Vec<(usize, f64)>, &'static str> {
 
 /// Runs one `ngspice -b` operating point of `model` and returns its node
 /// voltages by model node index, or `None` when no `ngspice` is installed.
-fn ngspice_operating_point(case: &str, model: &Model) -> Option<Vec<Option<f64>>> {
+fn ngspice_operating_point(
+    case: &str,
+    model: &Model,
+    caller: &Path,
+    search_path: Option<&OsStr>,
+) -> Option<Vec<Option<f64>>> {
     let dir = std::env::temp_dir().join(format!("power-ir-ngspice-{}-{case}", std::process::id()));
     fs::create_dir(&dir).expect("create the deck directory");
     let scratch = Scratch { dir };
     let path = scratch.dir.join("deck.cir");
     fs::write(&path, deck(model)).expect("write the deck");
-    let output = match Command::new("ngspice")
+    let mut command = Command::new("ngspice");
+    if let Some(search_path) = search_path {
+        // Resolve relative (including empty) PATH entries against the caller,
+        // before the simulator changes into the scratch directory. Leave the
+        // platform's executable search to Command.
+        let absolute_path = std::env::join_paths(
+            std::env::split_paths(search_path).map(|entry| caller.join(entry)),
+        )
+        .expect("absolute simulator search path");
+        command.env("PATH", absolute_path);
+    }
+    let output = match command
         .args(["-b", "-n"])
         .arg("deck.cir")
         .current_dir(&scratch.dir)
@@ -140,7 +157,9 @@ fn ngspice_operating_point(case: &str, model: &Model) -> Option<Vec<Option<f64>>
 
 /// Compares every solved node voltage with the ngspice operating point.
 fn assert_matches_ngspice(case: &str, model: &Model, solution: &DcSolution) {
-    let Some(oracle) = ngspice_operating_point(case, model) else {
+    let caller = std::env::current_dir().expect("caller directory");
+    let search_path = std::env::var_os("PATH");
+    let Some(oracle) = ngspice_operating_point(case, model, &caller, search_path.as_deref()) else {
         eprintln!("skipping `{case}`: no ngspice executable on PATH");
         return;
     };
@@ -244,6 +263,42 @@ fn two_layer_mesh() -> Model {
     model.add_current_sink(top[3][2], 0.2);
     model.add_current_sink(top[2][1], 0.1);
     model
+}
+
+// Exercise the real launcher without requiring ngspice on the test host or
+// mutating the process-wide PATH (other oracle tests may be running).
+#[cfg(unix)]
+#[test]
+fn relative_path_finds_simulator_from_caller_directory() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("power-ir-ngspice-{}-tools", std::process::id()));
+    fs::create_dir(&dir).expect("create simulator directory");
+    let scratch = Scratch { dir };
+    let executable = scratch.dir.join("ngspice");
+    fs::write(
+        &executable,
+        "#!/bin/sh\n[ -f deck.cir ] || exit 1\nprintf 'Node Voltage\\nn0 0.5\\n\\n'\n",
+    )
+    .expect("write simulator fixture");
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))
+        .expect("make simulator fixture executable");
+
+    let caller = std::env::current_dir()
+        .expect("caller directory")
+        .join(&scratch.dir);
+    let mut model = Model::new();
+    model.add_node("n0");
+    for relative in [".", ""] {
+        assert_eq!(
+            ngspice_operating_point("relative_path", &model, &caller, Some(OsStr::new(relative))),
+            Some(vec![Some(0.5)])
+        );
+    }
+    assert_eq!(
+        ngspice_operating_point("missing_tool", &model, &caller, Some(OsStr::new("missing"))),
+        None
+    );
 }
 
 #[test]

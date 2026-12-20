@@ -29,14 +29,42 @@ fn by_magnitude(a: &f64, b: &f64) -> std::cmp::Ordering {
 }
 
 /// Adds smaller magnitudes first, breaks ties by signed value, and carries a
-/// Neumaier compensation term. A permutation of the same contributions gives
-/// the same floating-point sum, and opposite contributions still cancel.
+/// Neumaier compensation term. If the next addition could overflow, consume
+/// an opposite-sign contribution first. The ordering is independent of the
+/// insertion order, even for large currents that cancel.
 fn reproducible_sum(terms: &mut [f64]) -> f64 {
     terms.sort_unstable_by(by_magnitude);
+    if terms.last().is_some_and(|term| !term.is_finite()) {
+        return f64::NAN;
+    }
+    let mut positive = terms.iter().copied().filter(|term| *term >= 0.0).peekable();
+    let mut negative = terms.iter().copied().filter(|term| *term < 0.0).peekable();
     let mut sum = 0.0_f64;
     let mut lost = 0.0_f64;
-    for &term in terms.iter() {
-        let next = sum + term;
+    let mut scale = 1.0;
+    while let Some(term) = match (positive.peek(), negative.peek()) {
+        (Some(&p), Some(_)) if (sum + p).is_infinite() => negative.next(),
+        (Some(_), Some(&n)) if (sum + n).is_infinite() => positive.next(),
+        (Some(&p), Some(&n)) if by_magnitude(&n, &p).is_lt() => negative.next(),
+        (Some(_), _) => positive.next(),
+        (None, _) => negative.next(),
+    } {
+        let mut term = term * scale;
+        let mut next = sum + term;
+        if next.is_infinite() {
+            // All remaining terms have the same sign. Halve the accumulator
+            // and the rest of the terms so compensation can still correct a
+            // rounded partial sum at the finite limit. A second overflow is
+            // genuinely out of range.
+            if scale == 0.5 {
+                return next;
+            }
+            scale = 0.5;
+            sum *= scale;
+            lost *= scale;
+            term *= scale;
+            next = sum + term;
+        }
         lost += if sum.abs() >= term.abs() {
             (sum - next) + term
         } else {
@@ -44,12 +72,7 @@ fn reproducible_sum(terms: &mut [f64]) -> f64 {
         };
         sum = next;
     }
-    let total = sum + lost;
-    if total.is_nan() && !lost.is_nan() {
-        sum
-    } else {
-        total
-    }
+    (sum + lost) / scale
 }
 
 /// Bound on how many unpowered components a [`SolveError`] message lists.
