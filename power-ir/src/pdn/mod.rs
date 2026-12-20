@@ -14,6 +14,7 @@
 
 use std::collections::VecDeque;
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 mod solve;
 
@@ -26,14 +27,26 @@ pub const MAX_LISTED_ISLAND_NODES: usize = 16;
 
 /// Identity of a node within one [`Model`], minted by [`Model::add_node`].
 ///
-/// A `NodeId` is only meaningful for the model that issued it.
+/// Cloning a model preserves the identifiers of its existing nodes. Nodes
+/// added after the clone receive distinct identifiers in each model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct NodeId(usize);
+pub struct NodeId {
+    index: usize,
+    serial: u64,
+}
 
 impl NodeId {
+    fn new(index: usize) -> Self {
+        static NEXT_SERIAL: AtomicU64 = AtomicU64::new(0);
+        let serial = NEXT_SERIAL
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .expect("node identifier space exhausted");
+        Self { index, serial }
+    }
+
     /// Position of the node in [`Model::nodes`].
     pub fn index(self) -> usize {
-        self.0
+        self.index
     }
 }
 
@@ -212,7 +225,7 @@ pub enum SolveError {
     UnknownNode {
         /// The offending element.
         element: ElementRef,
-        /// The out-of-range node.
+        /// The identifier that does not belong to this model.
         node: NodeId,
         /// How many nodes the model has.
         node_count: usize,
@@ -287,7 +300,7 @@ impl fmt::Display for SolveError {
                 node_count,
             } => write!(
                 f,
-                "{element} refers to node #{}, but the model has only {node_count} node(s)",
+                "{element} refers to an unknown node at index {} in a model with {node_count} node(s)",
                 node.index()
             ),
             Self::DegenerateBranch { element } => write!(f, "{element} connects a node to itself"),
@@ -368,6 +381,7 @@ fn fmt_islands(f: &mut fmt::Formatter<'_>, islands: &[Island]) -> fmt::Result {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Model {
     nodes: Vec<Node>,
+    node_ids: Vec<NodeId>,
     branches: Vec<Branch>,
     pads: Vec<Pad>,
     taps: Vec<CurrentTap>,
@@ -381,8 +395,9 @@ impl Model {
 
     /// Adds a named node and returns its identifier.
     pub fn add_node(&mut self, name: impl Into<String>) -> NodeId {
-        let id = NodeId(self.nodes.len());
+        let id = NodeId::new(self.nodes.len());
         self.nodes.push(Node { name: name.into() });
+        self.node_ids.push(id);
         id
     }
 
@@ -435,7 +450,7 @@ impl Model {
 
     /// The node with that identifier, if the model has it.
     pub fn node(&self, id: NodeId) -> Option<&Node> {
-        self.nodes.get(id.index())
+        (self.node_ids.get(id.index()) == Some(&id)).then(|| &self.nodes[id.index()])
     }
 
     /// All nodes, in identifier order.
@@ -484,9 +499,8 @@ impl Model {
     fn validate(&self) -> Result<Vec<Option<f64>>, SolveError> {
         let node_count = self.nodes.len();
         let check = |element: ElementRef, node: NodeId| -> Result<usize, SolveError> {
-            let index = node.index();
-            if index < node_count {
-                Ok(index)
+            if self.node(node).is_some() {
+                Ok(node.index())
             } else {
                 Err(SolveError::UnknownNode {
                     element,
@@ -638,7 +652,7 @@ impl Model {
                 nodes: members
                     .into_iter()
                     .map(|index| NodeLabel {
-                        id: NodeId(index),
+                        id: self.node_ids[index],
                         name: self.nodes[index].name.clone(),
                     })
                     .collect(),
@@ -672,7 +686,7 @@ impl Default for SolveOptions {
 /// The node voltages of a converged DC solve.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DcSolution {
-    pub(crate) voltages: Vec<f64>,
+    pub(crate) voltages: Vec<(NodeId, f64)>,
     pub(crate) iterations: usize,
     pub(crate) residual_norm: f64,
     pub(crate) rhs_norm: f64,
@@ -682,16 +696,15 @@ pub struct DcSolution {
 impl DcSolution {
     /// The voltage of `node` in volts, if it belongs to the solved model.
     pub fn voltage(&self, node: NodeId) -> Option<f64> {
-        self.voltages.get(node.index()).copied()
+        self.voltages
+            .get(node.index())
+            .filter(|(id, _)| *id == node)
+            .map(|&(_, volts)| volts)
     }
 
     /// Every node with its voltage in volts, in identifier order.
     pub fn voltages(&self) -> impl Iterator<Item = (NodeId, f64)> + '_ {
-        self.voltages
-            .iter()
-            .copied()
-            .enumerate()
-            .map(|(index, volts)| (NodeId(index), volts))
+        self.voltages.iter().copied()
     }
 
     /// Conjugate-gradient iterations performed.

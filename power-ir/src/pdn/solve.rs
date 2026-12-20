@@ -3,9 +3,9 @@
 //! Ideal pads are eliminated as fixed boundary conditions, which keeps the
 //! reduced matrix symmetric positive definite. It is stored in compressed
 //! sparse row form and solved with a Jacobi-preconditioned conjugate gradient
-//! (Hestenes and Stiefel, 1952). Whenever the recurrence residual passes the
-//! tolerance, the true residual `i - G v` is recomputed and decides, so a
-//! reported solution always satisfies the tolerance it claims.
+//! (Hestenes and Stiefel, 1952). When the recurrence residual meets the
+//! tolerance or the iteration budget expires, the solver recomputes the true
+//! residual `i - G v` and uses it to decide convergence.
 
 use super::{Branch, CurrentTap, DcSolution, Model, Pad, SolveError, SolveOptions};
 
@@ -199,7 +199,8 @@ impl FreeNodeSystem {
         let mut fresh = true;
 
         loop {
-            if is_finite(&r) && norm2(&r) <= threshold {
+            let at_limit = iterations == max_iterations;
+            if at_limit || (is_finite(&r) && norm2(&r) <= threshold) {
                 let true_r = true_residual(&x);
                 let true_norm = norm2(&true_r);
                 if !is_finite(&true_r) || !true_norm.is_finite() {
@@ -213,17 +214,16 @@ impl FreeNodeSystem {
                         rhs_norm,
                     });
                 }
+                if at_limit {
+                    return Err(SolveError::NotConverged {
+                        iterations,
+                        residual_norm: true_norm,
+                        rhs_norm,
+                        tolerance,
+                    });
+                }
                 r = true_r;
                 fresh = true;
-            }
-            if iterations >= max_iterations {
-                let true_r = true_residual(&x);
-                return Err(SolveError::NotConverged {
-                    iterations,
-                    residual_norm: norm2(&true_r),
-                    rhs_norm,
-                    tolerance,
-                });
             }
 
             for i in 0..n {
@@ -273,14 +273,14 @@ pub(crate) fn solve(
     let system = FreeNodeSystem::assemble(model, fixed)?;
     let converged = system.solve(options.tolerance, options.max_iterations)?;
 
-    let mut voltages = vec![0.0; model.node_count()];
-    for (node, volts) in fixed.iter().enumerate() {
-        if let Some(volts) = volts {
-            voltages[node] = *volts;
-        }
-    }
+    let mut voltages: Vec<_> = model
+        .node_ids
+        .iter()
+        .zip(fixed)
+        .map(|(&id, volts)| (id, volts.unwrap_or_default()))
+        .collect();
     for (row, &node) in system.free_nodes.iter().enumerate() {
-        voltages[node] = converged.solution[row];
+        voltages[node].1 = converged.solution[row];
     }
     Ok(DcSolution {
         voltages,

@@ -766,6 +766,69 @@ fn invalid_inputs_are_rejected() {
 }
 
 #[test]
+fn foreign_node_at_a_local_index_is_rejected() {
+    let mut other = Model::new();
+    let foreign = other.add_node("rail");
+    let mut model = Model::new();
+    let local = model.add_node("rail");
+    assert_eq!(foreign.index(), local.index());
+    assert_eq!(model.node(foreign), None);
+
+    let mut powered = model.clone();
+    powered.add_ideal_pad(local, 1.5);
+    let solution = powered.solve(&SolveOptions::default()).unwrap();
+    assert_eq!(solution.voltage(foreign), None);
+    assert_eq!(solution.voltages().collect::<Vec<_>>(), [(local, 1.5)]);
+
+    let rejects = |model: &Model, kind| {
+        assert_eq!(
+            model.solve(&SolveOptions::default()),
+            Err(SolveError::UnknownNode {
+                element: ElementRef { kind, index: 0 },
+                node: foreign,
+                node_count: 1,
+            })
+        );
+    };
+    rejects(
+        model.clone().add_segment(foreign, local, 1.0),
+        ElementKind::Segment,
+    );
+    rejects(model.clone().add_via(local, foreign, 1.0), ElementKind::Via);
+    rejects(model.clone().add_ideal_pad(foreign, 1.5), ElementKind::Pad);
+    rejects(
+        model.clone().add_thevenin_pad(foreign, 1.5, 1.0),
+        ElementKind::Pad,
+    );
+    rejects(
+        model.add_current_sink(foreign, 0.1),
+        ElementKind::CurrentTap,
+    );
+}
+
+#[test]
+fn clones_share_existing_node_ids_and_issue_distinct_new_ones() {
+    let mut model = Model::new();
+    let shared = model.add_node("shared");
+    let mut copy = model.clone();
+    let original = model.add_node("original");
+    let added = copy.add_node("added");
+    assert_eq!(original.index(), added.index());
+    assert_eq!(copy.node(shared), model.node(shared));
+    assert!(model.node(added).is_none());
+    assert!(copy.node(original).is_none());
+
+    copy.add_ideal_pad(shared, 1.0)
+        .add_segment(shared, added, 0.1);
+    let solution = copy.solve(&SolveOptions::default()).unwrap();
+    assert_eq!(solution.voltage(original), None);
+    assert_eq!(
+        solution.voltages().map(|(id, _)| id).collect::<Vec<_>>(),
+        [shared, added]
+    );
+}
+
+#[test]
 fn invalid_solver_options_are_rejected() {
     let (model, _, _) = grounded_grid();
     for tolerance in [0.0, -1e-9, f64::NAN, f64::INFINITY] {
@@ -786,6 +849,28 @@ fn invalid_solver_options_are_rejected() {
         model.solve(&options).unwrap_err(),
         SolveError::InvalidIterationLimit { max_iterations: 0 },
     );
+}
+
+#[test]
+fn true_residual_meets_tolerance_on_the_last_iteration() {
+    let mut model = Model::new();
+    let pad = model.add_node("pad");
+    let middle = model.add_node("middle");
+    let tap = model.add_node("tap");
+    model
+        .add_ideal_pad(pad, 1.0)
+        .add_segment(pad, middle, 0.1)
+        .add_segment(middle, tap, 1e-7)
+        .add_current_sink(tap, 0.25);
+
+    let options = SolveOptions {
+        max_iterations: 2,
+        ..SolveOptions::default()
+    };
+    let solution = model.solve(&options).unwrap();
+    assert_eq!(solution.iterations(), 2);
+    assert!(solution.residual_norm() <= options.tolerance * solution.rhs_norm());
+    assert_volts(&model, &solution, tap, 1.0 - 0.25 * (0.1 + 1e-7));
 }
 
 #[test]
