@@ -25,6 +25,8 @@ const EXEMPT_PATHS: &[&str] = &[
     ".loom/",
     ".claude/",
     ".agents/",
+    // This gate's own source: its fixtures carry the headers it searches for.
+    "power-ir/tests/licence_gate.rs",
 ];
 
 fn workspace_root() -> PathBuf {
@@ -441,6 +443,7 @@ fn exempt_paths_are_exact_files_or_whole_directories() {
         "docs/specs/opensta/report-power.md",
         ".loom/scripts/tests/test-loom-daemon-watchdog.sh",
         "CLAUDE.md",
+        "power-ir/tests/licence_gate.rs",
     ] {
         assert!(is_exempt(path), "{path}");
     }
@@ -448,6 +451,7 @@ fn exempt_paths_are_exact_files_or_whole_directories() {
         "docs/README.md",
         "docs/specs.md",
         "power-ir/src/lib.rs",
+        "power-ir/tests/other.rs",
         "Cargo.toml",
         "CLAUDE.md.bak",
         "crates/new-crate/src/lib.rs",
