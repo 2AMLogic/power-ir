@@ -4,6 +4,9 @@
 //! Modules:
 //! - [`liberty`]: reader for the power-related subset of Liberty cell libraries.
 //! - [`pdn`]: resistive PDN model and its DC IR-drop solve.
+//! - [`power`]: gate-level leakage, internal and switching power of a mapped
+//!   netlist.
 
 pub mod liberty;
 pub mod pdn;
+pub mod power;
