@@ -534,6 +534,15 @@ pub enum Error {
         /// Required number of values per row.
         expected_cols: usize,
     },
+    /// Both axes of a template measure the same physical quantity.
+    RepeatedAxisQuantity {
+        /// Line of the second variable declaration.
+        line: usize,
+        /// Variable name of the first axis.
+        first: String,
+        /// Variable name of the second axis.
+        second: String,
+    },
     /// Axis breakpoints are empty, negative or not strictly increasing.
     InvalidAxis {
         /// Line of the index attribute.
@@ -568,6 +577,7 @@ impl Error {
             | Self::DuplicatePowerTable { line, .. }
             | Self::TableShapeMismatch { line, .. }
             | Self::TableRowShapeMismatch { line, .. }
+            | Self::RepeatedAxisQuantity { line, .. }
             | Self::InvalidAxis { line, .. } => *line,
         }
     }
@@ -652,6 +662,14 @@ impl fmt::Display for Error {
             } => write!(
                 f,
                 "table at line {line} must have {expected_rows} rows of {expected_cols} values each"
+            ),
+            Self::RepeatedAxisQuantity {
+                line,
+                first,
+                second,
+            } => write!(
+                f,
+                "axes {first:?} and {second:?} measure the same quantity (second declared at line {line})"
             ),
             Self::InvalidAxis { line, variable } => {
                 write!(
@@ -1116,10 +1134,21 @@ impl Reader<'_> {
         }
         let mut axes = Vec::new();
         for position in 1..=2 {
-            let variable = group
-                .attribute(&format!("variable_{position}"))
-                .map(axis_variable)
-                .transpose()?;
+            let variable_attribute = group.attribute(&format!("variable_{position}"));
+            let variable = variable_attribute.map(axis_variable).transpose()?;
+            if let (Some(first), Some(second), Some(attribute)) = (
+                axes.first().map(|axis: &Axis| axis.variable),
+                variable,
+                variable_attribute,
+            ) {
+                if first.quantity() == second.quantity() {
+                    return Err(Error::RepeatedAxisQuantity {
+                        line: attribute.line,
+                        first: first.name().to_owned(),
+                        second: second.name().to_owned(),
+                    });
+                }
+            }
             let index = group.attribute(&format!("index_{position}"));
             match (variable, index) {
                 (None, None) if position == 2 => break,

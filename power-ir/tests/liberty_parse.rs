@@ -1988,3 +1988,51 @@ fn skipped_groups_still_require_balanced_delimiters() {
         Error::UnterminatedGroup { .. } | Error::UnexpectedToken { .. }
     ));
 }
+
+#[test]
+fn two_dimensional_templates_reject_repeated_quantities() {
+    let slew = ["input_net_transition", "input_transition_time"];
+    let load = "total_output_net_capacitance";
+    let mut repeated = Vec::new();
+    for a in slew {
+        for b in slew {
+            repeated.push((a, b));
+        }
+    }
+    repeated.push((load, load));
+    for group in ["lu_table_template", "power_lut_template"] {
+        for (first, second) in &repeated {
+            let template = format!(
+                "{group} (t) {{\n variable_1 : {first} ;\n variable_2 : {second} ;\n index_1 (\"1, 2\") ;\n index_2 (\"3, 4\") ;\n }}"
+            );
+            let src = power_lib(
+                &template,
+                "rise_power (t) { values (\"1, 2\", \"3, 4\") ; }",
+            );
+            assert_eq!(
+                parse_error(&src),
+                Error::RepeatedAxisQuantity {
+                    line: line_of(&src, "variable_2"),
+                    first: (*first).to_owned(),
+                    second: (*second).to_owned(),
+                },
+                "{group} {first} {second}"
+            );
+        }
+        for (first, second) in [
+            ("input_net_transition", load),
+            ("input_transition_time", load),
+            (load, "input_net_transition"),
+            (load, "input_transition_time"),
+        ] {
+            let template = format!(
+                "{group} (t) {{ variable_1 : {first} ; variable_2 : {second} ; index_1 (\"1, 2\") ; index_2 (\"3, 4\") ; }}"
+            );
+            let src = power_lib(
+                &template,
+                "rise_power (t) { values (\"1, 2\", \"3, 4\") ; }",
+            );
+            assert!(Library::parse(&src).is_ok(), "{group} {first} {second}");
+        }
+    }
+}
