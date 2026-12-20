@@ -68,6 +68,7 @@ cell (inv) {
       fall_power (sl) { values ("10, 20", "30, 40") ; }
     }
     internal_power () {
+      related_pin : "A" ;
       when : "!A" ;
       rise_power (scalar) { values ("4") ; }
       fall_power (scalar) { values ("8") ; }
@@ -259,12 +260,11 @@ fn leaking_cell(condition: &str) -> String {
     )
 }
 
-/// Internal power of `u1` of the main netlist: the output tables at 150 ps
-/// and a 6 pF load cost 2 pJ rising and 20 pJ falling in the `A` state and
-/// 12 pJ per cycle in the `!A` state, at 5 MHz per edge; the input costs
-/// `input_cost` in total.
+/// At 100 ps input slew and 6 pF load, `u1`'s output costs 1 pJ rising and
+/// 10 pJ falling in the `A` state and 12 pJ per cycle in the `!A` state.
+/// The output edge rates are 5 MHz each.
 fn u1_internal_w(p_in_high: f64, input_cost_w: f64) -> f64 {
-    p_in_high * (2.0 + 20.0) * PJ * 5.0 * MHZ
+    p_in_high * (1.0 + 10.0) * PJ * 5.0 * MHZ
         + (1.0 - p_in_high) * (4.0 + 8.0) * PJ * 5.0 * MHZ
         + input_cost_w
 }
@@ -296,7 +296,7 @@ fn analytic_netlist_yields_hand_calculated_power_in_watts() {
     assert_close!(u2.power.leakage_w, inv_leakage_w(0.5));
     assert_close!(
         u2.power.internal_w,
-        0.5 * (1.0 + 10.0) * PJ * 50.0 * MHZ + 0.5 * (4.0 + 8.0) * PJ * 50.0 * MHZ + 10.0e-6
+        0.5 * (2.0 + 20.0) * PJ * 50.0 * MHZ + 0.5 * (4.0 + 8.0) * PJ * 50.0 * MHZ + 10.0e-6
     );
     assert_close!(u2.power.switching_w, 0.5 * 4.0 * PF * 1.0e8);
 
@@ -347,7 +347,7 @@ fn design_totals_are_the_sums_of_instance_contributions() {
     assert_close!(report.total.leakage_w, 12.875 * NW);
     assert_close!(
         report.total.internal_w,
-        u1_internal_w(0.25, 5.0e-6) + 5.85e-4
+        u1_internal_w(0.25, 5.0e-6) + 8.60e-4
     );
     assert_close!(report.total.switching_w, 2.3e-4);
 }
@@ -367,11 +367,171 @@ fn extrapolation_continues_the_load_axis_beyond_its_breakpoints() {
     );
     assert_close!(
         report.instance("u2").unwrap().power.internal_w,
-        0.5 * (2.0 / 3.0 + 20.0 / 3.0) * PJ * 50.0 * MHZ
+        0.5 * (5.0 / 3.0 + 50.0 / 3.0) * PJ * 50.0 * MHZ
             + 0.5 * (4.0 + 8.0) * PJ * 50.0 * MHZ
             + 10.0e-6
     );
     assert_close!(report.total.switching_w, 2.3e-4);
+}
+
+#[test]
+fn a_related_input_supplies_slew_and_only_the_characterized_output_supplies_load() {
+    let library = parse_library(&INV.replace("pin (Z)", "pin (W) {} pin (Z)"));
+    let mut netlist = driver_netlist();
+    netlist.nets[0].activity = Some(aggregate(0.0, 1.0));
+    netlist.nets[1].wire_capacitance_f = 6.0 * PF;
+
+    let report = analyze(&library, &netlist, CLAMP).unwrap();
+    assert_close!(report.total.internal_w, 55.0e-6);
+
+    netlist.nets[0].slew_s = 200.0 * PS;
+    let report = analyze(&library, &netlist, CLAMP).unwrap();
+    assert_close!(report.total.internal_w, 165.0e-6);
+
+    netlist
+        .nets
+        .push(net("idle", 6.0, 100.0, Some(aggregate(0.0, 0.0))));
+    netlist.instances[0]
+        .pins
+        .push(connection("W", "idle", PinRole::Driver));
+    let report = analyze(&library, &netlist, CLAMP).unwrap();
+    assert_close!(report.total.internal_w, 165.0e-6);
+    assert_close!(report.total.switching_w, 30.0e-6);
+}
+
+#[test]
+fn an_input_power_group_with_a_load_axis_requires_a_unique_output() {
+    let mut library = parse_library(&INV.replace("pin (Z)", "pin (W) {} pin (Z)"));
+    let groups = &mut library.cells[0].internal_power;
+    let mut input = groups.remove(1);
+    input.pin = Some("A".into());
+    input.related_pins.clear();
+    *groups = vec![input];
+
+    let mut netlist = driver_netlist();
+    netlist.nets[0].activity = Some(N1);
+    netlist.nets[1].wire_capacitance_f = 6.0 * PF;
+    assert_close!(
+        analyze(&library, &netlist, CLAMP).unwrap().total.internal_w,
+        55.0e-6
+    );
+
+    netlist
+        .nets
+        .push(net("idle", 6.0, 100.0, Some(aggregate(0.0, 0.0))));
+    netlist.instances[0]
+        .pins
+        .push(connection("W", "idle", PinRole::Driver));
+    assert_eq!(
+        analyze(&library, &netlist, CLAMP).unwrap_err().items,
+        [Diagnostic::UnresolvedOutputLoad {
+            instance: "u1".into(),
+            pin: "A".into(),
+            group: 0,
+        }]
+    );
+}
+
+#[test]
+fn overlapping_distinct_arcs_are_ambiguous_in_either_declaration_order() {
+    let mut library = parse_library(&INV.replace("pin (Z)", "pin (B) {} pin (Z)"));
+    let groups = &mut library.cells[0].internal_power;
+    groups[2].related_pins = vec!["B".into()];
+    groups[2].when = None;
+    let mut netlist = driver_netlist();
+    netlist.nets[0].activity = Some(aggregate(1.0e6, 0.5));
+    netlist
+        .nets
+        .push(net("quiet", 0.0, 100.0, Some(aggregate(0.0, 0.5))));
+    netlist.instances[0]
+        .pins
+        .push(connection("B", "quiet", PinRole::Receiver));
+
+    let expected = [Diagnostic::AmbiguousInternalPower {
+        instance: "u1".into(),
+        pin: "Z".into(),
+    }];
+    assert_eq!(
+        analyze(&library, &netlist, CLAMP).unwrap_err().items,
+        expected
+    );
+    library.cells[0].internal_power.swap(1, 2);
+    assert_eq!(
+        analyze(&library, &netlist, CLAMP).unwrap_err().items,
+        expected
+    );
+
+    let groups = &mut library.cells[0].internal_power;
+    groups[1].when = Some("!A".into());
+    groups[2].when = Some("A".into());
+    let report = analyze(&library, &netlist, CLAMP).unwrap();
+    assert_close!(
+        report.total.internal_w,
+        0.5 * (12.0 + 11.0) * PJ * 5.0 * MHZ + 1.0e-6
+    );
+}
+
+#[test]
+fn separate_supply_groups_contribute_in_either_declaration_order() {
+    let mut library = parse_library(&INV.replace(
+        "leakage_power () { when : \"A\" ; value : 10.0 ; }",
+        "leakage_power () { related_pg_pin : \"V1\" ; value : 2.0 ; }
+         leakage_power () { related_pg_pin : \"V2\" ; value : 5.0 ; }",
+    ));
+    let inv = &mut library.cells[0];
+    inv.internal_power[1].related_pg_pin = Some("V1".into());
+    inv.internal_power[2].related_pg_pin = Some("V2".into());
+    inv.internal_power[2].when = None;
+    let netlist = driver_netlist();
+    for order in 0..2 {
+        if order == 1 {
+            let inv = &mut library.cells[0];
+            inv.state_leakage.reverse();
+            inv.internal_power.reverse();
+        }
+        let report = analyze(&library, &netlist, CLAMP).unwrap();
+        assert_close!(report.total.leakage_w, 7.0 * NW);
+        assert_close!(
+            report.total.internal_w,
+            (11.0 + 12.0) * PJ * 5.0 * MHZ + 1.0e-6
+        );
+    }
+}
+
+#[test]
+fn only_connected_power_pins_require_their_condition_pins() {
+    let library = parse_library(&INV.replace(
+        "pin (Z)",
+        "pin (B) {}
+         pin (W) {
+           internal_power () {
+             when : \"B\" ;
+             rise_power (scalar) { values (\"4\") ; }
+             fall_power (scalar) { values (\"8\") ; }
+           }
+         }
+         pin (Z)",
+    ));
+    let mut netlist = driver_netlist();
+    let report = analyze(&library, &netlist, CLAMP).unwrap();
+    assert_close!(report.total.internal_w, u1_internal_w(0.5, 1.0e-6));
+
+    netlist.nets.push(net("nw", 0.0, 100.0, Some(N1)));
+    netlist.instances.push(instance(
+        "u2",
+        "inv",
+        vec![
+            connection("A", "in", PinRole::Receiver),
+            connection("W", "nw", PinRole::Driver),
+        ],
+    ));
+    assert_eq!(
+        analyze(&library, &netlist, CLAMP).unwrap_err().items,
+        [Diagnostic::UnconnectedConditionPin {
+            instance: "u2".into(),
+            pin: "B".into()
+        }]
+    );
 }
 
 #[test]
@@ -734,10 +894,12 @@ fn invalid_physical_quantities_and_activity_are_diagnosed() {
 
     for activity in [
         aggregate(-1.0, 0.5),
+        aggregate(-f64::from_bits(1), 0.5),
         aggregate(1.0, -0.1),
         aggregate(1.0, 1.1),
         edges(1.0, -1.0, 0.5),
         edges(f64::INFINITY, 1.0, 0.5),
+        edges(f64::MAX, f64::MAX, 0.5),
         edges(1.0, 1.0, 2.0),
     ] {
         let mut netlist = driver_netlist();
@@ -778,6 +940,86 @@ fn invalid_physical_quantities_and_activity_are_diagnosed() {
             [Diagnostic::InvalidActivity { net: None, .. }]
         ));
     }
+}
+
+#[test]
+fn receiver_capacitance_and_derived_load_must_be_finite() {
+    let mut library = main_library();
+    let mut netlist = driver_netlist();
+    netlist.instances.push(instance(
+        "u2",
+        "sink",
+        vec![connection("I", "n1", PinRole::Receiver)],
+    ));
+    let sink = library
+        .cells
+        .iter_mut()
+        .find(|cell| cell.name == "sink")
+        .unwrap();
+    sink.pins[0].capacitance_f = Some(f64::INFINITY);
+    assert_eq!(
+        analyze(&library, &netlist, CLAMP).unwrap_err().items,
+        [Diagnostic::InvalidPinCapacitance {
+            instance: "u2".into(),
+            pin: "I".into(),
+            capacitance_f: f64::INFINITY,
+        }]
+    );
+
+    let sink = library
+        .cells
+        .iter_mut()
+        .find(|cell| cell.name == "sink")
+        .unwrap();
+    sink.pins[0].capacitance_f = Some(f64::MAX);
+    netlist.nets[1].wire_capacitance_f = f64::MAX;
+    assert_eq!(
+        analyze(&library, &netlist, CLAMP).unwrap_err().items,
+        [Diagnostic::NonFiniteNetLoad { net: "n1".into() }]
+    );
+}
+
+#[test]
+fn non_finite_components_and_totals_are_reported_at_the_level_that_overflows() {
+    let mut library = parse_library("cell (inv) { pin (A) {} pin (Z) {} }");
+    let mut netlist = driver_netlist();
+    netlist.nets[1].wire_capacitance_f = f64::MAX;
+    netlist.nets[1].activity = Some(aggregate(4.0, 0.5));
+    let instance_overflow = [Diagnostic::NonFiniteInstancePower {
+        instance: "u1".into(),
+    }];
+    assert_eq!(
+        analyze(&library, &netlist, CLAMP).unwrap_err().items,
+        instance_overflow
+    );
+
+    netlist.nets[1].activity = Some(aggregate(2.0, 0.5));
+    assert_eq!(
+        analyze(&library, &netlist, CLAMP).unwrap().total.total_w(),
+        f64::MAX
+    );
+    library.cells[0].leakage_power_w = f64::MAX;
+    assert_eq!(
+        analyze(&library, &netlist, CLAMP).unwrap_err().items,
+        instance_overflow
+    );
+
+    library.cells[0].leakage_power_w = 0.0;
+    netlist.nets.push(Net {
+        name: "n2".into(),
+        ..netlist.nets[1].clone()
+    });
+    netlist.instances.push(instance(
+        "u2",
+        "inv",
+        vec![connection("Z", "n2", PinRole::Driver)],
+    ));
+    assert_eq!(
+        analyze(&library, &netlist, CLAMP).unwrap_err().items,
+        [Diagnostic::NonFiniteDesignPower {
+            instance: "u2".into()
+        }]
+    );
 }
 
 #[test]
@@ -910,7 +1152,7 @@ fn ambiguous_internal_power_groups_are_diagnosed() {
         }]
     );
 
-    let library = parse_library(&INV.replace("related_pin : \"A\"", "related_pin : \"Q\""));
+    let library = parse_library(&INV.replacen("related_pin : \"A\"", "related_pin : \"Q\"", 1));
     assert_eq!(
         analyze(&library, &driver_netlist(), CLAMP)
             .unwrap_err()
@@ -926,7 +1168,7 @@ fn ambiguous_internal_power_groups_are_diagnosed() {
 #[test]
 fn a_failed_table_lookup_is_a_diagnostic() {
     let mut netlist = driver_netlist();
-    netlist.nets[1].slew_s = f64::MAX;
+    netlist.nets[0].slew_s = f64::MAX;
     assert_eq!(
         analyze(&main_library(), &netlist, Boundary::Extrapolate)
             .unwrap_err()

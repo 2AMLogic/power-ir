@@ -76,10 +76,12 @@
 //!
 //! `P_leak = sum over states s of P(s) * L(s)`
 //!
-//! `L(s)` is the `value` of the first `leakage_power` group in document
-//! order whose `when` holds in `s`. When none holds, `L(s)` is the value of
-//! the first group without a `when`, and when the cell has none it is
-//! `cell_leakage_power`. For a single conditional group that rule is
+//! Within each `related_pg_pin`, the first conditional group in document
+//! order whose `when` holds supplies the leakage in state `s`, with the
+//! first unconditional group as a fallback. `L(s)` sums the selected rail
+//! values, or uses `cell_leakage_power` if no group is selected. Groups
+//! without a rail describe cell-wide leakage and cannot be mixed with
+//! rail-specific groups. For a single conditional group the rule is
 //!
 //! `P_leak = P(when) * L_when + (1 - P(when)) * L_cell`
 //!
@@ -96,25 +98,29 @@
 //!
 //! `P_internal = sum over groups g of w_g * (E_rise,g * f_rise + E_fall,g * f_fall)`
 //!
-//! `w_g` is the probability that `g` is the group in effect: the first group
-//! of the same power pin whose conditional `when` holds, or, when none holds,
-//! the first group of that pin without a `when`. Each table is evaluated once
-//! per instance with [`crate::liberty::evaluate`], for a scalar, one-axis or
-//! two-axis table alike, at the coordinates of the lookup policy below.
+//! `w_g` is the probability that `g` is the group in effect. Groups with the
+//! same power pin, set of related pins, and supply use the first matching
+//! conditional group, falling back to the first unconditional group.
+//! Distinct supplies for an arc contribute separately. A mix of implicit
+//! and explicit supplies on an arc is ambiguous. When multiple arcs on one
+//! power pin match the same possible state, the net activity cannot assign
+//! the pin's transitions to those arcs and analysis reports a diagnostic.
+//! Each selected table is evaluated once per instance with
+//! [`crate::liberty::evaluate`].
 //!
 //! # Lookup policy
 //!
-//! - The slew coordinate is the slew of the net on the power pin.
-//! - The load coordinate is the sum of the total loads of the nets the
-//!   instance drives. For a cell with one output that is its output load,
-//!   whichever pin holds the group.
-//! - `related_pin` must name pins of the cell but selects no coordinate, and
-//!   `related_pg_pin` is not read: one supply voltage applies to every power
-//!   ground pin.
+//! - An input-transition axis uses the net slew on the connected receiver
+//!   named by `related_pin`. For a group on a receiver with no
+//!   `related_pin`, that receiver supplies the slew. An input-transition
+//!   axis requires a single identifiable input.
+//! - A load axis uses the driven net of the power pin. A group on a
+//!   receiver can use the load of the instance's sole driven output. If no
+//!   unique output can be identified, analysis reports a diagnostic.
 //! - A coordinate outside the breakpoints of its axis is clamped or
 //!   extrapolated as the [`Boundary`] argument of [`analyze`] says.
-//! - A power pin the instance does not connect makes no transition, so its
-//!   groups contribute nothing.
+//! - A disconnected power pin contributes nothing and its groups do not
+//!   require any condition pins to be connected.
 //!
 //! # Switching power
 //!
@@ -145,10 +151,10 @@
 //! error of [`analyze`]; an `Ok` report rests on no invalid quantity.
 
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 
-use crate::liberty::{self, Boundary, Cell, Library, LookupError};
+use crate::liberty::{self, Boundary, Cell, Library, LookupError, Quantity};
 
 /// Transitions per clock cycle of the vectorless default activity.
 pub const VECTORLESS_TOGGLES_PER_CYCLE: f64 = 0.1;
@@ -232,7 +238,8 @@ impl Activity {
 
     fn is_valid(&self) -> bool {
         let (rise_per_s, fall_per_s) = self.edge_rates();
-        is_non_negative(rise_per_s)
+        is_non_negative(self.toggles_per_s())
+            && is_non_negative(rise_per_s)
             && is_non_negative(fall_per_s)
             && (0.0..=1.0).contains(&self.static_probability())
     }
@@ -311,6 +318,13 @@ impl Power {
     pub fn total_w(&self) -> f64 {
         self.leakage_w + self.internal_w + self.switching_w
     }
+
+    fn is_finite(&self) -> bool {
+        self.leakage_w.is_finite()
+            && self.internal_w.is_finite()
+            && self.switching_w.is_finite()
+            && self.total_w().is_finite()
+    }
 }
 
 /// The power of one instance.
@@ -386,7 +400,7 @@ pub enum Diagnostic {
         /// The activity.
         activity: Activity,
     },
-    /// The `capacitance` of a receiver pin on a driven net is negative.
+    /// A receiver capacitance on a driven net is negative or non-finite.
     InvalidPinCapacitance {
         /// Instance name.
         instance: String,
@@ -401,6 +415,11 @@ pub enum Diagnostic {
         instance: String,
         /// Pin name.
         pin: String,
+    },
+    /// Summing a driven net's wire and receiver capacitances overflowed.
+    NonFiniteNetLoad {
+        /// Net name.
+        net: String,
     },
     /// Two instances share a name.
     DuplicateInstance {
@@ -499,6 +518,47 @@ pub enum Diagnostic {
         /// The missing pin name.
         related_pin: String,
     },
+    /// A slew-dependent group has no unique connected receiver for its slew.
+    UnresolvedInputSlew {
+        /// Instance name.
+        instance: String,
+        /// Power pin of the group.
+        pin: String,
+        /// Position of the group in the cell.
+        group: usize,
+    },
+    /// A load-dependent group has no unique connected output for its load.
+    UnresolvedOutputLoad {
+        /// Instance name.
+        instance: String,
+        /// Power pin of the group.
+        pin: String,
+        /// Position of the group in the cell.
+        group: usize,
+    },
+    /// Several internal-power arcs compete for the same activity, or an
+    /// arc mixes cell-wide and rail-specific groups.
+    AmbiguousInternalPower {
+        /// Instance name.
+        instance: String,
+        /// Power pin shared by the groups.
+        pin: String,
+    },
+    /// Cell-wide and rail-specific leakage groups would overlap.
+    MixedLeakageSupplies {
+        /// Instance name.
+        instance: String,
+    },
+    /// A power component or its sum is non-finite for an instance.
+    NonFiniteInstancePower {
+        /// Instance name.
+        instance: String,
+    },
+    /// Adding an instance made a component or the design total non-finite.
+    NonFiniteDesignPower {
+        /// Instance whose contribution overflowed the running design total.
+        instance: String,
+    },
     /// An internal-energy table could not be evaluated.
     Lookup {
         /// Instance name.
@@ -538,12 +598,13 @@ impl fmt::Display for Diagnostic {
                 capacitance_f,
             } => write!(
                 f,
-                "capacitance {capacitance_f} F of pin {pin:?} of instance {instance:?} is negative"
+                "capacitance {capacitance_f} F of pin {pin:?} of instance {instance:?} is not finite and non-negative"
             ),
             Self::MissingCapacitance { instance, pin } => write!(
                 f,
                 "pin {pin:?} of instance {instance:?} declares no capacitance"
             ),
+            Self::NonFiniteNetLoad { net } => write!(f, "total load of net {net:?} is not finite"),
             Self::DuplicateInstance { instance } => {
                 write!(f, "instance name {instance:?} is repeated")
             }
@@ -607,6 +668,36 @@ impl fmt::Display for Diagnostic {
                 f,
                 "internal power of pin {pin:?} of instance {instance:?} names unknown related pin {related_pin:?}"
             ),
+            Self::UnresolvedInputSlew {
+                instance,
+                pin,
+                group,
+            } => write!(
+                f,
+                "internal power group {group} of pin {pin:?} of instance {instance:?} requires a single connected input for its slew"
+            ),
+            Self::UnresolvedOutputLoad {
+                instance,
+                pin,
+                group,
+            } => write!(
+                f,
+                "internal power group {group} of pin {pin:?} of instance {instance:?} requires a single driven output for its load"
+            ),
+            Self::AmbiguousInternalPower { instance, pin } => write!(
+                f,
+                "internal power groups of pin {pin:?} of instance {instance:?} have ambiguous arcs or supplies"
+            ),
+            Self::MixedLeakageSupplies { instance } => write!(
+                f,
+                "instance {instance:?} mixes cell-wide and rail-specific leakage groups"
+            ),
+            Self::NonFiniteInstancePower { instance } => {
+                write!(f, "power of instance {instance:?} is not finite")
+            }
+            Self::NonFiniteDesignPower { instance } => {
+                write!(f, "design power is not finite after adding instance {instance:?}")
+            }
             Self::Lookup {
                 instance,
                 pin,
@@ -690,13 +781,15 @@ pub fn analyze(
         driver_count: vec![0; net_count],
         receivers: vec![Vec::new(); net_count],
     };
-    let default_activity = netlist.default_activity;
-    if !default_activity.is_valid() {
+    let default_activity = if netlist.default_activity.is_valid() {
+        netlist.default_activity
+    } else {
         diagnostics.push(Diagnostic::InvalidActivity {
             net: None,
-            activity: default_activity,
+            activity: netlist.default_activity,
         });
-    }
+        Activity::vectorless(0.0)
+    };
     for (index, net) in netlist.nets.iter().enumerate() {
         match nets.index.entry(net.name.clone()) {
             Entry::Vacant(entry) => {
@@ -708,12 +801,17 @@ pub fn analyze(
                 });
             }
         }
-        if net.activity.is_some_and(|activity| !activity.is_valid()) {
-            diagnostics.push(Diagnostic::InvalidActivity {
-                net: Some(net.name.clone()),
-                activity: net.activity.unwrap_or(default_activity),
-            });
-        }
+        let activity = match net.activity {
+            Some(activity) if activity.is_valid() => activity,
+            Some(activity) => {
+                diagnostics.push(Diagnostic::InvalidActivity {
+                    net: Some(net.name.clone()),
+                    activity,
+                });
+                Activity::vectorless(0.0)
+            }
+            None => default_activity,
+        };
         if !is_non_negative(net.wire_capacitance_f) {
             diagnostics.push(Diagnostic::InvalidWireCapacitance {
                 net: net.name.clone(),
@@ -726,7 +824,7 @@ pub fn analyze(
                 slew_s: net.slew_s,
             });
         }
-        nets.activity.push(net.activity.unwrap_or(default_activity));
+        nets.activity.push(activity);
         nets.slew_s.push(net.slew_s);
     }
 
@@ -796,7 +894,7 @@ pub fn analyze(
                 .and_then(|cell| cell.pin(pin))
                 .and_then(|pin| pin.capacitance_f);
             match capacitance_f {
-                Some(capacitance_f) if capacitance_f >= 0.0 => load_f += capacitance_f,
+                Some(capacitance_f) if is_non_negative(capacitance_f) => load_f += capacitance_f,
                 Some(capacitance_f) => {
                     diagnostics.push(Diagnostic::InvalidPinCapacitance {
                         instance: instance.name.clone(),
@@ -810,10 +908,16 @@ pub fn analyze(
                 }),
             }
         }
-        nets.load_f[index] = Some(load_f);
+        if net.wire_capacitance_f.is_finite() && !load_f.is_finite() {
+            diagnostics.push(Diagnostic::NonFiniteNetLoad {
+                net: net.name.clone(),
+            });
+        } else {
+            nets.load_f[index] = Some(load_f);
+        }
     }
 
-    let mut cache: HashMap<&str, Compiled> = HashMap::new();
+    let mut cache = HashMap::new();
     let mut instances: Vec<InstancePower> = Vec::with_capacity(instance_count);
     for (index, instance) in netlist.instances.iter().enumerate() {
         let Some(cell) = cells[index] else {
@@ -823,11 +927,22 @@ pub fn analyze(
             });
             continue;
         };
-        let compiled = match cache.entry(cell.name.as_str()) {
-            Entry::Vacant(entry) => entry.insert(Compiled::compile(cell)),
-            Entry::Occupied(entry) => entry.into_mut(),
-        };
-        let power = if compiled.problems.is_empty() {
+        let groups: Vec<_> = cell
+            .internal_power
+            .iter()
+            .enumerate()
+            .filter_map(|(group, internal)| {
+                internal
+                    .pin
+                    .as_deref()
+                    .is_none_or(|pin| instance.pins.iter().any(|connection| connection.pin == pin))
+                    .then_some(group)
+            })
+            .collect();
+        let compiled = cache
+            .entry((cell.name.as_str(), groups))
+            .or_insert_with_key(|(_, groups)| Compiled::compile(cell, groups));
+        let mut power = if compiled.problems.is_empty() {
             instance_power(
                 instance,
                 cell,
@@ -843,19 +958,30 @@ pub fn analyze(
             }
             Power::default()
         };
+        if !power.is_finite() {
+            diagnostics.push(Diagnostic::NonFiniteInstancePower {
+                instance: instance.name.clone(),
+            });
+            power = Power::default();
+        }
         instances.push(InstancePower {
             instance: instance.name.clone(),
             power,
         });
     }
 
-    let total = instances
-        .iter()
-        .fold(Power::default(), |total, entry| Power {
-            leakage_w: total.leakage_w + entry.power.leakage_w,
-            internal_w: total.internal_w + entry.power.internal_w,
-            switching_w: total.switching_w + entry.power.switching_w,
-        });
+    let mut total = Power::default();
+    for entry in &instances {
+        total.leakage_w += entry.power.leakage_w;
+        total.internal_w += entry.power.internal_w;
+        total.switching_w += entry.power.switching_w;
+        if !total.is_finite() {
+            diagnostics.push(Diagnostic::NonFiniteDesignPower {
+                instance: entry.instance.clone(),
+            });
+            break;
+        }
+    }
     if diagnostics.items.is_empty() {
         Ok(Report { instances, total })
     } else {
@@ -878,19 +1004,21 @@ struct Nets {
 fn instance_power(
     instance: &Instance,
     cell: &Cell,
-    compiled: &Compiled,
+    compiled: &Compiled<'_>,
     nets: &Nets,
     supply_v: f64,
     boundary: Boundary,
     diagnostics: &mut Diagnostics,
 ) -> Power {
     let name = instance.name.as_str();
-    let net_of = |pin: &str| {
+    let connection_of = |pin: &str| {
         instance
             .pins
             .iter()
             .find(|connection| connection.pin == pin)
-            .and_then(|connection| nets.index.get(&connection.net).copied())
+    };
+    let net_of = |pin: &str| {
+        connection_of(pin).and_then(|connection| nets.index.get(&connection.net).copied())
     };
 
     let mut signals: Vec<(usize, f64)> = Vec::new();
@@ -921,7 +1049,6 @@ fn instance_power(
     }
 
     let mut weights = vec![0.0; cell.internal_power.len()];
-    let mut chosen = vec![None; compiled.power_pins.len()];
     let mut high = vec![false; compiled.pins.len()];
     let mut leakage_w = 0.0;
     for state in 0..1usize << signals.len() {
@@ -933,33 +1060,47 @@ fn instance_power(
                 probability
             };
         }
+        if weight == 0.0 {
+            continue;
+        }
         for (pin, &signal) in signal_of.iter().enumerate() {
             high[pin] = state & (1 << signal) != 0;
         }
-        if !cell.state_leakage.is_empty() {
-            let group = compiled
+        if !compiled.leakage.is_empty() {
+            let mut selected = compiled
                 .leakage
-                .iter()
-                .position(|condition| condition.evaluate(&high))
-                .or(compiled.unconditional_leakage);
-            leakage_w += weight
-                * group.map_or(cell.leakage_power_w, |group| {
-                    cell.state_leakage[group].power_w
-                });
-        }
-        chosen.fill(None);
-        for (group, condition) in compiled.internal.iter().enumerate() {
-            let power_pin = compiled.power_pin_of[group];
-            if compiled.conditional[group]
-                && chosen[power_pin].is_none()
-                && condition.evaluate(&high)
-            {
-                chosen[power_pin] = Some(group);
+                .values()
+                .filter_map(|groups| groups.select(&high))
+                .peekable();
+            if selected.peek().is_none() {
+                leakage_w += weight * cell.leakage_power_w;
+            } else {
+                leakage_w += selected
+                    .map(|group| weight * cell.state_leakage[group].power_w)
+                    .sum::<f64>();
             }
         }
-        for (power_pin, group) in chosen.iter().enumerate() {
-            if let Some(group) = group.or(compiled.unconditional[power_pin]) {
-                weights[group] += weight;
+        for (&pin, arcs) in &compiled.internal {
+            let mut arc_selected = false;
+            for rails in arcs.values() {
+                let mut selected = rails
+                    .values()
+                    .filter_map(|groups| groups.select(&high))
+                    .peekable();
+                if selected.peek().is_none() {
+                    continue;
+                }
+                if arc_selected {
+                    diagnostics.push(Diagnostic::AmbiguousInternalPower {
+                        instance: name.to_owned(),
+                        pin: pin.to_owned(),
+                    });
+                    return Power::default();
+                }
+                arc_selected = true;
+                for group in selected {
+                    weights[group] += weight;
+                }
             }
         }
     }
@@ -967,18 +1108,21 @@ fn instance_power(
         leakage_w = cell.leakage_power_w;
     }
 
-    let mut driven_load_f = 0.0;
-    let mut switching_w = 0.0;
-    for connection in instance
+    let driven_nets: Vec<_> = instance
         .pins
         .iter()
         .filter(|connection| connection.role == PinRole::Driver)
-    {
-        if let Some(net) = net_of(&connection.pin) {
-            if let Some(load_f) = nets.load_f[net] {
-                driven_load_f += load_f;
-                switching_w +=
-                    0.5 * load_f * supply_v * supply_v * nets.activity[net].toggles_per_s();
+        .filter_map(|connection| nets.index.get(&connection.net).copied())
+        .collect();
+    let mut switching_w = 0.0;
+    if supply_v.is_finite() && supply_v > 0.0 {
+        for &net in &driven_nets {
+            let toggles_per_s = nets.activity[net].toggles_per_s();
+            if let Some(load_f) = nets.load_f[net].filter(|&load| is_non_negative(load)) {
+                if load_f == 0.0 || toggles_per_s == 0.0 {
+                    continue;
+                }
+                switching_w += 0.5 * load_f * supply_v * supply_v * toggles_per_s;
             }
         }
     }
@@ -996,9 +1140,52 @@ fn instance_power(
             continue;
         };
         let (rise_per_s, fall_per_s) = nets.activity[net].edge_rates();
-        let slew_s = nets.slew_s[net];
-        let rise_j = match liberty::evaluate(&internal.rise_power, slew_s, driven_load_f, boundary)
-        {
+        let axes = || {
+            internal
+                .rise_power
+                .axes
+                .iter()
+                .chain(&internal.fall_power.axes)
+        };
+        let mut slew_s = 0.0;
+        if axes().any(|axis| axis.variable.quantity() == Quantity::Time) {
+            let mut related_pins = internal.related_pins.iter().map(String::as_str);
+            let slew_pin = related_pins.next().unwrap_or(pin);
+            let slew_net = net_of(slew_pin).filter(|_| {
+                related_pins.all(|related| related == slew_pin)
+                    && connection_of(slew_pin)
+                        .is_some_and(|connection| connection.role == PinRole::Receiver)
+            });
+            let Some(slew_net) = slew_net else {
+                diagnostics.push(Diagnostic::UnresolvedInputSlew {
+                    instance: name.to_owned(),
+                    pin: pin.to_owned(),
+                    group,
+                });
+                continue;
+            };
+            slew_s = nets.slew_s[slew_net];
+        }
+        let mut load_f = 0.0;
+        if axes().any(|axis| axis.variable.quantity() == Quantity::Capacitance) {
+            let load_net = match (connection_of(pin), driven_nets.as_slice()) {
+                (Some(connection), _) if connection.role == PinRole::Driver => net,
+                (_, [output]) => *output,
+                _ => {
+                    diagnostics.push(Diagnostic::UnresolvedOutputLoad {
+                        instance: name.to_owned(),
+                        pin: pin.to_owned(),
+                        group,
+                    });
+                    continue;
+                }
+            };
+            let Some(load) = nets.load_f[load_net] else {
+                continue;
+            };
+            load_f = load;
+        }
+        let rise_j = match liberty::evaluate(&internal.rise_power, slew_s, load_f, boundary) {
             Ok(energy_j) => energy_j,
             Err(source) => {
                 diagnostics.push(Diagnostic::Lookup {
@@ -1011,8 +1198,7 @@ fn instance_power(
                 continue;
             }
         };
-        let fall_j = match liberty::evaluate(&internal.fall_power, slew_s, driven_load_f, boundary)
-        {
+        let fall_j = match liberty::evaluate(&internal.fall_power, slew_s, load_f, boundary) {
             Ok(energy_j) => energy_j,
             Err(source) => {
                 diagnostics.push(Diagnostic::Lookup {
@@ -1025,7 +1211,7 @@ fn instance_power(
                 0.0
             }
         };
-        internal_w += weight * (rise_j * rise_per_s + fall_j * fall_per_s);
+        internal_w += rise_j * (weight * rise_per_s) + fall_j * (weight * fall_per_s);
     }
 
     Power {
@@ -1163,28 +1349,44 @@ fn is_name_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'[' | b']')
 }
 
-/// The conditions of one cell, parsed once for all of its instances.
-struct Compiled {
-    /// Leakage groups in document order; a group without a `when` parses to a
-    /// condition that never holds.
-    leakage: Vec<Condition>,
-    /// The first leakage group without a `when`, if any.
-    unconditional_leakage: Option<usize>,
-    /// Internal-power groups, as `leakage`.
-    internal: Vec<Condition>,
-    /// For each internal-power group, whether it has a `when`.
-    conditional: Vec<bool>,
-    /// Distinct power pins with internal-power groups, in document order.
-    power_pins: Vec<String>,
-    /// For each internal-power group, its position in `power_pins`.
-    power_pin_of: Vec<usize>,
-    /// For each power pin, its first group without a `when`, if any.
-    unconditional: Vec<Option<usize>>,
+/// Alternative characterizations of the same contribution.
+#[derive(Default)]
+struct Groups {
+    conditional: Vec<(usize, Condition)>,
+    unconditional: Option<usize>,
+}
+
+impl Groups {
+    fn insert(&mut self, group: usize, condition: Option<Condition>) {
+        if let Some(condition) = condition {
+            self.conditional.push((group, condition));
+        } else {
+            self.unconditional.get_or_insert(group);
+        }
+    }
+
+    fn select(&self, high: &[bool]) -> Option<usize> {
+        self.conditional
+            .iter()
+            .find_map(|(group, condition)| condition.evaluate(high).then_some(*group))
+            .or(self.unconditional)
+    }
+}
+
+type Supplies<'a> = BTreeMap<Option<&'a str>, Groups>;
+type Arcs<'a> = BTreeMap<Vec<&'a str>, Supplies<'a>>;
+
+/// Parsed groups for a cell and a set of connected power pins.
+#[derive(Default)]
+struct Compiled<'a> {
+    leakage: Supplies<'a>,
+    /// Indexed by power pin, related pin set and supply.
+    internal: BTreeMap<&'a str, Arcs<'a>>,
     /// Distinct pins the conditions name, in first-appearance order.
     pins: Vec<String>,
     /// For each condition pin, the first condition that names it.
     condition_of: Vec<String>,
-    /// Defects of the cell data that every instance of the cell reports.
+    /// Defects of the groups used by these instances.
     problems: Vec<Problem>,
 }
 
@@ -1204,6 +1406,10 @@ enum Problem {
         pin: String,
         related_pin: String,
     },
+    MixedInternalSupplies {
+        pin: String,
+    },
+    MixedLeakageSupplies,
 }
 
 impl Problem {
@@ -1232,39 +1438,36 @@ impl Problem {
                 pin: pin.clone(),
                 related_pin: related_pin.clone(),
             },
+            Self::MixedInternalSupplies { pin } => Diagnostic::AmbiguousInternalPower {
+                instance: instance.to_owned(),
+                pin: pin.clone(),
+            },
+            Self::MixedLeakageSupplies => Diagnostic::MixedLeakageSupplies {
+                instance: instance.to_owned(),
+            },
         }
     }
 }
 
-impl Compiled {
-    fn compile(cell: &Cell) -> Self {
-        let mut compiled = Self {
-            leakage: Vec::new(),
-            unconditional_leakage: None,
-            internal: Vec::new(),
-            conditional: Vec::new(),
-            power_pins: Vec::new(),
-            power_pin_of: Vec::new(),
-            unconditional: Vec::new(),
-            pins: Vec::new(),
-            condition_of: Vec::new(),
-            problems: Vec::new(),
-        };
-        for group in &cell.state_leakage {
-            match &group.when {
-                None => {
-                    compiled.leakage.push(Condition::Constant(false));
-                    compiled
-                        .unconditional_leakage
-                        .get_or_insert(compiled.leakage.len() - 1);
-                }
-                Some(when) => {
-                    let condition = compiled.condition(None, when);
-                    compiled.leakage.push(condition);
-                }
-            }
+impl<'a> Compiled<'a> {
+    fn compile(cell: &'a Cell, groups: &[usize]) -> Self {
+        let mut compiled = Self::default();
+        for (index, group) in cell.state_leakage.iter().enumerate() {
+            let condition = group
+                .when
+                .as_deref()
+                .map(|when| compiled.condition(None, when));
+            compiled
+                .leakage
+                .entry(group.related_pg_pin.as_deref())
+                .or_default()
+                .insert(index, condition);
         }
-        for group in &cell.internal_power {
+        if compiled.leakage.len() > 1 && compiled.leakage.contains_key(&None) {
+            compiled.problems.push(Problem::MixedLeakageSupplies);
+        }
+        for &index in groups {
+            let group = &cell.internal_power[index];
             let Some(pin) = group.pin.as_deref() else {
                 compiled.problems.push(Problem::CellLevel);
                 continue;
@@ -1277,26 +1480,31 @@ impl Compiled {
                     });
                 }
             }
-            let power_pin = match compiled.power_pins.iter().position(|seen| seen == pin) {
-                Some(position) => position,
-                None => {
-                    compiled.power_pins.push(pin.to_owned());
-                    compiled.unconditional.push(None);
-                    compiled.power_pins.len() - 1
-                }
-            };
-            compiled.power_pin_of.push(power_pin);
-            match &group.when {
-                None => {
-                    compiled.internal.push(Condition::Constant(false));
-                    compiled.conditional.push(false);
-                    compiled.unconditional[power_pin].get_or_insert(compiled.internal.len() - 1);
-                }
-                Some(when) => {
-                    let condition = compiled.condition(Some(pin), when);
-                    compiled.internal.push(condition);
-                    compiled.conditional.push(true);
-                }
+            let mut related_pins: Vec<_> = group.related_pins.iter().map(String::as_str).collect();
+            related_pins.sort_unstable();
+            related_pins.dedup();
+            let condition = group
+                .when
+                .as_deref()
+                .map(|when| compiled.condition(Some(pin), when));
+            compiled
+                .internal
+                .entry(pin)
+                .or_default()
+                .entry(related_pins)
+                .or_default()
+                .entry(group.related_pg_pin.as_deref())
+                .or_default()
+                .insert(index, condition);
+        }
+        for (&pin, arcs) in &compiled.internal {
+            if arcs
+                .values()
+                .any(|rails| rails.len() > 1 && rails.contains_key(&None))
+            {
+                compiled.problems.push(Problem::MixedInternalSupplies {
+                    pin: pin.to_owned(),
+                });
             }
         }
         for (index, pin) in compiled.pins.iter().enumerate() {
