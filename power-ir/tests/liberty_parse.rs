@@ -685,6 +685,92 @@ library (syn) {
 }
 
 #[test]
+fn capacitance_units_require_a_multiplier_and_a_separate_unit() {
+    for args in [
+        "1, 0, pf", "pf", "1pf", "1 pf", "1,,pf", "1,pf,", "1, 2pf", "1p, f",
+    ] {
+        let src = format!("library (syn) {{\n  capacitive_load_unit ({args});\n  cell (c) {{ pin (P) {{ capacitance : 1; }} }}\n}}");
+        let error = parse_error(&src);
+        assert!(matches!(
+            error,
+            Error::UnexpectedToken { .. } | Error::UnknownUnit { .. }
+        ));
+        assert_eq!(error.line(), 2, "arguments {args}");
+    }
+}
+
+#[test]
+fn leakage_power_requires_a_group_body() {
+    let src = "library (syn) {\n  cell (c) {\n    leakage_power ();\n  }\n}";
+    assert!(matches!(
+        parse_error(src),
+        Error::UnexpectedToken { line: 3, .. }
+    ));
+}
+
+#[test]
+fn cell_leakage_power_requires_a_simple_attribute() {
+    for declaration in ["cell_leakage_power (12) {}", "cell_leakage_power (12);"] {
+        let src = format!("library (syn) {{\n  leakage_power_unit : \"nW\";\n  cell (c) {{\n    {declaration}\n  }}\n}}");
+        assert!(matches!(
+            parse_error(&src),
+            Error::UnexpectedToken { line: 4, .. }
+        ));
+    }
+}
+
+#[test]
+fn recognized_statements_are_checked_in_their_power_context() {
+    for body in [
+        "\nvoltage_unit (1V) {}",
+        "\ncapacitive_load_unit : 1, pf;",
+        "\ncell (c);",
+        "cell (c) {\ninternal_power : x; }",
+        "cell (c) { pin (P) {\ncapacitance (1) {} } }",
+    ] {
+        let src = format!("library (syn) {{ {body} }}");
+        assert!(
+            matches!(parse_error(&src), Error::UnexpectedToken { line: 2, .. }),
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn template_statement_forms_are_checked_when_used_for_power() {
+    let template = r#"lu_table_template (t) { variable_1 : input_net_transition;
+        index_1 ("1") {} }"#;
+    Library::parse(&format!("library (syn) {{ {template} }}")).unwrap();
+    let src = power_lib(template, r#"rise_power (t) { values ("1"); }"#);
+    assert_eq!(parse_error(&src).line(), line_of(&src, "index_1"));
+}
+
+#[test]
+fn duplicate_power_tables_report_the_second_edge() {
+    for edge in ["rise_power", "fall_power"] {
+        let src = format!(
+            r#"library (syn) {{
+  capacitive_load_unit (1, pf);
+  cell (c) {{
+    internal_power () {{
+      rise_power (scalar) {{ values ("1"); }}
+      fall_power (scalar) {{ values ("2"); }}
+      {edge} (scalar) {{ values ("3"); }}
+    }}
+  }}
+}}"#
+        );
+        assert_eq!(
+            parse_error(&src),
+            Error::DuplicatePowerTable {
+                line: line_of(&src, r#"values ("3")"#),
+                group: edge.to_owned(),
+            }
+        );
+    }
+}
+
+#[test]
 fn unknown_units_are_structured_errors() {
     let cases: [(String, &str, &str); 7] = [
         (

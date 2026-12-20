@@ -487,6 +487,13 @@ pub enum Error {
         /// Group name.
         group: String,
     },
+    /// An internal power characterization declares the same edge twice.
+    DuplicatePowerTable {
+        /// Line of the second table group.
+        line: usize,
+        /// Name of the repeated table group.
+        group: String,
+    },
     /// The number of table values differs from the product of the index
     /// lengths.
     TableShapeMismatch {
@@ -535,6 +542,7 @@ impl Error {
             | Self::MissingAttribute { line, .. }
             | Self::UnsupportedAttribute { line, .. }
             | Self::UnsupportedGroup { line, .. }
+            | Self::DuplicatePowerTable { line, .. }
             | Self::TableShapeMismatch { line, .. }
             | Self::TableRowShapeMismatch { line, .. }
             | Self::InvalidAxis { line, .. } => *line,
@@ -594,6 +602,9 @@ impl fmt::Display for Error {
             }
             Self::UnsupportedGroup { line, group } => {
                 write!(f, "unsupported group {group:?} at line {line}")
+            }
+            Self::DuplicatePowerTable { line, group } => {
+                write!(f, "duplicate {group} table at line {line}")
             }
             Self::TableShapeMismatch {
                 line,
@@ -696,8 +707,14 @@ fn read_units(group: &Group) -> Result<Units, Error> {
     if let Some(attribute) = group.attribute("voltage_unit") {
         units.voltage_v = unit(attribute, "V")?;
     }
-    units.capacitance_f = unit_attribute(group, "capacitive_load_unit", "F")?;
-    units.leakage_power_w = unit_attribute(group, "leakage_power_unit", "W")?;
+    units.capacitance_f = group
+        .attribute("capacitive_load_unit")
+        .map(capacitance_unit)
+        .transpose()?;
+    units.leakage_power_w = group
+        .attribute("leakage_power_unit")
+        .map(|attribute| unit(attribute, "W"))
+        .transpose()?;
     Ok(units)
 }
 
@@ -841,16 +858,25 @@ fn read_internal_power(
                     })
                 }
             },
-            Statement::Group(sub) => match sub.name.as_str() {
-                "rise_power" => rise_power = Some(reader.read_power_table(sub)?),
-                "fall_power" => fall_power = Some(reader.read_power_table(sub)?),
-                other => {
-                    return Err(Error::UnsupportedGroup {
+            Statement::Group(sub) => {
+                let table = match sub.name.as_str() {
+                    "rise_power" => &mut rise_power,
+                    "fall_power" => &mut fall_power,
+                    other => {
+                        return Err(Error::UnsupportedGroup {
+                            line: sub.line,
+                            group: other.to_owned(),
+                        })
+                    }
+                };
+                if table.is_some() {
+                    return Err(Error::DuplicatePowerTable {
                         line: sub.line,
-                        group: other.to_owned(),
-                    })
+                        group: sub.name.clone(),
+                    });
                 }
-            },
+                *table = Some(reader.read_power_table(sub)?);
+            }
         }
     }
     Ok(InternalPower {
@@ -899,8 +925,7 @@ impl Reader<'_> {
                     }
                     "values" => {
                         let rows = attribute
-                            .values
-                            .iter()
+                            .list_items()
                             .map(numbers_in_value)
                             .collect::<Result<Vec<_>, _>>()?;
                         values = Some((attribute, rows));
@@ -968,7 +993,7 @@ impl Reader<'_> {
                     expected_cols: ncols,
                 });
             }
-            for (row, source) in rows.iter().zip(&values.values) {
+            for (row, source) in rows.iter().zip(values.list_items()) {
                 if row.len() != ncols {
                     return Err(Error::TableRowShapeMismatch {
                         line: source.line,
@@ -979,7 +1004,7 @@ impl Reader<'_> {
             }
         }
         let mut scaled = Vec::with_capacity(expected);
-        for (row, source) in rows.into_iter().zip(&values.values) {
+        for (row, source) in rows.into_iter().zip(values.list_items()) {
             for value in row {
                 scaled.push(scale_value(value, joules, source.line)?);
             }
@@ -1012,6 +1037,7 @@ impl Reader<'_> {
 
     fn read_template(&self, group: &Group) -> Result<TableTemplate, Error> {
         for statement in &group.body {
+            statement.check_form(Some(&group.name))?;
             let Statement::Attribute(attribute) = statement else {
                 continue;
             };
@@ -1159,25 +1185,40 @@ fn leakage_scale(units: &Units, line: usize) -> Result<f64, Error> {
     })
 }
 
-fn unit_attribute(group: &Group, name: &str, symbol: &str) -> Result<Option<f64>, Error> {
-    group
-        .attribute(name)
-        .map(|attribute| unit(attribute, symbol))
-        .transpose()
+fn unit(attribute: &Attribute, symbol: &str) -> Result<f64, Error> {
+    let text = string_attribute(attribute, "a unit")?.trim();
+    let end = text
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(text.len());
+    let (multiplier, suffix) = text.split_at(end);
+    let multiplier = if multiplier.is_empty() {
+        "1"
+    } else {
+        multiplier
+    };
+    unit_scale(multiplier, suffix, symbol).ok_or_else(|| Error::UnknownUnit {
+        line: attribute.line,
+        text: text.to_owned(),
+    })
 }
 
-fn unit(attribute: &Attribute, symbol: &str) -> Result<f64, Error> {
-    let mut text = String::new();
-    for value in &attribute.values {
-        text.push_str(string_value(value, "a unit")?);
-    }
-    if text.is_empty() {
+fn capacitance_unit(attribute: &Attribute) -> Result<f64, Error> {
+    let [multiplier, Value {
+        token: Token::Comma,
+        ..
+    }, suffix] = attribute.values.as_slice()
+    else {
         return Err(Error::UnexpectedToken {
             line: attribute.line,
-            expected: "a unit",
+            expected: "a capacitance multiplier and unit separated by a comma",
         });
-    }
-    unit_scale(&text, symbol, attribute.line)
+    };
+    let multiplier = string_value(multiplier, "a capacitance multiplier")?.trim();
+    let suffix = string_value(suffix, "a capacitance unit")?.trim();
+    unit_scale(multiplier, suffix, "F").ok_or_else(|| Error::UnknownUnit {
+        line: attribute.line,
+        text: format!("{multiplier}{suffix}"),
+    })
 }
 
 fn si_prefix(prefix: char) -> Option<f64> {
@@ -1196,38 +1237,19 @@ fn si_prefix(prefix: char) -> Option<f64> {
     }
 }
 
-fn unit_scale(text: &str, symbol: &str, line: usize) -> Result<f64, Error> {
-    let unknown = || Error::UnknownUnit {
-        line,
-        text: text.to_owned(),
-    };
-    let text = text.trim();
-    let multiplier_end = text
-        .find(|c: char| !c.is_ascii_digit() && c != '.')
-        .unwrap_or(text.len());
-    let (multiplier, rest) = text.split_at(multiplier_end);
-    let multiplier = if multiplier.is_empty() {
+fn unit_scale(multiplier: &str, suffix: &str, symbol: &str) -> Option<f64> {
+    let multiplier = multiplier.parse::<f64>().ok()?;
+    let prefix = if suffix.eq_ignore_ascii_case(symbol) {
         1.0
     } else {
-        multiplier.parse::<f64>().map_err(|_| unknown())?
+        let first = suffix.chars().next()?;
+        if !suffix[first.len_utf8()..].eq_ignore_ascii_case(symbol) {
+            return None;
+        }
+        si_prefix(first)?
     };
-    let mut chars = rest.chars();
-    let (prefix, base) = match (chars.next(), chars.next()) {
-        (Some(first), Some(_)) => (
-            si_prefix(first).ok_or_else(unknown)?,
-            &rest[first.len_utf8()..],
-        ),
-        _ => (1.0, rest),
-    };
-    if !base.eq_ignore_ascii_case(symbol) {
-        return Err(unknown());
-    }
     let scale = multiplier * prefix;
-    if scale.is_finite() && scale > 0.0 {
-        Ok(scale)
-    } else {
-        Err(unknown())
-    }
+    (scale.is_finite() && scale > 0.0).then_some(scale)
 }
 
 fn axis_variable(attribute: &Attribute) -> Result<Variable, Error> {
@@ -1240,7 +1262,7 @@ fn axis_variable(attribute: &Attribute) -> Result<Variable, Error> {
 
 fn number_list(attribute: &Attribute) -> Result<Vec<f64>, Error> {
     let mut numbers = Vec::new();
-    for value in &attribute.values {
+    for value in attribute.list_items() {
         numbers.extend(numbers_in_value(value)?);
     }
     Ok(numbers)

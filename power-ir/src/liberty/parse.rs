@@ -28,6 +28,7 @@ pub(crate) enum Token {
     LBrace,
     RBrace,
     Colon,
+    Comma,
     Semi,
 }
 
@@ -42,6 +43,15 @@ pub(crate) struct Attribute {
     pub name: String,
     pub line: usize,
     pub values: Vec<Value>,
+    form: Form,
+}
+
+impl Attribute {
+    pub fn list_items(&self) -> impl Iterator<Item = &Value> {
+        self.values
+            .iter()
+            .filter(|value| value.token != Token::Comma)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,6 +66,33 @@ pub(crate) struct Group {
 pub(crate) enum Statement {
     Group(Group),
     Attribute(Attribute),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Form {
+    Group,
+    Simple,
+    Complex,
+}
+
+impl Statement {
+    pub fn check_form(&self, parent: Option<&str>) -> Result<(), Error> {
+        let (name, line, actual) = match self {
+            Self::Group(group) => (group.name.as_str(), group.line, Form::Group),
+            Self::Attribute(attr) => (attr.name.as_str(), attr.line, attr.form),
+        };
+        match expected_form(parent, name) {
+            Some(expected) if expected != actual => Err(Error::UnexpectedToken {
+                line,
+                expected: match expected {
+                    Form::Group => "a group with a body",
+                    Form::Simple => "a simple attribute with `:`",
+                    Form::Complex => "a parenthesized attribute",
+                },
+            }),
+            _ => Ok(()),
+        }
+    }
 }
 
 pub(crate) fn parse(src: &str) -> Result<Vec<Statement>, Error> {
@@ -81,6 +118,7 @@ fn punctuation(byte: u8) -> Option<Token> {
         b'{' => Some(Token::LBrace),
         b'}' => Some(Token::RBrace),
         b':' => Some(Token::Colon),
+        b',' => Some(Token::Comma),
         b';' => Some(Token::Semi),
         _ => None,
     }
@@ -109,7 +147,7 @@ fn lex(src: &str) -> Result<Vec<Value>, Error> {
         if let Some(token) = punctuation(byte) {
             tokens.push(Value { token, line });
             i += 1;
-        } else if matches!(byte, b' ' | b'\t' | b'\r' | 0x0B | 0x0C | b',') {
+        } else if matches!(byte, b' ' | b'\t' | b'\r' | 0x0B | 0x0C) {
             i += 1;
         } else if byte == b'\n' {
             line += 1;
@@ -215,7 +253,13 @@ impl Parser {
                 }
                 Token::Word(name) => {
                     let name = name.clone();
-                    let statement = self.statement(&name, next.line, open.map(|(name, _)| name))?;
+                    let parent = open.map(|(name, _)| name);
+                    let statement = self.statement(&name, next.line, parent)?;
+                    // A timing template may never be referenced by a power table.
+                    // Check its axis declarations when the reader resolves it.
+                    if !matches!(parent, Some("lu_table_template" | "power_lut_template")) {
+                        statement.check_form(parent)?;
+                    }
                     statements.push(statement);
                 }
                 _ => {
@@ -296,6 +340,7 @@ impl Parser {
             name: name.to_owned(),
             line,
             values: args,
+            form: Form::Complex,
         };
         match self.tokens.get(self.pos) {
             Some(Value {
@@ -323,7 +368,7 @@ impl Parser {
         parent: Option<&str>,
     ) -> Result<Statement, Error> {
         let brace_line = self.tokens.get(self.pos - 1).map_or(line, |v| v.line);
-        let body = if interpreted_group(parent, name) {
+        let body = if expected_form(parent, name) == Some(Form::Group) {
             self.statements(Some((name, brace_line)))?
         } else {
             self.skip_body(brace_line)?;
@@ -406,22 +451,44 @@ impl Parser {
             name: name.to_owned(),
             line,
             values,
+            form: Form::Simple,
         })
     }
 }
 
 // Match the group hierarchy consumed by the typed reader in mod.rs. Names
 // nested in skipped groups never enter the power model.
-fn interpreted_group(parent: Option<&str>, name: &str) -> bool {
-    matches!(
-        (parent, name),
+fn expected_form(parent: Option<&str>, name: &str) -> Option<Form> {
+    match (parent, name) {
         (None, "library")
-            | (
-                Some("library"),
-                "cell" | "lu_table_template" | "power_lut_template"
-            )
-            | (Some("cell"), "pin" | "leakage_power" | "internal_power")
-            | (Some("pin"), "internal_power")
-            | (Some("internal_power"), "rise_power" | "fall_power")
-    )
+        | (Some("library"), "cell" | "lu_table_template" | "power_lut_template")
+        | (Some("cell"), "pin" | "leakage_power" | "internal_power")
+        | (Some("pin"), "internal_power")
+        | (Some("internal_power"), "rise_power" | "fall_power") => Some(Form::Group),
+        (
+            Some("library"),
+            "time_unit"
+            | "voltage_unit"
+            | "leakage_power_unit"
+            | "default_cell_leakage_power"
+            | "nom_voltage",
+        )
+        | (Some("cell"), "cell_leakage_power")
+        | (Some("pin"), "capacitance")
+        | (Some("leakage_power"), "value" | "when" | "related_pg_pin")
+        | (Some("internal_power"), "when" | "related_pin" | "related_pg_pin") => Some(Form::Simple),
+        (Some("library"), "capacitive_load_unit")
+        | (Some("rise_power" | "fall_power"), "values" | "index_1" | "index_2") => {
+            Some(Form::Complex)
+        }
+        (Some("lu_table_template" | "power_lut_template"), axis)
+            if axis.starts_with("variable_") =>
+        {
+            Some(Form::Simple)
+        }
+        (Some("lu_table_template" | "power_lut_template"), axis) if axis.starts_with("index_") => {
+            Some(Form::Complex)
+        }
+        _ => None,
+    }
 }
