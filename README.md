@@ -1,0 +1,28 @@
+# power-ir
+
+Clean-room MIT Rust static/dynamic power analyzer, resistive/transient PDN IR-drop solver, and electromigration margin checker.
+
+**Status: seed skeleton only.** This repository holds the plan, the clean-room
+MIT licence boundary, and the Cargo workspace skeleton.
+
+## Why build this
+
+Physical signoff needs deterministic power and rail-integrity answers that join [chronos](https://github.com/2AMLogic/chronos) Liberty timing/power tables, [wavequery](https://github.com/2AMLogic/wavequery) and [iapyx](https://github.com/2AMLogic/iapyx) switching activity, [pex](https://github.com/2AMLogic/pex) extracted parasitics, and [klayout-tools](https://github.com/2AMLogic/klayout-tools) PDN geometry. `power-ir` provides a from-scratch MIT Rust power, static/transient IR-drop, and Black's-law electromigration engine with bounded JSON hotspot diagnostics.
+
+## The plan
+
+1. **Licence gate and PDN resistive mesh solver.** Nodal conductance assembly over multi-layer metal straps, vias, voltage pads, and current taps with sparse Cholesky/CG DC IR-drop solve, differentially verified against `ngspice` resistive mesh benchmarks.
+2. **Liberty `.lib` leakage, internal-energy, and switching power engine.** Evaluate cell leakage tables, 2-D `(slew, load)` internal energy tables, and `0.5 * C_load * V^2 * f` net switching power from `wavequery` toggle/duty summaries or vectorless propagation.
+3. **Wire and via current-density and electromigration (EM) checker.** Compute segment DC/RMS/peak current densities against per-layer foundry limits and Black's-law temperature derating, emitting bounded JSON hotspot rankings for `klayout-tools`.
+4. **Transient RLC / decap rail-droop solver.** Backward-Euler / TR-BDF2 time-stepping over distributed on-die decoupling capacitance and package RLC models driven by cycle-accurate switching current waveforms.
+5. **LEF/DEF + SPEF PDN extraction bridge.** Ingest routed DEF `SPECIALNETS` power grids and cell instance locations directly into the IR/EM solver with deterministic JSON and text signoff reports.
+
+## Correctness
+
+Every module is tested against analytical and synthetic networks with known exact
+answers and differentially checked against OpenROAD `psm` (BSD-3-Clause), OpenSTA `report_power` (run strictly as an external black-box binary), and `ngspice` DC/transient resistive-capacitive mesh sweeps — sharing zero
+oracle source code.
+
+## Licence
+
+MIT. See [`LICENSE`](LICENSE) and [`CONTRIBUTING.md`](CONTRIBUTING.md).

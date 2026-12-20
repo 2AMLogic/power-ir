@@ -1,0 +1,12 @@
+[package]
+name = "power-ir"
+description = "Clean-room MIT Rust static/dynamic power analyzer, resistive/transient PDN IR-drop solver, and electromigration margin checker. Placeholder release: no functionality yet."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+readme = "README.md"
+keywords = ["eda", "power-analysis", "ir-drop", "electromigration", "pdn"]
+categories = ["science", "command-line-utilities"]
