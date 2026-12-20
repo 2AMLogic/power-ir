@@ -105,13 +105,13 @@ fn operating_point(output: &str) -> Result<Vec<(usize, f64)>, &'static str> {
 /// voltages by model node index, or `None` when no `ngspice` is installed.
 fn ngspice_operating_point(case: &str, model: &Model) -> Option<Vec<Option<f64>>> {
     let dir = std::env::temp_dir().join(format!("power-ir-ngspice-{}-{case}", std::process::id()));
-    fs::create_dir_all(&dir).expect("create the deck directory");
+    fs::create_dir(&dir).expect("create the deck directory");
     let scratch = Scratch { dir };
     let path = scratch.dir.join("deck.cir");
     fs::write(&path, deck(model)).expect("write the deck");
     let output = match Command::new("ngspice")
         .args(["-b", "-n"])
-        .arg(&path)
+        .arg("deck.cir")
         .current_dir(&scratch.dir)
         .output()
     {

@@ -1146,6 +1146,30 @@ fn report_json_is_byte_identical_across_repeated_and_reconstructed_models() {
         .expect("the supply voltage is valid")
         .to_json();
     assert_eq!(json(5), copy_json);
+
+    // An ideal pad holds the same voltage regardless of tap insertion order.
+    // Both the positive-only and signed sums must serialize identically.
+    let pad_report = |currents: [f64; 3]| {
+        let mut model = Model::new();
+        let pad = model.add_node("pad");
+        model.add_ideal_pad(pad, 1.0);
+        for current in currents {
+            model.add_current_sink(pad, current);
+        }
+        decoded_report(&model, 1.0, 1)
+    };
+    for (currents, expected) in [([0.1, 0.2, 0.3], 0.6), ([0.1, 0.2, -0.3], 0.0)] {
+        let report = pad_report(currents);
+        let mut reversed = currents;
+        reversed.reverse();
+        assert_eq!(report.to_json(), pad_report(reversed).to_json());
+        assert_within(
+            report.supply_current_a,
+            expected,
+            VOLTS_TOL,
+            "supply current",
+        );
+    }
 }
 
 #[test]

@@ -114,6 +114,10 @@ impl Model {
     /// ranks those nodes first. The extrema, the worst drop and the supply
     /// current cover every solved node; `worst_drop_nodes` lists at most
     /// `max_items` of them by descending drop, ties by node index.
+    ///
+    /// The solution must come from the current state of this model. Solve
+    /// again after changing the model, since the report reads voltages from
+    /// the solution and current taps from the model.
     pub fn ir_drop_report(
         &self,
         solution: &DcSolution,
@@ -137,11 +141,12 @@ impl Model {
                 drop_percent: drop_volts / supply_volts * 100.0,
             });
         }
-        let supply_current_a = self
-            .current_taps()
-            .iter()
-            .map(|tap| tap.current)
-            .fold(0.0, |sum, current| sum + current);
+        // Sum in a canonical order so equivalent sets of taps yield the same
+        // floating-point total. Add smaller magnitudes first, breaking ties
+        // by signed value.
+        let mut currents: Vec<f64> = self.current_taps().iter().map(|tap| tap.current).collect();
+        currents.sort_unstable_by(|a, b| a.abs().total_cmp(&b.abs()).then_with(|| a.total_cmp(b)));
+        let supply_current_a = currents.into_iter().fold(0.0, |sum, current| sum + current);
         if !supply_current_a.is_finite() {
             return Err(ReportError::NonFinite { node: None });
         }
