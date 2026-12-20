@@ -1173,6 +1173,44 @@ fn report_json_is_byte_identical_across_repeated_and_reconstructed_models() {
 }
 
 #[test]
+fn reordering_taps_preserves_the_worst_free_node_and_report_json() {
+    let report = |taps_on_a: [f64; 2]| {
+        let mut model = Model::new();
+        for (name, taps) in [("a", taps_on_a), ("b", [0.1, 0.2])] {
+            let node = model.add_node(name);
+            model.add_thevenin_pad(node, 1.0, 1.0);
+            for amps in taps {
+                model.add_current_sink(node, amps);
+            }
+        }
+        decoded_report(&model, 1.0, 1)
+    };
+
+    let forward = report([0.1, 0.2]);
+    let reversed = report([0.2, 0.1]);
+    assert_eq!(forward.to_json(), reversed.to_json());
+    let worst = forward.worst_drop.as_ref().unwrap();
+    assert_drop(worst, 1.0, 0, "a", 0.7, 300.0, 30.0);
+    assert_eq!(
+        forward.worst_drop_nodes.as_slice(),
+        std::slice::from_ref(worst)
+    );
+}
+
+#[test]
+fn reordering_zero_volt_ideal_pads_preserves_report_json() {
+    let report = |voltages: [f64; 2]| {
+        let mut model = Model::new();
+        let ground = model.add_node("ground");
+        for volts in voltages {
+            model.add_ideal_pad(ground, volts);
+        }
+        decoded_report(&model, 1.0, 1).to_json()
+    };
+    assert_eq!(report([0.0, -0.0]), report([-0.0, 0.0]));
+}
+
+#[test]
 fn tied_drops_rank_by_node_index() {
     // One pad feeds three identical 0.1 ohm branches that each draw 1 A, so
     // all three far ends sit at 0.9 V, and a second pad has no drop at all.

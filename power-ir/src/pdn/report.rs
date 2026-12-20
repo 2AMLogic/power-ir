@@ -10,7 +10,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use super::{DcSolution, Model};
+use super::{reproducible_sum, DcSolution, Model};
 
 /// One solved node of an [`IrDropReport`], identified by its name and its
 /// position in [`Model::nodes`] rather than by its process-local serial.
@@ -141,12 +141,8 @@ impl Model {
                 drop_percent: drop_volts / supply_volts * 100.0,
             });
         }
-        // Sum in a canonical order so equivalent sets of taps yield the same
-        // floating-point total. Add smaller magnitudes first, breaking ties
-        // by signed value.
         let mut currents: Vec<f64> = self.current_taps().iter().map(|tap| tap.current).collect();
-        currents.sort_unstable_by(|a, b| a.abs().total_cmp(&b.abs()).then_with(|| a.total_cmp(b)));
-        let supply_current_a = currents.into_iter().fold(0.0, |sum, current| sum + current);
+        let supply_current_a = reproducible_sum(&mut currents);
         if !supply_current_a.is_finite() {
             return Err(ReportError::NonFinite { node: None });
         }

@@ -24,6 +24,17 @@ mod solve;
 
 pub use report::{IrDropReport, NodeDrop, ReportError};
 
+fn by_magnitude(a: &f64, b: &f64) -> std::cmp::Ordering {
+    a.abs().total_cmp(&b.abs()).then_with(|| a.total_cmp(b))
+}
+
+/// Adds smaller magnitudes first and breaks ties by signed value, so a
+/// permutation of the same contributions gives the same floating-point sum.
+fn reproducible_sum(terms: &mut [f64]) -> f64 {
+    terms.sort_unstable_by(by_magnitude);
+    terms.iter().fold(0.0, |sum, term| sum + term)
+}
+
 /// Bound on how many unpowered components a [`SolveError`] message lists.
 pub const MAX_LISTED_ISLANDS: usize = 8;
 
@@ -556,7 +567,8 @@ impl Model {
                         });
                     }
                     match fixed[i] {
-                        None => fixed[i] = Some(volts),
+                        // Both signs of zero describe the same boundary voltage.
+                        None => fixed[i] = Some(if volts == 0.0 { 0.0 } else { volts }),
                         Some(previous) if previous == volts => {}
                         Some(previous) => {
                             return Err(SolveError::InconsistentPads {
