@@ -1367,3 +1367,36 @@ fn report_rejects_metrics_that_are_not_finite() {
         "{error}"
     );
 }
+
+#[test]
+fn balanced_current_taps_cancel_exactly() {
+    // Three +0.1 A and three -0.1 A taps on one node behind a huge Thevenin
+    // resistance cancel exactly, so the node stays at the 0 V pad voltage.
+    let mut model = Model::new();
+    let x = model.add_node("x");
+    model.add_thevenin_pad(x, 0.0, 1e12);
+    for _ in 0..3 {
+        model.add_current_sink(x, 0.1);
+        model.add_current_sink(x, -0.1);
+    }
+    let solution = model.solve(&SolveOptions::default()).expect("solves");
+    assert!(volts(&solution, x).abs() < 1e-12, "{}", volts(&solution, x));
+    let report = model.ir_drop_report(&solution, 1.0, 1).expect("report");
+    assert_eq!(report.supply_current_a, 0.0);
+}
+
+#[test]
+fn worst_node_uses_unrounded_drop_when_millivolts_tie() {
+    // Drops of 0.938 V and 0.9380000000000001 V both print as 938.0 mV; the
+    // second pad has the larger drop and must be named worst.
+    let mut model = Model::new();
+    let a = model.add_node("A");
+    let b = model.add_node("B");
+    model.add_ideal_pad(a, 0.062);
+    model.add_ideal_pad(b, 0.06199999999999999);
+    let solution = model.solve(&SolveOptions::default()).expect("solves");
+    let report = model.ir_drop_report(&solution, 1.0, 1).expect("report");
+    let worst = report.worst_drop.as_ref().expect("worst node");
+    assert_eq!(worst.index, b.index());
+    assert_eq!(report.worst_drop_nodes[0].index, b.index());
+}

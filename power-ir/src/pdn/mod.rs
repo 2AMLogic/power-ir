@@ -28,11 +28,28 @@ fn by_magnitude(a: &f64, b: &f64) -> std::cmp::Ordering {
     a.abs().total_cmp(&b.abs()).then_with(|| a.total_cmp(b))
 }
 
-/// Adds smaller magnitudes first and breaks ties by signed value, so a
-/// permutation of the same contributions gives the same floating-point sum.
+/// Adds smaller magnitudes first, breaks ties by signed value, and carries a
+/// Neumaier compensation term. A permutation of the same contributions gives
+/// the same floating-point sum, and opposite contributions still cancel.
 fn reproducible_sum(terms: &mut [f64]) -> f64 {
     terms.sort_unstable_by(by_magnitude);
-    terms.iter().fold(0.0, |sum, term| sum + term)
+    let mut sum = 0.0_f64;
+    let mut lost = 0.0_f64;
+    for &term in terms.iter() {
+        let next = sum + term;
+        lost += if sum.abs() >= term.abs() {
+            (sum - next) + term
+        } else {
+            (term - next) + sum
+        };
+        sum = next;
+    }
+    let total = sum + lost;
+    if total.is_nan() && !lost.is_nan() {
+        sum
+    } else {
+        total
+    }
 }
 
 /// Bound on how many unpowered components a [`SolveError`] message lists.

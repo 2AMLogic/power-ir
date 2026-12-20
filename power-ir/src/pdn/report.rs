@@ -128,11 +128,13 @@ impl Model {
             return Err(ReportError::InvalidSupplyVoltage { supply_volts });
         }
         let mut nodes = Vec::new();
+        let mut drops = Vec::new();
         for (id, voltage) in solution.voltages() {
             let Some(node) = self.node(id) else {
                 return Err(ReportError::UnknownNode { index: id.index() });
             };
             let drop_volts = supply_volts - voltage;
+            drops.push(drop_volts);
             nodes.push(NodeDrop {
                 index: id.index(),
                 name: node.name.clone(),
@@ -154,11 +156,11 @@ impl Model {
                 node: Some(node.index),
             });
         }
-        nodes.sort_by(|a, b| {
-            b.drop_mv
-                .total_cmp(&a.drop_mv)
-                .then_with(|| a.index.cmp(&b.index))
-        });
+        // Rank by the unscaled signed drop: the scaled `drop_mv` can round two
+        // different drops to the same value and hide the true worst node.
+        let mut ranked: Vec<(f64, NodeDrop)> = drops.into_iter().zip(nodes).collect();
+        ranked.sort_by(|(da, a), (db, b)| db.total_cmp(da).then_with(|| a.index.cmp(&b.index)));
+        let mut nodes: Vec<NodeDrop> = ranked.into_iter().map(|(_, node)| node).collect();
         let node_count = nodes.len();
         let worst_drop = nodes.first().cloned();
         let min_voltage = nodes.iter().map(|node| node.voltage).reduce(f64::min);
