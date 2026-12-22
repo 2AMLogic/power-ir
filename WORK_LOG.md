@@ -12,6 +12,10 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-22
 
+- **PR #33**: fix: apportion internal power across matching Liberty arcs
+- **PR #34**: feat: support Liberty Boolean operators in power conditions
+- **Issue #31** (closed): Gate power analysis rejects every multi-input cell whose output arcs can overlap, including NAND2 in sky130 and gf180mcu
+- **Issue #32** (closed): Accept the Liberty AND, OR, NOT and XOR spellings `*`, `+`, `'`, `^` and blank in `when` conditions
 - **PR #27**: feat: recover per-pad and per-branch currents from a DC solution
 - **Issue #26** (closed): Recover per-pad and per-branch currents from a DC solution, with conservation and power-balance checks
 - **PR #24**: Bump Repo Skills 0.29.28 -> 0.29.29
