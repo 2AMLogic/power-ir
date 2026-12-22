@@ -10,6 +10,14 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-22
+
+- **PR #24**: Bump Repo Skills 0.29.28 -> 0.29.29
+
+### 2026-12-21
+
+- **PR #25**: docs: write the roadmap
+
 ### 2026-12-20
 
 - **Issue #2** (closed): Liberty (.lib) cell leakage, 2-D internal energy, and net switching power engine
