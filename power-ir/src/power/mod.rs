@@ -100,13 +100,20 @@
 //!
 //! `P_internal = sum over groups g of w_g * (E_rise,g * f_rise + E_fall,g * f_fall)`
 //!
-//! `w_g` is the probability that `g` is the group in effect. Groups with the
+//! `w_g` is the expected share of transitions assigned to `g`. Groups with the
 //! same power pin, set of related pins, and supply use the first matching
 //! conditional group, falling back to the first unconditional group.
 //! Distinct supplies for an arc contribute separately. A mix of implicit
-//! and explicit supplies on an arc is ambiguous. When multiple arcs on an
-//! active power pin match the same possible state, the net activity cannot
-//! assign the transitions to those arcs and analysis reports a diagnostic.
+//! and explicit supplies on an arc is ambiguous.
+//!
+//! Net activity does not identify which input caused a particular output
+//! edge. We model both edge directions with the same split: in each state,
+//! the matching arcs share transitions in proportion to their related nets'
+//! toggle rates. For a multi-pin arc we use its busiest connected related
+//! pin as a proxy for the arc's rate. An arc with no connected related pin
+//! has rate zero. If all matching rates are zero, the arcs share equally.
+//! A sole matching arc therefore receives the entire state probability.
+//! Each selected supply on an arc receives that arc's share.
 //! Only edges with a positive rate require a lookup. Each selected table for
 //! such an edge is evaluated once per instance with [`crate::liberty::evaluate`].
 //!
@@ -562,8 +569,7 @@ pub enum Diagnostic {
         /// Position of the group in the cell.
         group: usize,
     },
-    /// Several internal-power arcs compete for the same activity, or an
-    /// arc mixes cell-wide and rail-specific groups.
+    /// An internal-power arc mixes implicit and explicit supplies.
     AmbiguousInternalPower {
         /// Instance name.
         instance: String,
@@ -721,7 +727,7 @@ impl fmt::Display for Diagnostic {
             ),
             Self::AmbiguousInternalPower { instance, pin } => write!(
                 f,
-                "internal power groups of pin {pin:?} of instance {instance:?} have ambiguous arcs or supplies"
+                "internal power groups of pin {pin:?} of instance {instance:?} mix implicit and explicit supplies"
             ),
             Self::MixedLeakageSupplies { instance } => write!(
                 f,
@@ -1061,8 +1067,7 @@ fn instance_power(
             .and_then(|connection| nets.index.get(&connection.net).copied())
     };
 
-    let mut signals: Vec<(usize, f64)> = Vec::new();
-    let mut signal_of: Vec<usize> = Vec::with_capacity(compiled.pins.len());
+    let mut condition_nets = Vec::with_capacity(compiled.pins.len());
     for pin in &compiled.pins {
         let Some(net) = net_of(pin) else {
             diagnostics.push(Diagnostic::UnconnectedConditionPin {
@@ -1071,15 +1076,12 @@ fn instance_power(
             });
             return Power::default();
         };
-        let signal = match signals.iter().position(|&(other, _)| other == net) {
-            Some(signal) => signal,
-            None => {
-                signals.push((net, nets.activity[net].static_probability()));
-                signals.len() - 1
-            }
-        };
-        signal_of.push(signal);
+        condition_nets.push(net);
     }
+    // Visit states in net order regardless of the order of the Liberty arcs.
+    let mut signals = condition_nets.clone();
+    signals.sort_unstable();
+    signals.dedup();
     if signals.len() > MAX_CONDITION_PINS {
         diagnostics.push(Diagnostic::ConditionFanIn {
             instance: name.to_owned(),
@@ -1088,12 +1090,40 @@ fn instance_power(
         return Power::default();
     }
 
+    let signal_of: Vec<_> = condition_nets
+        .iter()
+        .map(|net| signals.binary_search(net).unwrap())
+        .collect();
+    let probabilities: Vec<_> = signals
+        .iter()
+        .map(|&net| nets.activity[net].static_probability())
+        .collect();
+    let mut pin_arcs: Vec<Vec<_>> = compiled
+        .internal
+        .values()
+        .map(|arcs| {
+            arcs.iter()
+                .map(|(pins, supplies)| {
+                    let rate = pins
+                        .iter()
+                        .filter_map(|pin| net_of(pin))
+                        .map(|net| nets.activity[net].toggles_per_s())
+                        .fold(0.0, f64::max);
+                    InstanceArc {
+                        rate,
+                        supplies,
+                        selected: Vec::with_capacity(supplies.len()),
+                    }
+                })
+                .collect()
+        })
+        .collect();
     let mut weights = vec![0.0; cell.internal_power.len()];
     let mut high = vec![false; compiled.pins.len()];
     let mut leakage_w = 0.0;
     for state in 0..1usize << signals.len() {
         let mut weight = 1.0;
-        for (signal, &(_, probability)) in signals.iter().enumerate() {
+        for (signal, &probability) in probabilities.iter().enumerate() {
             weight *= if state & (1 << signal) == 0 {
                 1.0 - probability
             } else {
@@ -1120,28 +1150,8 @@ fn instance_power(
                     .sum::<f64>();
             }
         }
-        for (&pin, arcs) in &compiled.internal {
-            let mut arc_selected = false;
-            for rails in arcs.values() {
-                let mut selected = rails
-                    .values()
-                    .filter_map(|groups| groups.select(&high))
-                    .peekable();
-                if selected.peek().is_none() {
-                    continue;
-                }
-                if arc_selected {
-                    diagnostics.push(Diagnostic::AmbiguousInternalPower {
-                        instance: name.to_owned(),
-                        pin: pin.to_owned(),
-                    });
-                    return Power::default();
-                }
-                arc_selected = true;
-                for group in selected {
-                    weights[group] += weight;
-                }
-            }
+        for arcs in &mut pin_arcs {
+            apportion_state(arcs, &high, weight, &mut weights);
         }
     }
     if cell.state_leakage.is_empty() {
@@ -1168,11 +1178,12 @@ fn instance_power(
     }
 
     let mut internal_w = 0.0;
-    for (group, internal) in cell.internal_power.iter().enumerate() {
+    for group in compiled.internal_group_indices() {
         let weight = weights[group];
         if weight == 0.0 {
             continue;
         }
+        let internal = &cell.internal_power[group];
         let Some(pin) = internal.pin.as_deref() else {
             continue;
         };
@@ -1412,6 +1423,43 @@ impl Groups {
 type Supplies<'a> = BTreeMap<Option<&'a str>, Groups>;
 type Arcs<'a> = BTreeMap<Vec<&'a str>, Supplies<'a>>;
 
+struct InstanceArc<'a> {
+    rate: f64,
+    supplies: &'a Supplies<'a>,
+    /// Group selected for each matching supply in the current state.
+    selected: Vec<usize>,
+}
+
+fn apportion_state(
+    arcs: &mut [InstanceArc<'_>],
+    high: &[bool],
+    probability: f64,
+    weights: &mut [f64],
+) {
+    let mut max_rate = 0.0_f64;
+    for arc in arcs.iter_mut() {
+        arc.selected.clear();
+        arc.selected.extend(
+            arc.supplies
+                .values()
+                .filter_map(|groups| groups.select(high)),
+        );
+        if !arc.selected.is_empty() {
+            max_rate = max_rate.max(arc.rate);
+        }
+    }
+    // Scale before summing so even several f64::MAX rates yield finite shares.
+    let relative_rate = |rate| if max_rate > 0.0 { rate / max_rate } else { 1.0 };
+    let matching = arcs.iter().filter(|arc| !arc.selected.is_empty());
+    let total: f64 = matching.clone().map(|arc| relative_rate(arc.rate)).sum();
+    for arc in matching {
+        let weight = probability * (relative_rate(arc.rate) / total);
+        for &group in &arc.selected {
+            weights[group] += weight;
+        }
+    }
+}
+
 /// Parsed groups for a cell and a set of active power pins.
 #[derive(Default)]
 struct Compiled<'a> {
@@ -1495,6 +1543,21 @@ impl Problem {
 }
 
 impl<'a> Compiled<'a> {
+    /// Sum contributions in power pin, related pin and rail order.
+    fn internal_group_indices(&self) -> impl Iterator<Item = usize> + '_ {
+        self.internal
+            .values()
+            .flat_map(|arcs| arcs.values())
+            .flat_map(|supplies| supplies.values())
+            .flat_map(|groups| {
+                groups
+                    .conditional
+                    .iter()
+                    .map(|(index, _)| *index)
+                    .chain(groups.unconditional)
+            })
+    }
+
     fn compile(cell: &'a Cell, groups: &[usize]) -> Self {
         let mut compiled = Self::default();
         if !is_non_negative(cell.leakage_power_w) {

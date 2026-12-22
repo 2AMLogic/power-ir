@@ -433,11 +433,11 @@ fn an_input_power_group_with_a_load_axis_requires_a_unique_output() {
 }
 
 #[test]
-fn overlapping_distinct_arcs_are_ambiguous_in_either_declaration_order() {
+fn exclusive_arcs_keep_the_full_state_weight_even_with_a_quiet_input() {
     let mut library = parse_library(&INV.replace("pin (Z)", "pin (B) {} pin (Z)"));
     let groups = &mut library.cells[0].internal_power;
+    groups[1].when = Some("A".into());
     groups[2].related_pins = vec!["B".into()];
-    groups[2].when = None;
     let mut netlist = driver_netlist();
     netlist.nets[0].activity = Some(aggregate(1.0e6, 0.5));
     netlist
@@ -447,27 +447,122 @@ fn overlapping_distinct_arcs_are_ambiguous_in_either_declaration_order() {
         .pins
         .push(connection("B", "quiet", PinRole::Receiver));
 
-    let expected = [Diagnostic::AmbiguousInternalPower {
-        instance: "u1".into(),
-        pin: "Z".into(),
-    }];
-    assert_eq!(
-        analyze(&library, &netlist, CLAMP).unwrap_err().items,
-        expected
-    );
-    library.cells[0].internal_power.swap(1, 2);
-    assert_eq!(
-        analyze(&library, &netlist, CLAMP).unwrap_err().items,
-        expected
-    );
-
-    let groups = &mut library.cells[0].internal_power;
-    groups[1].when = Some("!A".into());
-    groups[2].when = Some("A".into());
     let report = analyze(&library, &netlist, CLAMP).unwrap();
     assert_close!(
         report.total.internal_w,
         0.5 * (12.0 + 11.0) * PJ * 5.0 * MHZ + 1.0e-6
+    );
+}
+
+fn scalar_arc(related: &str, energy_pj: u32) -> String {
+    format!(
+        r#"internal_power () {{
+        related_pin : "{related}" ;
+        rise_power (scalar) {{ values ("{energy_pj}") ; }}
+        fall_power (scalar) {{ values ("{energy_pj}") ; }}
+    }}"#
+    )
+}
+
+fn two_input_library(arcs: &str) -> Library {
+    parse_library(&format!(
+        "cell (inv) {{ pin (A) {{}} pin (B) {{}} pin (Z) {{ {arcs} }} }}"
+    ))
+}
+
+fn two_input_netlist(a_rate: f64, b_rate: f64) -> Netlist {
+    let mut netlist = driver_netlist();
+    netlist.nets[0].activity = Some(aggregate(a_rate, 0.5));
+    netlist.nets[1].activity = Some(aggregate(MHZ, 0.5));
+    netlist
+        .nets
+        .push(net("b", 0.0, 200.0, Some(aggregate(b_rate, 0.5))));
+    netlist.instances[0]
+        .pins
+        .push(connection("B", "b", PinRole::Receiver));
+    netlist
+}
+
+#[test]
+fn overlapping_arcs_apportion_each_output_transition_once() {
+    let a = scalar_arc("A", 2);
+    let b = scalar_arc("B", 6);
+    let ab = two_input_library(&format!("{a}{b}"));
+    let ba = two_input_library(&format!("{b}{a}"));
+    let single = two_input_library(&a);
+    let equal = two_input_library(&format!("{a}{}", scalar_arc("B", 2)));
+    for (a_rate, b_rate, expected_uw) in [
+        (MHZ, MHZ, 4.0),
+        (MHZ, 3.0 * MHZ, 5.0),
+        (MHZ, 0.0, 2.0),
+        (0.0, MHZ, 6.0),
+        (0.0, 0.0, 4.0),
+        (f64::MAX, f64::MAX, 4.0),
+    ] {
+        let netlist = two_input_netlist(a_rate, b_rate);
+        let power = |lib| analyze(lib, &netlist, CLAMP).unwrap().total.internal_w;
+        let actual = power(&ab);
+        assert_close!(actual, expected_uw * PJ * MHZ);
+        assert!((2.0 * PJ * MHZ..=6.0 * PJ * MHZ).contains(&actual));
+        assert_eq!(actual, power(&ba));
+        assert_close!(power(&equal), power(&single));
+    }
+}
+
+#[test]
+fn overlapping_arcs_use_their_own_slew_and_share_once_across_supplies() {
+    // A at 100 ps costs 1 pJ. B at 200 ps costs 3 pJ on V1 and 5 pJ on V2.
+    let slew_arc = r#"internal_power () { related_pin : "A" ; related_pg_pin : "V1" ;
+        rise_power (sl) { values ("1, 1", "3, 3") ; }
+        fall_power (sl) { values ("1, 1", "3, 3") ; } }"#;
+    let rail = scalar_arc("B", 5).replace("rise_power", "related_pg_pin : \"V2\" ; rise_power");
+    let library = two_input_library(&format!(
+        "{slew_arc}{}{rail}",
+        slew_arc.replace("\"A\"", "\"B\"")
+    ));
+    let netlist = two_input_netlist(MHZ, 3.0 * MHZ);
+    assert_close!(
+        analyze(&library, &netlist, CLAMP).unwrap().total.internal_w,
+        6.25e-6
+    );
+
+    let mut mixed = library;
+    mixed.cells[0].internal_power[2].related_pg_pin = None;
+    assert_eq!(
+        analyze(&mixed, &netlist, CLAMP).unwrap_err().items,
+        [Diagnostic::AmbiguousInternalPower {
+            instance: "u1".into(),
+            pin: "Z".into()
+        }]
+    );
+}
+
+#[test]
+fn multi_pin_arc_uses_the_busiest_related_pin_in_each_matching_state() {
+    let a = scalar_arc("A", 2);
+    let conditional = scalar_arc("A B", 6).replace("rise_power", "when : \"A\" ; rise_power");
+    let library = two_input_library(&format!("{a}{conditional}"));
+    let netlist = two_input_netlist(MHZ, 3.0 * MHZ);
+    // A low: only the 2 pJ arc. A high: 1:3 split gives 5 pJ.
+    assert_close!(
+        analyze(&library, &netlist, CLAMP).unwrap().total.internal_w,
+        3.5e-6
+    );
+}
+
+#[test]
+fn reordering_distinct_conditional_arcs_preserves_the_result() {
+    let a = scalar_arc("A", 2).replace("rise_power", "when : \"A\" ; rise_power");
+    let b = scalar_arc("B", 7).replace("rise_power", "when : \"B\" ; rise_power");
+    let both = scalar_arc("A B", 13);
+    let forward = two_input_library(&format!("{a}{b}{both}"));
+    let reverse = two_input_library(&format!("{both}{b}{a}"));
+    let mut netlist = two_input_netlist(MHZ, 3.0 * MHZ);
+    netlist.nets[0].activity = Some(aggregate(MHZ, 0.17));
+    netlist.nets[2].activity = Some(aggregate(3.0 * MHZ, 0.37));
+    assert_eq!(
+        analyze(&forward, &netlist, CLAMP),
+        analyze(&reverse, &netlist, CLAMP)
     );
 }
 
@@ -590,12 +685,10 @@ fn quiet_power_pins_need_no_arc_attribution() {
     assert_eq!(report.total.switching_w, 0.0);
 
     netlist.nets[1].activity = Some(edges(0.0, MHZ, 0.5));
-    assert_eq!(
-        analyze(&library, &netlist, CLAMP).unwrap_err().items,
-        [Diagnostic::AmbiguousInternalPower {
-            instance: "u1".into(),
-            pin: "Z".into()
-        }]
+    // Both inputs are quiet. Split falling edges evenly between 2 and 4 pJ.
+    assert_close!(
+        analyze(&library, &netlist, CLAMP).unwrap().total.internal_w,
+        3.0 * PJ * MHZ
     );
 }
 
