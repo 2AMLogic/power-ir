@@ -1127,15 +1127,149 @@ fn non_finite_components_and_totals_are_reported_at_the_level_that_overflows() {
 }
 
 #[test]
+fn condition_precedence_and_spacing_follow_the_liberty_truth_tables() {
+    for state in 0..8 {
+        let [a, b, c] = [1, 2, 4].map(|bit| state & bit != 0);
+        let probabilities = [a, b, c, false].map(f64::from);
+        for (condition, selected) in [
+            ("A+B*C", a || (b && c)),
+            ("!A'", a),
+            ("A B^C", a && (b ^ c)),
+            ("A^B\tC", (a ^ b) && c),
+            ("(A+B)'", !(a || b)),
+            (" ! A ^ B ' ", !a ^ !b),
+            (" ( A )  ( B + C ) ", a && (b || c)),
+            (" A '  ! B ", !a && !b),
+            ("( 1 & A ) | ( B * 0 )", a),
+        ] {
+            let power = conditional_power(condition, probabilities);
+            assert_close!(power.leakage_w, if selected { 5.0 * NW } else { NW });
+            assert_close!(power.internal_w, if selected { PJ * MHZ } else { 0.0 });
+        }
+    }
+}
+
+/// The condition gates both a 5 nW leakage group and a 1 pJ internal group.
+/// Independent nets have fixed probabilities and one million transitions/s.
+fn conditional_power(condition: &str, probabilities: [f64; 4]) -> Power {
+    let library = parse_library(&format!(
+        r#"
+        cell (c) {{
+            cell_leakage_power : 1 ;
+            leakage_power () {{ when : "{condition}" ; value : 5 ; }}
+            pin (A) {{
+                internal_power () {{
+                    when : "{condition}" ;
+                    rise_power (scalar) {{ values ("1") ; }}
+                    fall_power (scalar) {{ values ("1") ; }}
+                }}
+            }}
+            pin (B) {{}} pin (C) {{}} pin (D) {{}}
+        }}"#
+    ));
+    let pins = ["A", "B", "C", "D"];
+    let design = Netlist {
+        supply_v: 1.0,
+        default_activity: N1,
+        nets: pins
+            .iter()
+            .zip(probabilities)
+            .map(|(pin, p)| net(pin, 0.0, 0.0, Some(aggregate(MHZ, p))))
+            .collect(),
+        instances: vec![instance(
+            "u1",
+            "c",
+            pins.iter()
+                .map(|pin| connection(pin, pin, PinRole::Receiver))
+                .collect(),
+        )],
+    };
+    analyze(&library, &design, CLAMP)
+        .unwrap_or_else(|e| panic!("{condition:?}: {e}"))
+        .total
+}
+
+/// Replaying a seed changes only the spelling of its fully parenthesized tree.
+struct Spelling {
+    and: &'static str,
+    or: &'static str,
+    postfix: bool,
+    expand_xor: bool,
+}
+
+impl Spelling {
+    fn expression(&self, seed: &mut u32, depth: usize) -> String {
+        *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let choice = (*seed >> 16) as usize;
+        if depth == 0 {
+            return ["A", "B", "C", "D"][choice % 4].into();
+        }
+        let left = self.expression(seed, depth - 1);
+        if choice.is_multiple_of(4) {
+            return if self.postfix {
+                format!("({left}')")
+            } else {
+                format!("(!{left})")
+            };
+        }
+        let right = self.expression(seed, depth - 1);
+        match choice % 4 {
+            1 => format!("({left}{}{right})", self.and),
+            2 => format!("({left}{}{right})", self.or),
+            _ if self.expand_xor => format!("(({left}&!{right})|(!{left}&{right}))"),
+            _ => format!("({left}^{right})"),
+        }
+    }
+}
+
+#[test]
+fn seeded_condition_spellings_preserve_leakage_and_internal_power() {
+    let basic = Spelling {
+        and: "&",
+        or: "|",
+        postfix: false,
+        expand_xor: true,
+    };
+    let probabilities = [0.125, 0.375, 0.625, 0.875];
+    for seed in 1..=64 {
+        let generate = |spelling: &Spelling| {
+            let mut state = seed;
+            spelling.expression(&mut state, 3)
+        };
+        let reference = generate(&basic);
+        let expected = conditional_power(&reference, probabilities);
+        for and in ["&", "*", " "] {
+            for or in ["|", "+"] {
+                for postfix in [false, true] {
+                    let spelling = Spelling {
+                        and,
+                        or,
+                        postfix,
+                        expand_xor: false,
+                    };
+                    let condition = generate(&spelling);
+                    let actual = conditional_power(&condition, probabilities);
+                    assert_eq!(actual, expected, "{condition} versus {reference}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn unsupported_conditions_are_diagnosed_with_their_position() {
     for (condition, position) in [
-        ("A^B", 1),
         ("A~B", 1),
         ("(A", 2),
         ("A&B&", 4),
-        ("A B", 2),
+        ("A * ", 4),
+        ("A ^ +B", 4),
+        ("A + (B ", 7),
+        ("(A)(B)", 3),
+        ("A!B", 1),
+        ("A'B", 2),
         ("", 0),
-        ("A'", 1),
+        ("   ", 3),
         ("A)", 1),
         ("!A|", 3),
     ] {
@@ -1156,7 +1290,7 @@ fn unsupported_conditions_are_diagnosed_with_their_position() {
 
     let library = parse_library(
         "cell (c) {\n\
-         pin (A) { capacitance : 1.0 ; internal_power () { when : \"A+B\" ;\n\
+         pin (A) { capacitance : 1.0 ; internal_power () { when : \"A~B\" ;\n\
          rise_power (scalar) { values (\"1\") ; } fall_power (scalar) { values (\"1\") ; } } }\n\
          pin (B) { capacitance : 1.0 ; }\n\
          pin (Z) { capacitance : 0.0 ; } }\n",
@@ -1168,7 +1302,7 @@ fn unsupported_conditions_are_diagnosed_with_their_position() {
         vec![Diagnostic::UnsupportedCondition {
             instance: "u1".into(),
             pin: Some("A".into()),
-            condition: "A+B".into(),
+            condition: "A~B".into(),
             position: 1,
         }]
     );
