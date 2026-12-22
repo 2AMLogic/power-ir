@@ -12,6 +12,8 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-22
 
+- **PR #27**: feat: recover per-pad and per-branch currents from a DC solution
+- **Issue #26** (closed): Recover per-pad and per-branch currents from a DC solution, with conservation and power-balance checks
 - **PR #24**: Bump Repo Skills 0.29.28 -> 0.29.29
 
 ### 2026-12-21
