@@ -651,6 +651,100 @@ fn solution_of_another_model_is_refused() {
 }
 
 #[test]
+fn added_ideal_pad_must_match_the_stored_voltage() {
+    let mut model = Model::new();
+    let supply = model.add_node("supply");
+    let load = model.add_node("load");
+    model
+        .add_ideal_pad(supply, 1.0)
+        .add_segment(supply, load, 1.0)
+        .add_current_sink(load, 0.25);
+    let solution = model.solve(&SolveOptions::default()).unwrap();
+    assert_eq!(solution.voltage(load), Some(0.75));
+
+    let mut matching = model.clone();
+    matching.add_ideal_pad(load, 0.75);
+    let currents = matching.currents(&solution).unwrap();
+    assert_eq!(currents.branches, [0.25]);
+    assert_eq!(currents.pads[1].amps(), 0.0);
+    assert_conserves(&currents);
+
+    model.add_ideal_pad(load, 1.0);
+    let error = model.currents(&solution).unwrap_err();
+    assert_eq!(
+        error,
+        CurrentsError::IdealPadVoltage {
+            node: load,
+            solution_volts: 0.75,
+            pad_volts: 1.0,
+        }
+    );
+    assert!(error.to_string().contains("0.75 V"), "{error}");
+    let (_, fresh) = solved(&model);
+    assert_eq!(fresh.branches, [0.0]);
+    assert_eq!(fresh.pads[0].amps(), 0.0);
+    assert_eq!(fresh.pads[1].amps(), 0.25);
+}
+
+#[test]
+fn zero_current_at_extreme_resistances_has_finite_tolerances() {
+    // The first pair overflows (|Va| + |Vb|) / R, the second the voltage
+    // sum itself. In the third, scaling the voltages first would underflow.
+    for (volts, ohms) in [(1.0, 1e-308), (1e308, 1e308), (1e-310, 1e-310)] {
+        let mut model = Model::new();
+        let a = model.add_node("a");
+        model.add_ideal_pad(a, volts);
+        let mut thevenin = model.clone();
+        thevenin.add_thevenin_pad(a, volts, ohms);
+        let b = model.add_node("b");
+        model.add_ideal_pad(b, volts).add_segment(a, b, ohms);
+
+        for network in [model, thevenin] {
+            let (_, currents) = solved(&network);
+            let balance = currents.balance;
+            assert_eq!(balance.pad_current, 0.0);
+            assert_eq!(balance.pad_power, 0.0);
+            assert!(balance.current_tolerance.is_finite() && balance.current_tolerance > 0.0);
+            assert!(balance.power_tolerance.is_finite());
+            assert_conserves(&currents);
+        }
+    }
+}
+
+#[test]
+fn cancelling_tap_powers_have_a_finite_rounding_allowance() {
+    let mut model = Model::new();
+    let pad = model.add_node("pad");
+    model
+        .add_ideal_pad(pad, 1e100)
+        .add_current_sink(pad, 1e208)
+        .add_current_sink(pad, -1e208);
+    let (_, currents) = solved(&model);
+    assert_eq!(currents.balance.tap_power, 0.0);
+    assert!(currents.balance.power_tolerance.is_finite());
+    assert_conserves(&currents);
+}
+
+#[test]
+fn opposite_node_residuals_can_cancel_in_both_balances() {
+    let mut model = Model::new();
+    let supply = model.add_node("supply");
+    let a = model.add_node("a");
+    let b = model.add_node("b");
+    model
+        .add_ideal_pad(supply, 1.0)
+        .add_segment(supply, a, 1.0)
+        .add_segment(supply, b, 1.0);
+    let solution = model.solve(&SolveOptions::default()).unwrap();
+
+    model.add_current_sink(a, 0.25).add_current_sink(b, -0.25);
+    let currents = model.currents(&solution).unwrap();
+    assert_eq!(currents.node_residuals, [0.0, 0.25, -0.25]);
+    assert!(currents.balance.conserves_current());
+    assert!(currents.balance.balances_power());
+}
+
+#[test]
 fn element_added_after_the_solve_is_validated() {
     let (mut model, rail) = ladder(false);
     let solution = model.solve(&SolveOptions::default()).unwrap();

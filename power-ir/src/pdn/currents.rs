@@ -8,19 +8,30 @@
 //! network, the taps draw what the pads deliver plus the residuals of the
 //! nodes without an ideal pad, and the power the pads deliver is the power
 //! the taps draw plus the heat lost in the branches and in the Thevenin
-//! resistances. A [`Balance`] carries each total next to the difference the
-//! solver's residual allows, so a caller can tell a conserved solution from a
-//! corrupt one without trusting the solver.
+//! resistances. A [`Balance`] compares these network totals. Inspect
+//! [`Currents::node_residuals`] to check current conservation at each node.
 
 use std::fmt;
 
-use super::{DcSolution, Model, Pad, SolveError};
+use super::{DcSolution, Model, NodeId, Pad, SolveError};
 
-/// Multiplier of [`f64::EPSILON`] in the rounding allowance of the tolerances
-/// of a [`Balance`]. The allowance covers, with room to spare, the error of
+/// Relative rounding allowance used in the tolerances of a [`Balance`].
+/// The allowance covers, with room to spare, the error of
 /// the compensated sums here and of the plain sums the solver evaluates its
 /// residual with, which grows with the number of terms at a node.
-const ROUNDING: f64 = 16.0;
+const ROUNDING: f64 = 16.0 * f64::EPSILON;
+
+/// Rounding allowance for the two voltage terms in a resistive current.
+/// Scale before adding or dividing large terms. For small resistances,
+/// scaling the divisor also preserves voltages too small to scale directly.
+fn resistive_roundoff(a: f64, b: f64, resistance: f64) -> f64 {
+    if resistance < 1.0 {
+        let scaled_resistance = resistance / ROUNDING;
+        a.abs() / scaled_resistance + b.abs() / scaled_resistance
+    } else {
+        (ROUNDING * a.abs()) / resistance + (ROUNDING * b.abs()) / resistance
+    }
+}
 
 /// A running sum that carries the rounding error of each addition in a second
 /// accumulator (Neumaier, 1974). The error of the finished sum stays near
@@ -159,6 +170,15 @@ pub enum CurrentsError {
         /// Position of the first node whose identifier differs.
         position: usize,
     },
+    /// The stored voltage disagrees with an ideal pad on the same node.
+    IdealPadVoltage {
+        /// The node held by the ideal pad.
+        node: NodeId,
+        /// Voltage stored in the solution, in volts.
+        solution_volts: f64,
+        /// Voltage prescribed by the ideal pad, in volts.
+        pad_volts: f64,
+    },
     /// An element of the model fails a check [`Model::solve`] applies, such
     /// as an element added after the solve.
     InvalidModel {
@@ -181,6 +201,15 @@ impl fmt::Display for CurrentsError {
                 f,
                 "the node at position {position} of the solution does not belong to the model"
             ),
+            Self::IdealPadVoltage {
+                node,
+                solution_volts,
+                pad_volts,
+            } => write!(
+                f,
+                "the solution holds {solution_volts} V at node {} but its ideal pad prescribes {pad_volts} V",
+                node.index()
+            ),
             Self::InvalidModel { source } => write!(f, "the model is not valid: {source}"),
         }
     }
@@ -190,7 +219,9 @@ impl std::error::Error for CurrentsError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::InvalidModel { source } => Some(source),
-            Self::NodeCount { .. } | Self::ForeignNode { .. } => None,
+            Self::NodeCount { .. } | Self::ForeignNode { .. } | Self::IdealPadVoltage { .. } => {
+                None
+            }
         }
     }
 }
@@ -204,11 +235,10 @@ struct Totals {
     tap_power: Sum,
     branch_loss: Sum,
     thevenin_loss: Sum,
-    /// Magnitude of every power the totals combine.
-    power_scale: Sum,
-    /// At every node, the conductance-voltage products and source currents
-    /// its equation combines, times one more than their number.
-    equation_scale: Sum,
+    /// Rounding allowance summed over the magnitudes of all power terms.
+    power_roundoff: Sum,
+    /// Rounding allowance of each node equation, weighted by its term count.
+    equation_roundoff: Sum,
 }
 
 impl Model {
@@ -227,31 +257,27 @@ impl Model {
     /// weighted with their node voltages. A residual vector of 2-norm `r`
     /// therefore lets the currents differ by at most `sqrt(n) r` and the
     /// power by `v sqrt(n) r`, with `n` the number of those nodes and `v` the
-    /// largest node voltage. Each tolerance is that bound evaluated at the
-    /// residual norm [`DcSolution::residual_norm`] reports, plus a rounding
-    /// allowance: a fixed multiple of the machine epsilon times the
+    /// largest absolute node voltage. Each tolerance evaluates its bound at
+    /// [`DcSolution::residual_norm`] and adds a rounding allowance.
+    /// Each node contributes a fixed multiple of machine epsilon times the
     /// conductance-voltage products and source currents each node's equation
-    /// combines, weighted by the number of terms there. That covers the
-    /// rounding of the sums here and of the residual the solver reports. The
-    /// tolerances thus take the solver at its word about the residual and
-    /// nothing else: they grow and shrink with the residual the solver was
-    /// held to, and a solution whose voltages no longer satisfy the model
-    /// fails them.
+    /// combines, weighted by the number of terms there. The power tolerance
+    /// also includes the same multiple of the summed power magnitudes.
+    /// Residuals at different nodes can cancel in both totals. Inspect
+    /// [`Currents::node_residuals`] to check each node individually.
     ///
-    /// A solution belongs to the model that produced it, to that model's
-    /// unchanged clones, and, since it records node identifiers only, to the
-    /// model with branches, pads or taps added after the solve. Such a stale
-    /// solution is not refused; its residuals and balance show the added
-    /// current instead. The model is validated as [`Model::solve`] would, so
-    /// an element added after the solve is diagnosed rather than computed
-    /// with.
+    /// Recovery validates the model and checks the node identifiers and
+    /// ideal-pad voltages against the solution. An unchanged clone passes
+    /// these checks. Adding branches, pads or taps can also preserve the
+    /// identifiers and fixed voltages, so the caller should solve again
+    /// after editing the model to obtain currents for the new network.
     ///
     /// # Errors
     ///
     /// [`CurrentsError::NodeCount`] or [`CurrentsError::ForeignNode`] when
-    /// `solution` holds other nodes than this model, and
-    /// [`CurrentsError::InvalidModel`] when the model has an element that
-    /// [`Model::solve`] would reject.
+    /// `solution` holds other nodes than this model, [`CurrentsError::InvalidModel`]
+    /// when the model fails validation, or [`CurrentsError::IdealPadVoltage`]
+    /// when a stored voltage differs from its ideal-pad constraint.
     ///
     /// # Examples
     ///
@@ -297,7 +323,20 @@ impl Model {
         let fixed = self
             .validate()
             .map_err(|source| CurrentsError::InvalidModel { source })?;
-        let volts: Vec<f64> = solution.voltages.iter().map(|&(_, volts)| volts).collect();
+        let mut volts = Vec::with_capacity(node_count);
+        // The solver copies ideal-pad voltages directly into the solution.
+        for ((node, solution_volts), &constraint) in solution.voltages().zip(&fixed) {
+            if let Some(pad_volts) = constraint {
+                if solution_volts != pad_volts {
+                    return Err(CurrentsError::IdealPadVoltage {
+                        node,
+                        solution_volts,
+                        pad_volts,
+                    });
+                }
+            }
+            volts.push(solution_volts);
+        }
 
         let mut nets = vec![Sum::default(); node_count];
         let mut equations = vec![(0.0_f64, 0_usize); node_count];
@@ -315,11 +354,11 @@ impl Model {
             nets[a].push(amps);
             nets[b].push(-amps);
             totals.branch_loss.push(amps * drop);
-            totals.power_scale.push((amps * drop).abs());
-            let scale = (volts[a].abs() + volts[b].abs()) / branch.resistance;
+            totals.power_roundoff.push(ROUNDING * (amps * drop).abs());
+            let roundoff = resistive_roundoff(volts[a], volts[b], branch.resistance);
             for node in [a, b] {
-                let (magnitude, terms) = &mut equations[node];
-                *magnitude += scale;
+                let (allowance, terms) = &mut equations[node];
+                *allowance += roundoff;
                 *terms += 1;
             }
         }
@@ -339,10 +378,10 @@ impl Model {
                     totals.pad_current.push(amps);
                     totals.pad_power.push(source * amps);
                     totals.thevenin_loss.push(amps * rise);
-                    totals.power_scale.push((source * amps).abs());
-                    totals.power_scale.push((amps * rise).abs());
-                    let (magnitude, terms) = &mut equations[node];
-                    *magnitude += (source.abs() + volts[node].abs()) / resistance;
+                    totals.power_roundoff.push(ROUNDING * (source * amps).abs());
+                    totals.power_roundoff.push(ROUNDING * (amps * rise).abs());
+                    let (allowance, terms) = &mut equations[node];
+                    *allowance += resistive_roundoff(source, volts[node], resistance);
                     *terms += 1;
                 }
             }
@@ -352,9 +391,11 @@ impl Model {
             nets[node].push(tap.current);
             totals.tap_current.push(tap.current);
             totals.tap_power.push(volts[node] * tap.current);
-            totals.power_scale.push((volts[node] * tap.current).abs());
-            let (magnitude, terms) = &mut equations[node];
-            *magnitude += tap.current.abs();
+            totals
+                .power_roundoff
+                .push(ROUNDING * (volts[node] * tap.current).abs());
+            let (allowance, terms) = &mut equations[node];
+            *allowance += ROUNDING * tap.current.abs();
             *terms += 1;
         }
 
@@ -366,13 +407,17 @@ impl Model {
                 ideal_amps[node] = net;
                 totals.pad_current.push(net);
                 totals.pad_power.push(volts[node] * net);
-                totals.power_scale.push((volts[node] * net).abs());
+                totals
+                    .power_roundoff
+                    .push(ROUNDING * (volts[node] * net).abs());
                 node_residuals.push(0.0);
             } else {
                 node_residuals.push(net);
             }
-            let (magnitude, terms) = equations[node];
-            totals.equation_scale.push((terms + 1) as f64 * magnitude);
+            let (allowance, terms) = equations[node];
+            totals
+                .equation_roundoff
+                .push((terms + 1) as f64 * allowance);
         }
 
         let pads = self
@@ -402,17 +447,16 @@ impl Model {
             .iter()
             .fold(0.0_f64, |highest, &volts| highest.max(volts.abs()));
         let residual = (free_nodes as f64).sqrt() * solution.residual_norm();
-        let (power, equations) = (totals.power_scale.total(), totals.equation_scale.total());
-        let rounding = ROUNDING * f64::EPSILON;
+        let current_tolerance = residual + totals.equation_roundoff.total();
         let balance = Balance {
             pad_current: totals.pad_current.total(),
             tap_current: totals.tap_current.total(),
-            current_tolerance: residual + rounding * equations,
+            current_tolerance,
             pad_power: totals.pad_power.total(),
             tap_power: totals.tap_power.total(),
             branch_loss: totals.branch_loss.total(),
             thevenin_loss: totals.thevenin_loss.total(),
-            power_tolerance: volts_max * residual + rounding * (power + volts_max * equations),
+            power_tolerance: volts_max * current_tolerance + totals.power_roundoff.total(),
         };
         Ok(Currents {
             branches,
@@ -496,29 +540,5 @@ mod tests {
         assert!((growth - delta * g_pad).abs() <= 1e-14, "{growth}");
         assert!(!balance.conserves_current());
         assert!(!balance.balances_power());
-    }
-
-    #[test]
-    fn a_perturbed_ideal_pad_voltage_is_caught_by_its_neighbours() {
-        // The pad node reports no residual by construction, but the segment
-        // leaving it now carries a different current, which the next node
-        // and both balances see.
-        let (model, rail) = ladder();
-        let mut solution = model.solve(&SolveOptions::default()).unwrap();
-        let clean = model.currents(&solution).unwrap();
-        let (pad, fed) = (rail[0].index(), rail[1].index());
-        let before = solution.voltages[pad].1;
-        solution.voltages[pad].1 += 1e-6;
-        let delta = solution.voltages[pad].1 - before;
-        let corrupt = model.currents(&solution).unwrap();
-        assert_eq!(corrupt.node_residuals[pad], 0.0);
-        assert!(
-            (corrupt.node_residuals[fed] - clean.node_residuals[fed] + delta / OHMS[0]).abs()
-                <= 1e-14,
-            "{}",
-            corrupt.node_residuals[fed] - clean.node_residuals[fed]
-        );
-        assert!(!corrupt.balance.conserves_current());
-        assert!(!corrupt.balance.balances_power());
     }
 }
