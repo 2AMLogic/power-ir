@@ -16,7 +16,9 @@
 //! - Internal energy: Vol. 1, ch. 8, pp. 8-13 to 8-41, and Reference Manual,
 //!   ch. 3, the `internal_power` group (pp. 3-70 to 3-77). Its unit and
 //!   tables are the ones the [`crate::liberty`] module documents.
-//! - Conditions: Reference Manual, ch. 2, the `when` attribute.
+//! - Conditions: Vol. 1, ch. 8, table 8-1 (p. 8-7) and Reference Manual,
+//!   ch. 3, table 3-4 (p. 3-77), the `when` attribute for leakage and
+//!   internal power respectively.
 //! - Switching power and the probability model are first principles.
 //!
 //! # Input
@@ -58,13 +60,16 @@
 //!
 //! # Conditions
 //!
-//! A `when` condition is a Boolean expression over the pins of its cell. The
-//! supported syntax is the constants `0` and `1`, pin names made of letters,
-//! digits, `_`, `[` and `]`, the operators `!` (NOT), `&` (AND) and `|` (OR)
-//! and parentheses, with `!` binding tightest, then `&`, then `|`. Whitespace
-//! is free. Any other character, a missing operand or an unbalanced
-//! parenthesis is [`Diagnostic::UnsupportedCondition`], which gives the byte
-//! position of the defect; an unsupported condition is never guessed at.
+//! A `when` condition accepts the constants `0` and `1` and cell pin names
+//! made of ASCII letters, digits, `_`, `[` and `]`. From highest to lowest
+//! precedence the operators are NOT (prefix `!` or postfix `'`), XOR (`^`),
+//! AND (`&`, `*` or a blank), and OR (`|` or `+`). Binary operators of equal
+//! precedence associate left to right. Parentheses override precedence.
+//! ASCII whitespace acts as AND between operands, including parenthesized
+//! operands. Elsewhere it is ignored. Juxtaposition without a separator,
+//! such as `(A)(B)`, requires an explicit operator. Malformed expressions
+//! produce [`Diagnostic::UnsupportedCondition`] at the offending byte, or
+//! at the byte length of the string when input ends prematurely.
 //!
 //! # Leakage
 //!
@@ -1267,6 +1272,7 @@ enum Condition {
     Constant(bool),
     Pin(usize),
     Not(Box<Condition>),
+    Xor(Box<Condition>, Box<Condition>),
     And(Box<Condition>, Box<Condition>),
     Or(Box<Condition>, Box<Condition>),
 }
@@ -1290,6 +1296,7 @@ impl Condition {
             Self::Constant(value) => *value,
             Self::Pin(index) => high[*index],
             Self::Not(inner) => !inner.evaluate(high),
+            Self::Xor(left, right) => left.evaluate(high) ^ right.evaluate(high),
             Self::And(left, right) => left.evaluate(high) && right.evaluate(high),
             Self::Or(left, right) => left.evaluate(high) || right.evaluate(high),
         }
@@ -1316,7 +1323,7 @@ impl ConditionParser<'_> {
 
     fn expression(&mut self) -> Result<Condition, usize> {
         let mut left = self.term()?;
-        while self.peek() == Some(b'|') {
+        while matches!(self.peek(), Some(b'|' | b'+')) {
             self.position += 1;
             let right = self.term()?;
             left = Condition::Or(Box::new(left), Box::new(right));
@@ -1325,21 +1332,60 @@ impl ConditionParser<'_> {
     }
 
     fn term(&mut self) -> Result<Condition, usize> {
-        let mut left = self.factor()?;
-        while self.peek() == Some(b'&') {
-            self.position += 1;
-            let right = self.factor()?;
+        let mut left = self.exclusive_or()?;
+        while self.take_and() {
+            let right = self.exclusive_or()?;
             left = Condition::And(Box::new(left), Box::new(right));
         }
         Ok(left)
     }
 
-    fn factor(&mut self) -> Result<Condition, usize> {
+    fn take_and(&mut self) -> bool {
         match self.peek() {
-            Some(b'!') => {
+            Some(b'&' | b'*') => {
                 self.position += 1;
-                Ok(Condition::Not(Box::new(self.factor()?)))
+                true
             }
+            // peek leaves the cursor at the next token. If it starts an
+            // operand, the whitespace immediately before it supplies AND.
+            Some(next) if is_name_byte(next) || matches!(next, b'!' | b'(') => self.source
+                [..self.position]
+                .last()
+                .is_some_and(u8::is_ascii_whitespace),
+            _ => false,
+        }
+    }
+
+    fn exclusive_or(&mut self) -> Result<Condition, usize> {
+        let mut left = self.factor()?;
+        while self.peek() == Some(b'^') {
+            self.position += 1;
+            let right = self.factor()?;
+            left = Condition::Xor(Box::new(left), Box::new(right));
+        }
+        Ok(left)
+    }
+
+    fn factor(&mut self) -> Result<Condition, usize> {
+        let mut inverted = false;
+        while self.peek() == Some(b'!') {
+            self.position += 1;
+            inverted = !inverted;
+        }
+        let operand = self.primary()?;
+        while self.peek() == Some(b'\'') {
+            self.position += 1;
+            inverted = !inverted;
+        }
+        Ok(if inverted {
+            Condition::Not(Box::new(operand))
+        } else {
+            operand
+        })
+    }
+
+    fn primary(&mut self) -> Result<Condition, usize> {
+        match self.peek() {
             Some(b'(') => {
                 self.position += 1;
                 let inner = self.expression()?;
