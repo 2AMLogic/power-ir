@@ -10,7 +10,30 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-22
+
+- **PR #33**: fix: apportion internal power across matching Liberty arcs
+- **PR #34**: feat: support Liberty Boolean operators in power conditions
+- **Issue #31** (closed): Gate power analysis rejects every multi-input cell whose output arcs can overlap, including NAND2 in sky130 and gf180mcu
+- **Issue #32** (closed): Accept the Liberty AND, OR, NOT and XOR spellings `*`, `+`, `'`, `^` and blank in `when` conditions
+- **PR #27**: feat: recover per-pad and per-branch currents from a DC solution
+- **Issue #26** (closed): Recover per-pad and per-branch currents from a DC solution, with conservation and power-balance checks
+- **PR #24**: Bump Repo Skills 0.29.28 -> 0.29.29
+
+### 2026-12-21
+
+- **PR #25**: docs: write the roadmap
+
 ### 2026-12-20
 
+- **Issue #2** (closed): Liberty (.lib) cell leakage, 2-D internal energy, and net switching power engine
+- **Issue #10** (closed): Bounded deterministic gate-power JSON reports and PDN current-tap export
+- **PR #22**: feat: add deterministic gate-power JSON summary and PDN current taps
+- **Issue #9** (closed): Compute gate-level leakage, internal and net switching power
+- **PR #21**: feat: compute gate-level leakage, internal and switching power
+- **PR #19**: feat: interpolate Liberty power tables at a slew and load
+- **Issue #8** (closed): Evaluate Liberty 1-D and 2-D internal-energy lookup tables
+- **PR #15**: feat: add Liberty power reader with SI-normalized tables
+- **Issue #7** (closed): Parse Liberty cell power data into normalized SI tables
 - **PR #14**: feat: add resistive PDN mesh DC solver with island detection
 - **Issue #5** (closed): Multi-layer PDN resistive mesh DC IR-drop solver with island detection

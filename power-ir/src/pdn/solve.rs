@@ -154,8 +154,7 @@ impl FreeNodeSystem {
                 .row(row)
                 .find(|(col, _)| *col == row)
                 .map_or(0.0, |(_, value)| value);
-            if !(conductance.is_finite() && conductance > 0.0)
-                || !source.is_finite()
+            if !(conductance.is_finite() && conductance > 0.0 && source.is_finite())
                 || matrix.row(row).any(|(_, value)| !value.is_finite())
             {
                 return Err(SolveError::DegenerateSystem { row });
@@ -355,8 +354,8 @@ mod tests {
         assert!(converged.residual_norm <= options.tolerance * converged.rhs_norm);
 
         let products = system.matrix.matvec(&converged.solution);
-        for k in 0..nodes - 2 {
-            let residual = system.rhs[k] - products[k];
+        for (k, &product) in products.iter().enumerate().take(nodes - 2) {
+            let residual = system.rhs[k] - product;
             assert!(residual.abs() <= 1e-11, "row {k}: residual {residual}");
             // Closed form of the loaded chain: v[k] = k (n - 1 - k) / 2.
             let (position, expected) = (k + 1, ((k + 1) * (nodes - k - 2)) as f64 / 2.0);

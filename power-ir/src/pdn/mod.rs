@@ -16,7 +16,10 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+mod currents;
 mod solve;
+
+pub use currents::{Balance, Currents, CurrentsError, PadCurrent};
 
 /// Bound on how many unpowered components a [`SolveError`] message lists.
 pub const MAX_LISTED_ISLANDS: usize = 8;
