@@ -1283,10 +1283,10 @@ function computeNodeScreenCoords(nodes) {
   const spanX = Math.max(1, maxX - minX);
   const spanY = Math.max(1, maxY - minY);
 
-  const boxLeft = 96;
-  const boxRight = 648;
-  const boxTop = 78;
-  const boxBottom = 408;
+  const boxLeft = 110;
+  const boxRight = 636;
+  const boxTop = 76;
+  const boxBottom = 392;
 
   return nodes.map((n) => {
     const gx = boxLeft + ((n.x - minX) / spanX) * (boxRight - boxLeft);
@@ -1315,6 +1315,20 @@ function layerVisible(layerName) {
   return true;
 }
 
+function haloTextEl(attrs, text) {
+  return svgEl(
+    "text",
+    {
+      "paint-order": "stroke",
+      stroke: "#0b0e13",
+      "stroke-width": 4,
+      "stroke-linejoin": "round",
+      ...attrs
+    },
+    text
+  );
+}
+
 function renderPdnSvg(resp) {
   const svg = dom.svg;
   while (svg.firstChild) svg.removeChild(svg.firstChild);
@@ -1325,13 +1339,21 @@ function renderPdnSvg(resp) {
   const branches = pdn.branches || [];
   const pads = pdn.pads || [];
   const coords = computeNodeScreenCoords(nodes);
+  const textLayer = svgEl("g", {
+    class: "pdn-annotations",
+    "pointer-events": "none"
+  });
+  const missingViaMarkersLayer = svgEl("g", {
+    class: "pdn-missing-vias",
+    "pointer-events": "none"
+  });
 
   svg.appendChild(
     svgEl("rect", {
       x: 14,
       y: 12,
       width: 732,
-      height: 446,
+      height: 470,
       fill: "#10141b",
       stroke: "#232a36",
       "stroke-width": 1
@@ -1358,10 +1380,10 @@ function renderPdnSvg(resp) {
         .filter((n) => n.island_index === isl.index)
         .map((n) => coords[n.index]);
       if (memberCoords.length > 0) {
-        const minSx = Math.min(...memberCoords.map((c) => c.sx)) - 38;
-        const maxSx = Math.max(...memberCoords.map((c) => c.sx)) + 64;
-        const minSy = Math.min(...memberCoords.map((c) => c.sy)) - 18;
-        const maxSy = Math.max(...memberCoords.map((c) => c.sy)) + 32;
+        const minSx = Math.min(...memberCoords.map((c) => c.sx)) - 22;
+        const maxSx = Math.max(...memberCoords.map((c) => c.sx)) + 70;
+        const minSy = Math.min(...memberCoords.map((c) => c.sy)) - 10;
+        const maxSy = Math.max(...memberCoords.map((c) => c.sy)) + 50;
         svg.appendChild(
           svgEl("rect", {
             x: minSx,
@@ -1374,12 +1396,11 @@ function renderPdnSvg(resp) {
             "stroke-dasharray": "6 4"
           })
         );
-        svg.appendChild(
-          svgEl(
-            "text",
+        textLayer.appendChild(
+          haloTextEl(
             {
-              x: minSx + 6,
-              y: maxSy - 6,
+              x: minSx + 8,
+              y: maxSy - 8,
               fill: "#ff4d4d",
               "font-family": "ui-monospace, SFMono-Regular, Menlo, monospace",
               "font-size": 10,
@@ -1406,7 +1427,7 @@ function renderPdnSvg(resp) {
         const c4 = coords[n4.index];
         const mx = (c5.sx + c4.sx) / 2;
         const my = (c5.sy + c4.sy) / 2;
-        svg.appendChild(
+        missingViaMarkersLayer.appendChild(
           svgEl("line", {
             x1: c5.sx,
             y1: c5.sy,
@@ -1417,12 +1438,45 @@ function renderPdnSvg(resp) {
             "stroke-dasharray": "3 3"
           })
         );
-        svg.appendChild(
-          svgEl(
-            "text",
+        missingViaMarkersLayer.appendChild(
+          svgEl("circle", {
+            cx: mx,
+            cy: my,
+            r: 5.8,
+            fill: "#0b0e13",
+            stroke: "#ff4d4d",
+            "stroke-width": 1.3
+          })
+        );
+        missingViaMarkersLayer.appendChild(
+          svgEl("line", {
+            x1: mx - 3.1,
+            y1: my - 3.1,
+            x2: mx + 3.1,
+            y2: my + 3.1,
+            stroke: "#ff4d4d",
+            "stroke-width": 1.8,
+            "stroke-linecap": "round"
+          })
+        );
+        missingViaMarkersLayer.appendChild(
+          svgEl("line", {
+            x1: mx - 3.1,
+            y1: my + 3.1,
+            x2: mx + 3.1,
+            y2: my - 3.1,
+            stroke: "#ff4d4d",
+            "stroke-width": 1.8,
+            "stroke-linecap": "round"
+          })
+        );
+        const onRightEdge = c5.sx > 540;
+        textLayer.appendChild(
+          haloTextEl(
             {
-              x: mx - 24,
-              y: my - 5,
+              x: onRightEdge ? mx + 12 : mx - 13,
+              y: onRightEdge ? my - 2 : my + 3,
+              "text-anchor": onRightEdge ? "start" : "end",
               fill: "#ff4d4d",
               "font-family": "ui-monospace, SFMono-Regular, Menlo, monospace",
               "font-size": 9.5,
@@ -1546,9 +1600,8 @@ function renderPdnSvg(resp) {
       );
       if (state.heatmapMetric === "current" || br.abs_current_ma >= maxBrCurr * 0.42) {
         const isVert = Math.abs(p1.sy - p0.sy) > Math.abs(p1.sx - p0.sx);
-        g.appendChild(
-          svgEl(
-            "text",
+        textLayer.appendChild(
+          haloTextEl(
             {
               x: isVert ? mx - 8 : mx,
               y: isVert ? my + 3 : my - 8,
@@ -1584,6 +1637,8 @@ function renderPdnSvg(resp) {
 
     svg.appendChild(g);
   }
+
+  svg.appendChild(missingViaMarkersLayer);
 
   for (const node of nodes) {
     const c = coords[node.index];
@@ -1621,7 +1676,7 @@ function renderPdnSvg(resp) {
         svgEl("circle", {
           cx: c.sx,
           cy: c.sy,
-          r: 14,
+          r: 13,
           fill: "none",
           stroke: worstCol,
           "stroke-width": 1.6,
@@ -1655,40 +1710,41 @@ function renderPdnSvg(resp) {
       })
     );
 
-    if (node.tap_ma > 0.01 && vis) {
-      g.appendChild(
-        svgEl(
-          "text",
-          {
-            x: c.sx + 9,
-            y: c.sy + 14,
-            fill: node.is_island ? "#ff4d4d" : "#ffa028",
-            "font-family": "ui-monospace, SFMono-Regular, Menlo, monospace",
-            "font-size": 9.5,
-            "font-weight": "700"
-          },
-          `↓${node.tap_ma.toFixed(1)}mA`
-        )
-      );
-    }
-
-    if (
+    const showDrop =
       pdn.solved &&
       vis &&
-      (node.layer === "M4" || state.layerFilter === "M5")
-    ) {
-      g.appendChild(
-        svgEl(
-          "text",
+      (node.layer === "M4" || state.layerFilter === "M5");
+    const showTap = node.tap_ma > 0.01 && vis;
+    const labelX = isWorst ? c.sx + 12 : c.sx + 6;
+
+    if (showDrop) {
+      textLayer.appendChild(
+        haloTextEl(
           {
-            x: c.sx + 9,
-            y: c.sy + 3,
+            x: labelX,
+            y: c.sy + 17,
             fill: isWorst ? "#ffa028" : "#c6cdd6",
             "font-family": "ui-monospace, SFMono-Regular, Menlo, monospace",
             "font-size": isWorst ? 10.5 : 9.5,
             "font-weight": isWorst ? "700" : "400"
           },
           `-${node.drop_mv.toFixed(1)}mV`
+        )
+      );
+    }
+
+    if (showTap) {
+      textLayer.appendChild(
+        haloTextEl(
+          {
+            x: labelX,
+            y: showDrop ? c.sy + 29 : c.sy + 17,
+            fill: node.is_island ? "#ff4d4d" : "#ffa028",
+            "font-family": "ui-monospace, SFMono-Regular, Menlo, monospace",
+            "font-size": 9.5,
+            "font-weight": "700"
+          },
+          `↓${node.tap_ma.toFixed(1)}mA`
         )
       );
     }
@@ -1704,6 +1760,7 @@ function renderPdnSvg(resp) {
     svg.appendChild(g);
   }
 
+  const midPadY = 234;
   for (const pad of pads) {
     const c = coords[pad.node_index];
     if (!c) continue;
@@ -1735,14 +1792,26 @@ function renderPdnSvg(resp) {
       pdn.solved && pad.current_ma !== null
         ? ` +${pad.current_ma.toFixed(1)}mA`
         : "";
-    const labelY = c.sy < 110 ? c.sy - 13 : c.sy - 12;
-    g.appendChild(
-      svgEl(
-        "text",
+    let padLabelX = c.sx;
+    let padLabelY = c.sy - 14;
+    let padAnchor = "middle";
+    if (c.sy >= midPadY) {
+      if (c.sx > 380) {
+        padLabelX = c.sx + 14;
+        padLabelY = c.sy - 4;
+        padAnchor = "start";
+      } else {
+        padLabelX = c.sx + 5;
+        padLabelY = c.sy + 23;
+        padAnchor = "end";
+      }
+    }
+    textLayer.appendChild(
+      haloTextEl(
         {
-          x: c.sx,
-          y: labelY,
-          "text-anchor": "middle",
+          x: padLabelX,
+          y: padLabelY,
+          "text-anchor": padAnchor,
           fill: padColor,
           "font-family": "ui-monospace, SFMono-Regular, Menlo, monospace",
           "font-size": 10,
@@ -1760,6 +1829,7 @@ function renderPdnSvg(resp) {
     svg.appendChild(g);
   }
 
+  svg.appendChild(textLayer);
   renderSvgBottomLedger(svg, resp);
 }
 
@@ -1767,7 +1837,7 @@ function renderSvgBottomLedger(svg, resp) {
   const pdn = resp.pdn;
   const pwr = resp.power.report_summary.design;
   const x0 = 14;
-  const y0 = 468;
+  const y0 = 492;
   const w = 732;
   const h = 104;
 
