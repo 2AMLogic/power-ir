@@ -252,7 +252,6 @@ function buildMesh4x4(opts) {
   }
 
   const branches = [];
-  // M5 vertical global power straps (along y within each column) plus top/bottom M5 ring ties.
   for (let col = 0; col < 4; col++) {
     for (let row = 0; row < 3; row++) {
       branches.push({
@@ -278,7 +277,6 @@ function buildMesh4x4(opts) {
     }
   }
 
-  // M4 horizontal standard-cell rails (along x within each row).
   for (let row = 0; row < 4; row++) {
     for (let col = 0; col < 3; col++) {
       const key = `${col}_${row}->${col + 1}_${row}`;
@@ -293,7 +291,6 @@ function buildMesh4x4(opts) {
     }
   }
 
-  // VIA45 inter-layer connections at (col, row) intersections.
   for (let row = 0; row < 4; row++) {
     for (let col = 0; col < 4; col++) {
       const key = `${col}_${row}`;
@@ -621,7 +618,6 @@ const PRESETS = {
       m5RingOhm: 0.55,
       m4ResistanceOhm: 1.30,
       viaResistanceOhm: 0.22,
-      // Split M4 rail domain cut between col 1 and col 2 on row 3, AND VIA45 omitted on (2,3) & (3,3)!
       omitM4Links: ["1_3->2_3"],
       omitVias: ["2_3", "3_3"],
       pads: [
@@ -859,7 +855,8 @@ const SVG_NS = "http://www.w3.org/2000/svg";
 
 const state = {
   presetKey: "corner_pad_asic",
-  activeTab: "liberty",
+  inspectorView: "hotspots", // "hotspots" | "power" | "source"
+  activeTab: "liberty", // "liberty" | "netlist" | "pdn"
   buffers: {
     liberty: CMOS28_LIBERTY,
     netlist: "",
@@ -874,7 +871,7 @@ const state = {
   limitMv: 45.0,
   heatmapMetric: "drop", // "drop" | "current"
   layerFilter: "all", // "all" | "M4" | "M5"
-  selection: null, // { kind: "node" | "branch" | "pad", index: number }
+  selection: null,
   lastResponse: null,
   worker: null,
   reqCounter: 0,
@@ -889,9 +886,8 @@ function bindDom() {
   dom.engineStatus = document.getElementById("engine-status");
   dom.statusText = document.getElementById("status-text");
   dom.statusMeta = document.getElementById("status-meta");
-  dom.activeDesignBadge = document.getElementById("active-design-badge");
   dom.presetGrid = document.getElementById("preset-grid");
-  dom.presetBtns = Array.from(document.querySelectorAll(".preset-btn"));
+  dom.presetBtns = Array.from(document.querySelectorAll(".preset-pill"));
 
   dom.cornerReadout = document.getElementById("corner-readout");
   dom.vddSlider = document.getElementById("vdd-slider");
@@ -901,6 +897,7 @@ function bindDom() {
   dom.boundaryClampBtn = document.getElementById("boundary-clamp-btn");
   dom.boundaryExtrapBtn = document.getElementById("boundary-extrap-btn");
   dom.resetPresetBtn = document.getElementById("reset-preset-btn");
+  dom.copyReportBtn = document.getElementById("copy-report-btn");
 
   dom.errorBanner = document.getElementById("error-banner");
   dom.islandBanner = document.getElementById("island-banner");
@@ -910,24 +907,23 @@ function bindDom() {
 
   dom.kpiStatusCard = document.getElementById("kpi-status-card");
   dom.kpiStatus = document.getElementById("kpi-status");
-  dom.kpiBudgetSub = document.getElementById("kpi-budget-sub");
   dom.kpiDropCard = document.getElementById("kpi-drop-card");
   dom.kpiWorstDrop = document.getElementById("kpi-worst-drop");
-  dom.kpiWorstNode = document.getElementById("kpi-worst-node");
   dom.kpiTotalPower = document.getElementById("kpi-total-power");
-  dom.kpiDesignCounts = document.getElementById("kpi-design-counts");
   dom.kpiPowerSplit = document.getElementById("kpi-power-split");
-  dom.kpiPowerMwSplit = document.getElementById("kpi-power-mw-split");
   dom.kpiTotalCurrent = document.getElementById("kpi-total-current");
-  dom.kpiRailLoss = document.getElementById("kpi-rail-loss");
   dom.kpiSolver = document.getElementById("kpi-solver");
-  dom.kpiSolverSub = document.getElementById("kpi-solver-sub");
 
   dom.metricBtns = Array.from(document.querySelectorAll("[data-metric]"));
   dom.layerBtns = Array.from(document.querySelectorAll("[data-layer]"));
   dom.svg = document.getElementById("pdn-svg");
   dom.inspectorText = document.getElementById("inspector-text");
   dom.inspectorRight = document.getElementById("inspector-right");
+
+  dom.inspectorTabBtns = Array.from(document.querySelectorAll(".inspector-tab-btn"));
+  dom.viewHotspots = document.getElementById("view-hotspots");
+  dom.viewPower = document.getElementById("view-power");
+  dom.viewSource = document.getElementById("view-source");
 
   dom.dropTableMeta = document.getElementById("drop-table-meta");
   dom.topDropsTbody = document.getElementById("top-drops-tbody");
@@ -942,7 +938,6 @@ function bindDom() {
   dom.sourceEditor = document.getElementById("source-editor");
   dom.editorHint = document.getElementById("editor-hint");
   dom.wasmSizeReadout = document.getElementById("wasm-size-readout");
-  dom.copyReportBtn = document.getElementById("copy-report-btn");
   dom.reanalyzeBtn = document.getElementById("reanalyze-btn");
 }
 
@@ -965,9 +960,24 @@ function setStatus(kind, text, metaText) {
   }
 }
 
+function setInspectorView(viewName) {
+  if (state.inspectorView === "source" && viewName !== "source") {
+    flushEditorToState();
+  }
+  state.inspectorView = viewName;
+  for (const btn of dom.inspectorTabBtns) {
+    const active = btn.dataset.view === viewName;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-selected", active ? "true" : "false");
+  }
+  dom.viewHotspots.hidden = viewName !== "hotspots";
+  dom.viewPower.hidden = viewName !== "power";
+  dom.viewSource.hidden = viewName !== "source";
+}
+
 function updateCornerReadout() {
   const effGhz = (state.clockHz * state.toggleScale) / 1e9;
-  dom.cornerReadout.textContent = `${state.supplyV.toFixed(2)} V · ${state.toggleScale.toFixed(2)}× (${effGhz.toFixed(2)} GHz)`;
+  dom.cornerReadout.textContent = `${state.design} · ${state.supplyV.toFixed(2)} V · ${state.toggleScale.toFixed(2)}× (${effGhz.toFixed(2)} GHz)`;
 }
 
 function flushEditorToState() {
@@ -978,10 +988,10 @@ function syncEditorFromState() {
   dom.sourceEditor.value = state.buffers[state.activeTab] || "";
   const labels = {
     liberty: "Liberty (.lib)",
-    netlist: "Gate Netlist & Activity (.json)",
+    netlist: "Netlist (.json)",
     pdn: "PDN Mesh (.json)"
   };
-  dom.editorHint.textContent = `Editing ${labels[state.activeTab]} buffer. Press Cmd/Ctrl+Enter or click Re-analyze in WASM to run.`;
+  dom.editorHint.textContent = `Editing ${labels[state.activeTab]} · Cmd/Ctrl+Enter to re-analyze`;
 }
 
 function loadPreset(key) {
@@ -1000,7 +1010,6 @@ function loadPreset(key) {
   state.buffers.netlist = JSON.stringify(preset.netlist, null, 2);
   state.buffers.pdn = JSON.stringify(preset.pdn, null, 2);
 
-  dom.activeDesignBadge.textContent = `design: ${preset.design}`;
   for (const btn of dom.presetBtns) {
     btn.classList.toggle("active", btn.dataset.preset === key);
   }
@@ -1061,14 +1070,14 @@ function requestAnalysis() {
 function dispatchPayload(payload) {
   const id = ++state.reqCounter;
   state.inFlightId = id;
-  setStatus("loading", "SOLVING");
+  setStatus("loading", "WASM · SOLVING");
   state.worker.postMessage({ id, type: "analyze", payload });
 }
 
 function showError(msg) {
   dom.errorBanner.hidden = false;
   dom.errorBanner.textContent = msg;
-  setStatus("error", "DIAGNOSTIC");
+  setStatus("error", "WASM · DIAGNOSTIC");
 }
 
 function clearError() {
@@ -1076,48 +1085,39 @@ function clearError() {
   dom.errorBanner.textContent = "";
 }
 
-/* Color interpolation across the 2AM nocturnal palette:
- *   0.0 -> neon-cyan   (#3ee0e8: 62, 224, 232)
- *   mid -> neon-orange (#ffa028: 255, 160, 40)
- *   1.0 -> neon-red    (#ff4d4d: 255, 77, 77)
+/* Discrete 5-step brand-token heatmap (no sRGB cyan<->orange muddy olive midpoint):
+ *   #3ee0e8 (--neon-cyan)
+ *   #2aa8b0 (--neon-cyan-dim)
+ *   #cc7d1a (--neon-orange-dim)
+ *   #ffa028 (--neon-orange)
+ *   #ff4d4d (--neon-red)
  */
-function lerpRgb(a, b, t) {
-  const u = Math.max(0, Math.min(1, t));
-  const r = Math.round(a[0] + (b[0] - a[0]) * u);
-  const g = Math.round(a[1] + (b[1] - a[1]) * u);
-  const bl = Math.round(a[2] + (b[2] - a[2]) * u);
-  return `rgb(${r}, ${g}, ${bl})`;
-}
-
-const RGB_CYAN = [62, 224, 232];
-const RGB_ORANGE = [255, 160, 40];
-const RGB_RED = [255, 77, 77];
-const RGB_SLATE = [68, 80, 98];
+const HEATMAP_STEPS = ["#3ee0e8", "#2aa8b0", "#cc7d1a", "#ffa028", "#ff4d4d"];
 
 function colorForDrop(dropMv, warnMv, limitMv) {
   if (dropMv === null || dropMv === undefined || !Number.isFinite(dropMv)) {
-    return "#ff4d4d";
+    return HEATMAP_STEPS[4];
   }
-  if (dropMv <= warnMv) {
-    return lerpRgb(RGB_CYAN, RGB_ORANGE, warnMv > 0 ? dropMv / warnMv : 0);
-  }
-  const span = Math.max(1.0, limitMv - warnMv);
-  return lerpRgb(RGB_ORANGE, RGB_RED, (dropMv - warnMv) / span);
+  const warn = Math.max(0.1, warnMv);
+  const limit = Math.max(warn + 0.1, limitMv);
+  if (dropMv >= limit) return HEATMAP_STEPS[4];
+  if (dropMv >= warn) return HEATMAP_STEPS[3];
+  if (dropMv >= warn * 0.60) return HEATMAP_STEPS[2];
+  if (dropMv >= warn * 0.25) return HEATMAP_STEPS[1];
+  return HEATMAP_STEPS[0];
 }
 
 function colorForCurrent(absMa, maxMa) {
   if (absMa === null || absMa === undefined || !Number.isFinite(absMa)) {
-    return "#ff4d4d";
+    return HEATMAP_STEPS[4];
   }
-  if (maxMa <= 0) return "rgb(62, 224, 232)";
+  if (maxMa <= 0) return HEATMAP_STEPS[0];
   const ratio = Math.max(0, Math.min(1, absMa / maxMa));
-  if (ratio < 0.35) {
-    return lerpRgb(RGB_SLATE, RGB_CYAN, ratio / 0.35);
-  }
-  if (ratio < 0.72) {
-    return lerpRgb(RGB_CYAN, RGB_ORANGE, (ratio - 0.35) / 0.37);
-  }
-  return lerpRgb(RGB_ORANGE, RGB_RED, (ratio - 0.72) / 0.28);
+  if (ratio >= 0.84) return HEATMAP_STEPS[4];
+  if (ratio >= 0.64) return HEATMAP_STEPS[3];
+  if (ratio >= 0.42) return HEATMAP_STEPS[2];
+  if (ratio >= 0.20) return HEATMAP_STEPS[1];
+  return HEATMAP_STEPS[0];
 }
 
 function svgEl(tag, attrs = {}, text = null) {
@@ -1137,30 +1137,26 @@ function renderResponse(resp, wallMs) {
   state.lastResponse = resp;
   clearError();
 
-  const kb = state.wasmBytes > 0 ? `${(state.wasmBytes / 1024).toFixed(1)} KB` : "wasm";
-  setStatus("ready", "WASM READY", `${wallMs.toFixed(1)} ms · ${kb}`);
-  dom.wasmSizeReadout.textContent = `power_ir_wasm.wasm (${kb}) · last solve ${wallMs.toFixed(2)} ms`;
+  const kb = state.wasmBytes > 0 ? `${(state.wasmBytes / 1024).toFixed(0)} KB` : "wasm";
+  setStatus("ready", "WASM · READY", `${wallMs.toFixed(1)} ms`);
+  dom.wasmSizeReadout.textContent = `power_ir_wasm.wasm (${kb})`;
 
-  const op = resp.operating_point;
   const pdn = resp.pdn;
   const pwrSummary = resp.power.report_summary;
   const designPwr = pwrSummary.design;
 
-  // Island diagnostic banner
   if (resp.status === "UNPOWERED_ISLAND" && pdn.island_diagnostic) {
     const diag = pdn.island_diagnostic;
     dom.islandBanner.hidden = false;
-    dom.islandBannerSummary.textContent = `${diag.total_islands} disconnected island(s) (${diag.total_unpowered_nodes} node(s), ${fmtNum(diag.unserved_tap_ma, 2)} mA stranded load)`;
+    dom.islandBannerSummary.textContent = `${diag.total_islands} disconnected island(s) (${diag.total_unpowered_nodes} node(s), ${fmtNum(diag.unserved_tap_ma, 2)} mA stranded)`;
     dom.islandBannerDetail.textContent = diag.message;
     dom.stitchViaBtn.hidden = !canStitchMissingVias();
   } else {
     dom.islandBanner.hidden = true;
   }
 
-  // KPI 1: Rail Sign-Off
-  dom.kpiBudgetSub.textContent = `warn ${fmtNum(op.ir_drop_warn_mv, 0)} mV / limit ${fmtNum(op.ir_drop_limit_mv, 0)} mV`;
-  dom.kpiStatus.className = "kpi-value";
-  dom.kpiWorstDrop.className = "kpi-value";
+  dom.kpiStatus.className = "readout-val";
+  dom.kpiWorstDrop.className = "readout-val";
   if (resp.status === "CLEAN") {
     dom.kpiStatusCard.setAttribute("data-alert", "clean");
     dom.kpiDropCard.setAttribute("data-alert", "clean");
@@ -1187,51 +1183,37 @@ function renderResponse(resp, wallMs) {
     dom.kpiWorstDrop.classList.add("val-red");
   }
 
-  // KPI 2: Worst IR drop
   if (pdn.solved) {
-    dom.kpiWorstDrop.textContent = `${fmtNum(pdn.worst_drop_mv, 2)} mV`;
-    dom.kpiWorstNode.textContent = `${fmtNum(pdn.worst_drop_pct, 2)}% V_dd @ ${pdn.worst_node || "--"}`;
+    dom.kpiWorstDrop.textContent = `${fmtNum(pdn.worst_drop_mv, 2)} mV (${pdn.worst_node || "--"})`;
   } else {
     dom.kpiWorstDrop.textContent = "UNSOLVED";
-    dom.kpiWorstNode.textContent = `${pdn.island_diagnostic ? pdn.island_diagnostic.total_unpowered_nodes : 0} floating rail node(s)`;
   }
 
-  // KPI 3: Total Gate Power
   const totalMw = designPwr.total_w * 1e3;
   const leakMw = designPwr.leakage_w * 1e3;
   const intMw = designPwr.internal_w * 1e3;
   const swMw = designPwr.switching_w * 1e3;
   dom.kpiTotalPower.textContent = `${fmtNum(totalMw, 2)} mW`;
-  dom.kpiDesignCounts.textContent = `${op.instance_count} instances / ${op.net_count} nets`;
 
-  // KPI 4: Power Split
   const denom = totalMw > 0 ? totalMw : 1;
   const leakPct = Math.round((leakMw / denom) * 100);
   const intPct = Math.round((intMw / denom) * 100);
   const swPct = Math.max(0, 100 - leakPct - intPct);
-  dom.kpiPowerSplit.textContent = `${leakPct}% / ${intPct}% / ${swPct}%`;
-  dom.kpiPowerMwSplit.textContent = `${fmtNum(leakMw, 2)} / ${fmtNum(intMw, 2)} / ${fmtNum(swMw, 2)} mW`;
+  dom.kpiPowerSplit.textContent = `${leakPct}%/${intPct}%/${swPct}%`;
 
-  // KPI 5: Supply Current & Rail I^2R Loss
   if (pdn.solved && pdn.balance) {
-    const lossMw = pdn.balance.branch_loss_mw + pdn.balance.thevenin_loss_mw;
     dom.kpiTotalCurrent.textContent = `${fmtNum(pdn.balance.pad_current_ma, 2)} mA`;
-    dom.kpiRailLoss.textContent = `I²R loss: ${fmtNum(lossMw, 3)} mW (max strap ${fmtNum(pdn.max_branch_current_ma, 1)} mA)`;
   } else {
     dom.kpiTotalCurrent.textContent = `${fmtNum(resp.power.total_tap_current_ma, 2)} mA`;
-    dom.kpiRailLoss.textContent = "demand (halted by island)";
   }
 
-  // KPI 6: Sparse CG Solver & KCL Balance
   if (pdn.solved && pdn.solver && pdn.balance) {
     const kclOk = pdn.balance.conserves_current && pdn.balance.balances_power;
-    dom.kpiSolver.textContent = `${pdn.solver.iterations} CG · ${kclOk ? "KCL OK" : "DRIFT"}`;
-    dom.kpiSolver.className = `kpi-value ${kclOk ? "val-cyan" : "val-red"}`;
-    dom.kpiSolverSub.textContent = `||r||₂ ${fmtSci(pdn.solver.residual_norm_a)} A · ${pdn.node_count}N/${pdn.branch_count}B`;
+    dom.kpiSolver.textContent = `${pdn.solver.iterations} CG · ${kclOk ? "OK" : "DRIFT"}`;
+    dom.kpiSolver.className = `readout-val ${kclOk ? "val-cyan" : "val-red"}`;
   } else {
     dom.kpiSolver.textContent = "BFS HALT";
-    dom.kpiSolver.className = "kpi-value val-red";
-    dom.kpiSolverSub.textContent = `caught pre-solve (${pdn.node_count}N/${pdn.branch_count}B)`;
+    dom.kpiSolver.className = "readout-val val-red";
   }
 
   renderPdnSvg(resp);
@@ -1258,7 +1240,9 @@ function canStitchMissingVias() {
 function stitchMissingVias() {
   const preset = PRESETS[state.presetKey];
   if (!preset || !preset.missingViasToStitch) return;
-  flushEditorToState();
+  if (state.inspectorView === "source") {
+    flushEditorToState();
+  }
   let pdnObj;
   try {
     pdnObj = JSON.parse(state.buffers.pdn);
@@ -1299,18 +1283,17 @@ function computeNodeScreenCoords(nodes) {
   const spanX = Math.max(1, maxX - minX);
   const spanY = Math.max(1, maxY - minY);
 
-  const boxLeft = 112;
-  const boxRight = 736;
-  const boxTop = 92;
-  const boxBottom = 398;
+  const boxLeft = 96;
+  const boxRight = 648;
+  const boxTop = 78;
+  const boxBottom = 408;
 
   return nodes.map((n) => {
     const gx = boxLeft + ((n.x - minX) / spanX) * (boxRight - boxLeft);
     const gy = boxTop + ((n.y - minY) / spanY) * (boxBottom - boxTop);
-    // Isometric layer offset so M5 global straps and M4 local cell rails are both distinct and connected by diagonal VIA45 pillars!
     const isUpper = n.layer === "M5" || n.layer === "M6" || n.layer === "M3";
-    const ox = isUpper ? -16 : 15;
-    const oy = isUpper ? -14 : 14;
+    const ox = isUpper ? -15 : 15;
+    const oy = isUpper ? -13 : 13;
     return {
       sx: gx + ox,
       sy: gy + oy,
@@ -1343,14 +1326,13 @@ function renderPdnSvg(resp) {
   const pads = pdn.pads || [];
   const coords = computeNodeScreenCoords(nodes);
 
-  // Subtle die boundary frame
   svg.appendChild(
     svgEl("rect", {
-      x: 24,
-      y: 16,
-      width: 806,
-      height: 448,
-      fill: "rgba(16, 20, 27, 0.55)",
+      x: 14,
+      y: 12,
+      width: 732,
+      height: 446,
+      fill: "#10141b",
       stroke: "#232a36",
       "stroke-width": 1
     })
@@ -1359,35 +1341,34 @@ function renderPdnSvg(resp) {
     svgEl(
       "text",
       {
-        x: 36,
-        y: 34,
+        x: 26,
+        y: 30,
         fill: "#8d97a5",
-        "font-family": "ui-monospace, Menlo, monospace",
+        "font-family": "ui-monospace, SFMono-Regular, Menlo, monospace",
         "font-size": 10.5,
         "letter-spacing": "0.06em"
       },
-      `DIE FLOORPLAN (${resp.design.toUpperCase()}) · V_DD = ${op.supply_v.toFixed(2)} V · M5 VERTICAL STRAPS + VIA45 + M4 CELL RAILS`
+      `DIE FLOORPLAN (${resp.design.toUpperCase()}) · V_DD = ${op.supply_v.toFixed(2)} V · M5 STRAPS + VIA45 + M4 RAILS`
     )
   );
 
-  // 1. If unpowered islands exist, draw crisp #ff4d4d dashed island bounding boxes first.
   if (!pdn.solved && pdn.island_diagnostic) {
     for (const isl of pdn.island_diagnostic.islands) {
       const memberCoords = nodes
         .filter((n) => n.island_index === isl.index)
         .map((n) => coords[n.index]);
       if (memberCoords.length > 0) {
-        const minSx = Math.min(...memberCoords.map((c) => c.sx)) - 42;
-        const maxSx = Math.max(...memberCoords.map((c) => c.sx)) + 68;
+        const minSx = Math.min(...memberCoords.map((c) => c.sx)) - 38;
+        const maxSx = Math.max(...memberCoords.map((c) => c.sx)) + 64;
         const minSy = Math.min(...memberCoords.map((c) => c.sy)) - 18;
-        const maxSy = Math.max(...memberCoords.map((c) => c.sy)) + 34;
+        const maxSy = Math.max(...memberCoords.map((c) => c.sy)) + 32;
         svg.appendChild(
           svgEl("rect", {
             x: minSx,
             y: minSy,
             width: maxSx - minSx,
             height: maxSy - minSy,
-            fill: "rgba(255, 77, 77, 0.08)",
+            fill: "rgb(255 77 77 / 0.08)",
             stroke: "#ff4d4d",
             "stroke-width": 1.5,
             "stroke-dasharray": "6 4"
@@ -1400,17 +1381,16 @@ function renderPdnSvg(resp) {
               x: minSx + 6,
               y: maxSy - 6,
               fill: "#ff4d4d",
-              "font-family": "ui-monospace, Menlo, monospace",
+              "font-family": "ui-monospace, SFMono-Regular, Menlo, monospace",
               "font-size": 10,
               "font-weight": "700"
             },
-            `UNPOWERED ISLAND #${isl.index + 1} (${isl.node_count} nodes · ${fmtNum(isl.tap_ma, 2)} mA stranded)`
+            `ISLAND #${isl.index + 1} (${isl.node_count} nodes · ${fmtNum(isl.tap_ma, 2)} mA stranded)`
           )
         );
       }
     }
 
-    // Highlight omitted via sites where an M5 node and M4 node share (x, y) without a via!
     const viaPairs = new Set(
       branches
         .filter((b) => b.kind === "via")
@@ -1444,7 +1424,7 @@ function renderPdnSvg(resp) {
               x: mx - 24,
               y: my - 5,
               fill: "#ff4d4d",
-              "font-family": "ui-monospace, Menlo, monospace",
+              "font-family": "ui-monospace, SFMono-Regular, Menlo, monospace",
               "font-size": 9.5,
               "font-weight": "700"
             },
@@ -1455,7 +1435,6 @@ function renderPdnSvg(resp) {
     }
   }
 
-  // 2. Draw branches in layer order: M4 segments -> VIA45 pillars -> M5 global straps.
   const orderedBranches = branches.slice().sort((a, b) => {
     const rank = (br) => (br.layer === "M4" ? 0 : br.kind === "via" ? 1 : 2);
     return rank(a) - rank(b);
@@ -1480,7 +1459,7 @@ function renderPdnSvg(resp) {
     if (br.is_island) {
       strokeColor = "#ff4d4d";
     } else if (!pdn.solved) {
-      strokeColor = br.layer === "M5" ? "#2aa8b0" : "#5c6878";
+      strokeColor = br.layer === "M5" ? "#2aa8b0" : "#8d97a5";
     } else if (state.heatmapMetric === "current") {
       strokeColor = colorForCurrent(br.abs_current_ma, maxBrCurr);
     } else {
@@ -1493,13 +1472,13 @@ function renderPdnSvg(resp) {
 
     const baseWidth =
       br.kind === "via"
-        ? 2.4
+        ? 2.3
         : br.layer === "M5"
-          ? 4.8
-          : 3.1;
+          ? 4.6
+          : 3.0;
     const currBoost =
       pdn.solved && br.abs_current_ma
-        ? (br.abs_current_ma / maxBrCurr) * 2.2
+        ? (br.abs_current_ma / maxBrCurr) * 2.0
         : 0;
 
     const g = svgEl("g", {
@@ -1535,7 +1514,6 @@ function renderPdnSvg(resp) {
       })
     );
 
-    // Via cut square at midpoint of inter-layer vias
     if (br.kind === "via") {
       const mx = (ca.sx + cb.sx) * 0.5;
       const my = (ca.sy + cb.sy) * 0.5;
@@ -1551,7 +1529,6 @@ function renderPdnSvg(resp) {
         })
       );
     } else if (pdn.solved && br.abs_current_ma > maxBrCurr * 0.08 && vis) {
-      // Directional current chevron pointing along conventional current flow!
       const forward = (br.current_ma || 0) >= 0;
       const p0 = forward ? ca : cb;
       const p1 = forward ? cb : ca;
@@ -1560,7 +1537,7 @@ function renderPdnSvg(resp) {
       const ang = (Math.atan2(p1.sy - p0.sy, p1.sx - p0.sx) * 180) / Math.PI;
       g.appendChild(
         svgEl("polygon", {
-          points: "-5,-3.8 5,0 -5,3.8",
+          points: "-5,-3.6 5,0 -5,3.6",
           fill: "#0b0e13",
           stroke: strokeColor,
           "stroke-width": 1.3,
@@ -1577,7 +1554,7 @@ function renderPdnSvg(resp) {
               y: isVert ? my + 3 : my - 8,
               "text-anchor": isVert ? "end" : "middle",
               fill: "#c6cdd6",
-              "font-family": "ui-monospace, Menlo, monospace",
+              "font-family": "ui-monospace, SFMono-Regular, Menlo, monospace",
               "font-size": 9.5
             },
             `${br.abs_current_ma.toFixed(1)}mA`
@@ -1586,7 +1563,6 @@ function renderPdnSvg(resp) {
       }
     }
 
-    // Invisible wide hit target for easy clicking
     g.appendChild(
       svgEl("line", {
         x1: ca.sx,
@@ -1609,7 +1585,6 @@ function renderPdnSvg(resp) {
     svg.appendChild(g);
   }
 
-  // 3. Draw nodes (M5 straps + M4 cell rails), current-tap callouts, and worst-drop reticle.
   for (const node of nodes) {
     const c = coords[node.index];
     const vis = layerVisible(node.layer);
@@ -1646,7 +1621,7 @@ function renderPdnSvg(resp) {
         svgEl("circle", {
           cx: c.sx,
           cy: c.sy,
-          r: 15,
+          r: 14,
           fill: "none",
           stroke: worstCol,
           "stroke-width": 1.6,
@@ -1660,7 +1635,7 @@ function renderPdnSvg(resp) {
         svgEl("circle", {
           cx: c.sx,
           cy: c.sy,
-          r: 12,
+          r: 11,
           fill: "none",
           stroke: "#ffa028",
           "stroke-width": 2.2
@@ -1668,7 +1643,7 @@ function renderPdnSvg(resp) {
       );
     }
 
-    const r = node.layer === "M5" ? 5.8 : 6.5;
+    const r = node.layer === "M5" ? 5.6 : 6.4;
     g.appendChild(
       svgEl("circle", {
         cx: c.sx,
@@ -1680,7 +1655,6 @@ function renderPdnSvg(resp) {
       })
     );
 
-    // Current-tap downward indicator & label on M4 nodes that draw gate current
     if (node.tap_ma > 0.01 && vis) {
       g.appendChild(
         svgEl(
@@ -1689,7 +1663,7 @@ function renderPdnSvg(resp) {
             x: c.sx + 9,
             y: c.sy + 14,
             fill: node.is_island ? "#ff4d4d" : "#ffa028",
-            "font-family": "ui-monospace, Menlo, monospace",
+            "font-family": "ui-monospace, SFMono-Regular, Menlo, monospace",
             "font-size": 9.5,
             "font-weight": "700"
           },
@@ -1698,7 +1672,6 @@ function renderPdnSvg(resp) {
       );
     }
 
-    // Voltage drop readout on M4 nodes (or M5 when M5 filter active)
     if (
       pdn.solved &&
       vis &&
@@ -1710,8 +1683,8 @@ function renderPdnSvg(resp) {
           {
             x: c.sx + 9,
             y: c.sy + 3,
-            fill: isWorst ? "#ffffff" : "#c6cdd6",
-            "font-family": "ui-monospace, Menlo, monospace",
+            fill: isWorst ? "#ffa028" : "#c6cdd6",
+            "font-family": "ui-monospace, SFMono-Regular, Menlo, monospace",
             "font-size": isWorst ? 10.5 : 9.5,
             "font-weight": isWorst ? "700" : "400"
           },
@@ -1731,7 +1704,6 @@ function renderPdnSvg(resp) {
     svg.appendChild(g);
   }
 
-  // 4. Draw C4 Supply Pads (rotated diamonds on M5 corners/edges with delivered current!)
   for (const pad of pads) {
     const c = coords[pad.node_index];
     if (!c) continue;
@@ -1739,13 +1711,13 @@ function renderPdnSvg(resp) {
     const padColor = pad.kind === "ideal" ? "#3ee0e8" : "#ffa028";
     g.appendChild(
       svgEl("rect", {
-        x: c.sx - 8,
-        y: c.sy - 8,
-        width: 16,
-        height: 16,
+        x: c.sx - 7.5,
+        y: c.sy - 7.5,
+        width: 15,
+        height: 15,
         fill: "#0b0e13",
         stroke: padColor,
-        "stroke-width": 2.2,
+        "stroke-width": 2.1,
         transform: `rotate(45 ${c.sx} ${c.sy})`
       })
     );
@@ -1753,7 +1725,7 @@ function renderPdnSvg(resp) {
       svgEl("circle", {
         cx: c.sx,
         cy: c.sy,
-        r: 3,
+        r: 2.8,
         fill: padColor
       })
     );
@@ -1763,7 +1735,7 @@ function renderPdnSvg(resp) {
       pdn.solved && pad.current_ma !== null
         ? ` +${pad.current_ma.toFixed(1)}mA`
         : "";
-    const labelY = c.sy < 120 ? c.sy - 14 : c.sy - 13;
+    const labelY = c.sy < 110 ? c.sy - 13 : c.sy - 12;
     g.appendChild(
       svgEl(
         "text",
@@ -1772,7 +1744,7 @@ function renderPdnSvg(resp) {
           y: labelY,
           "text-anchor": "middle",
           fill: padColor,
-          "font-family": "ui-monospace, Menlo, monospace",
+          "font-family": "ui-monospace, SFMono-Regular, Menlo, monospace",
           "font-size": 10,
           "font-weight": "700"
         },
@@ -1788,24 +1760,25 @@ function renderPdnSvg(resp) {
     svg.appendChild(g);
   }
 
-  // 5. Right-side Stack Cross-Section & KCL Power Conservation Blueprint Card
-  renderSvgLedgerSidebar(svg, resp);
+  renderSvgBottomLedger(svg, resp);
 }
 
-function renderSvgLedgerSidebar(svg, resp) {
+function renderSvgBottomLedger(svg, resp) {
   const pdn = resp.pdn;
   const pwr = resp.power.report_summary.design;
-  const x0 = 848;
-  const w = 310;
+  const x0 = 14;
+  const y0 = 468;
+  const w = 732;
+  const h = 104;
 
   svg.appendChild(
     svgEl("rect", {
       x: x0,
-      y: 16,
+      y: y0,
       width: w,
-      height: 448,
+      height: h,
       fill: "#10141b",
-      stroke: "#232a36",
+      stroke: pdn.solved ? "#232a36" : "#ff4d4d",
       "stroke-width": 1
     })
   );
@@ -1814,62 +1787,38 @@ function renderSvgLedgerSidebar(svg, resp) {
     svgEl(
       "text",
       {
-        x: x0 + 14,
-        y: 38,
+        x: x0 + 12,
+        y: y0 + 18,
         fill: "#ffa028",
-        "font-family": "ui-monospace, Menlo, monospace",
-        "font-size": 11,
+        "font-family": "ui-monospace, SFMono-Regular, Menlo, monospace",
+        "font-size": 10,
         "font-weight": "700",
         "letter-spacing": "0.07em"
       },
-      "PDN STACK & KCL POWER LEDGER"
+      "PDN STACK & KCL POWER CONSERVATION LEDGER"
     )
   );
 
-  // Stack diagram tiers
-  const tiers = [
-    {
-      y: 54,
-      title: "C4 BUMP PADS",
-      color: "#3ee0e8",
-      meta: `${pdn.pad_count} pad(s) @ ${pdn.reference_v.toFixed(2)} V`
-    },
-    {
-      y: 102,
-      title: "M5 GLOBAL STRAPS",
-      color: "#2aa8b0",
-      meta: "vertical thick metal distribution"
-    },
-    {
-      y: 150,
-      title: "VIA45 ARRAY",
-      color: "#ffa028",
-      meta: `${pdn.via_count} inter-layer via(s)`
-    },
-    {
-      y: 198,
-      title: "M4 STD-CELL RAILS",
-      color: "#cc7d1a",
-      meta: `${pdn.segment_count} total metal segments`
-    },
-    {
-      y: 246,
-      title: "LIBERTY GATE TAPS",
-      color: "#c6cdd6",
-      meta: `I_tap = ${(pwr.total_w * 1e3).toFixed(2)} mW / V_dd`
-    }
+  const stages = [
+    { label: `C4 PADS (${pdn.pad_count})`, color: "#3ee0e8" },
+    { label: "M5 STRAPS", color: "#2aa8b0" },
+    { label: `VIA45 (${pdn.via_count})`, color: "#ffa028" },
+    { label: "M4 RAILS", color: "#cc7d1a" },
+    { label: `TAPS (${(pwr.total_w * 1e3).toFixed(1)}mW)`, color: "#c6cdd6" }
   ];
 
-  for (let i = 0; i < tiers.length; i++) {
-    const t = tiers[i];
+  let sx = x0 + 12;
+  const sy = y0 + 28;
+  stages.forEach((st, idx) => {
+    const bw = idx === 4 ? 132 : 124;
     svg.appendChild(
       svgEl("rect", {
-        x: x0 + 14,
-        y: t.y,
-        width: w - 28,
-        height: 36,
+        x: sx,
+        y: sy,
+        width: bw,
+        height: 24,
         fill: "#161b24",
-        stroke: t.color,
+        stroke: st.color,
         "stroke-width": 1
       })
     );
@@ -1877,111 +1826,76 @@ function renderSvgLedgerSidebar(svg, resp) {
       svgEl(
         "text",
         {
-          x: x0 + 24,
-          y: t.y + 15,
-          fill: t.color,
-          "font-family": "ui-monospace, Menlo, monospace",
-          "font-size": 10.5,
+          x: sx + bw / 2,
+          y: sy + 15.5,
+          "text-anchor": "middle",
+          fill: st.color,
+          "font-family": "ui-monospace, SFMono-Regular, Menlo, monospace",
+          "font-size": 9.8,
           "font-weight": "700"
         },
-        t.title
+        st.label
       )
     );
-    svg.appendChild(
-      svgEl(
-        "text",
-        {
-          x: x0 + 24,
-          y: t.y + 29,
-          fill: "#8d97a5",
-          "font-family": "ui-monospace, Menlo, monospace",
-          "font-size": 10
-        },
-        t.meta
-      )
-    );
-    if (i < tiers.length - 1) {
+    if (idx < stages.length - 1) {
       svg.appendChild(
         svgEl("line", {
-          x1: x0 + w / 2,
-          y1: t.y + 36,
-          x2: x0 + w / 2,
-          y2: tiers[i + 1].y,
+          x1: sx + bw,
+          y1: sy + 12,
+          x2: sx + bw + 14,
+          y2: sy + 12,
           stroke: "#8d97a5",
           "stroke-width": 1.2
         })
       );
     }
-  }
-
-  // Conservation ledger box
-  const ly = 298;
-  svg.appendChild(
-    svgEl("rect", {
-      x: x0 + 14,
-      y: ly,
-      width: w - 28,
-      height: 152,
-      fill: "#0b0e13",
-      stroke: pdn.solved ? "#2aa8b0" : "#ff4d4d",
-      "stroke-width": 1
-    })
-  );
+    sx += bw + 14;
+  });
 
   if (pdn.solved && pdn.balance) {
     const b = pdn.balance;
-    const rows = [
-      ["I_pads delivered", `${b.pad_current_ma.toFixed(3)} mA`, "#3ee0e8"],
-      ["I_taps drawn", `${b.tap_current_ma.toFixed(3)} mA`, "#c6cdd6"],
-      ["P_pads supplied", `${b.pad_power_mw.toFixed(3)} mW`, "#3ee0e8"],
-      ["P_taps at V_node", `${b.tap_power_mw.toFixed(3)} mW`, "#c6cdd6"],
-      ["Mesh I²R loss", `${b.branch_loss_mw.toFixed(4)} mW`, "#ffa028"],
-      ["Pkg Thevenin I²R", `${b.thevenin_loss_mw.toFixed(4)} mW`, "#ffa028"]
-    ];
+    const kclText =
+      b.conserves_current && b.balances_power
+        ? "KCL & TELLEGEN CONSERVED"
+        : "CONSERVATION DRIFT";
     svg.appendChild(
       svgEl(
         "text",
         {
-          x: x0 + 24,
-          y: ly + 19,
-          fill: "#3ee0e8",
-          "font-family": "ui-monospace, Menlo, monospace",
+          x: x0 + w - 12,
+          y: y0 + 18,
+          "text-anchor": "end",
+          fill: b.conserves_current && b.balances_power ? "#3ee0e8" : "#ff4d4d",
+          "font-family": "ui-monospace, SFMono-Regular, Menlo, monospace",
           "font-size": 10,
           "font-weight": "700"
         },
-        b.conserves_current && b.balances_power
-          ? "✓ KCL & TELLEGEN POWER CONSERVED"
-          : "! CONSERVATION DRIFT"
+        `${kclText} · ||r||₂ ${fmtSci(pdn.solver.residual_norm_a)} A`
       )
     );
-    rows.forEach(([label, val, col], idx) => {
-      const ry = ly + 39 + idx * 18;
+
+    const metrics = [
+      [`I_pads ${b.pad_current_ma.toFixed(2)} mA`, "#3ee0e8"],
+      [`I_taps ${b.tap_current_ma.toFixed(2)} mA`, "#c6cdd6"],
+      [`P_pads ${b.pad_power_mw.toFixed(2)} mW`, "#3ee0e8"],
+      [`P_taps ${b.tap_power_mw.toFixed(2)} mW`, "#c6cdd6"],
+      [`Mesh I²R ${b.branch_loss_mw.toFixed(3)} mW`, "#ffa028"],
+      [`Pkg I²R ${b.thevenin_loss_mw.toFixed(3)} mW`, "#cc7d1a"]
+    ];
+    metrics.forEach(([txt, col], idx) => {
+      const mx = x0 + 14 + idx * 119;
       svg.appendChild(
         svgEl(
           "text",
           {
-            x: x0 + 24,
-            y: ry,
-            fill: "#8d97a5",
-            "font-family": "ui-monospace, Menlo, monospace",
-            "font-size": 10
-          },
-          label
-        )
-      );
-      svg.appendChild(
-        svgEl(
-          "text",
-          {
-            x: x0 + w - 24,
-            y: ry,
-            "text-anchor": "end",
+            x: mx,
+            y: y0 + 82,
             fill: col,
-            "font-family": "ui-monospace, Menlo, monospace",
+            "font-family": "ui-monospace, SFMono-Regular, Menlo, monospace",
             "font-size": 10,
             "font-weight": "700"
           },
-          val
+          txt
         )
       );
     });
@@ -1990,40 +1904,16 @@ function renderSvgLedgerSidebar(svg, resp) {
       svgEl(
         "text",
         {
-          x: x0 + 24,
-          y: ly + 24,
+          x: x0 + 14,
+          y: y0 + 80,
           fill: "#ff4d4d",
-          "font-family": "ui-monospace, Menlo, monospace",
+          "font-family": "ui-monospace, SFMono-Regular, Menlo, monospace",
           "font-size": 10.5,
           "font-weight": "700"
         },
-        "✕ DC SOLVE REFUSED (UNPOWERED)"
+        "DC SOLVE HALTED (UNPOWERED ISLAND): Click 'Stitch Missing Vias (ECO)' above to connect VIA45 and solve."
       )
     );
-    const lines = [
-      "power_ir::pdn runs BFS reachability",
-      "from supply pads prior to matrix",
-      "assembly so singular conductance",
-      "sub-blocks are caught deterministically.",
-      "",
-      "Click 'Stitch Missing Vias (ECO)'",
-      "above to connect VIA45 and solve."
-    ];
-    lines.forEach((ln, idx) => {
-      svg.appendChild(
-        svgEl(
-          "text",
-          {
-            x: x0 + 24,
-            y: ly + 46 + idx * 15,
-            fill: idx >= 5 ? "#ffa028" : "#c6cdd6",
-            "font-family": "ui-monospace, Menlo, monospace",
-            "font-size": 9.8
-          },
-          ln
-        )
-      );
-    });
   }
 }
 
@@ -2045,27 +1935,27 @@ function updateInspectorText() {
         ? `instances: [${n.instances.join(", ")}]`
         : "no direct gate taps";
     if (n.is_island) {
-      dom.inspectorText.textContent = `NODE ${n.name} (${n.layer}) · UNPOWERED ISLAND #${(n.island_index || 0) + 1} · stranded I_tap = ${fmtNum(n.tap_ma, 3)} mA · ${instInfo}`;
-      dom.inspectorRight.textContent = `pos (${n.x}, ${n.y}) µm`;
+      dom.inspectorText.textContent = `NODE ${n.name} (${n.layer}) · ISLAND #${(n.island_index || 0) + 1} · stranded I_tap = ${fmtNum(n.tap_ma, 3)} mA · ${instInfo}`;
+      dom.inspectorRight.textContent = `(${n.x}, ${n.y}) µm`;
     } else if (pdn.solved) {
       const padTag = n.is_pad
         ? ` · ${n.pad_kind.toUpperCase()} PAD (+${fmtNum(n.pad_amps_ma, 2)} mA)`
         : "";
       dom.inspectorText.textContent = `NODE ${n.name} (${n.layer}) · V = ${fmtNum(n.volts, 5)} V · drop = ${fmtNum(n.drop_mv, 2)} mV (${fmtNum(n.drop_pct, 2)}%) · I_tap = ${fmtNum(n.tap_ma, 3)} mA${padTag} · ${instInfo}`;
-      dom.inspectorRight.textContent = `KCL residual ${fmtSci(n.residual_a)} A`;
+      dom.inspectorRight.textContent = `KCL ${fmtSci(n.residual_a)} A`;
     } else {
       dom.inspectorText.textContent = `NODE ${n.name} (${n.layer}) · reachable from pad · I_tap = ${fmtNum(n.tap_ma, 3)} mA · ${instInfo}`;
-      dom.inspectorRight.textContent = `pos (${n.x}, ${n.y}) µm`;
+      dom.inspectorRight.textContent = `(${n.x}, ${n.y}) µm`;
     }
   } else if (state.selection.kind === "branch") {
     const br = pdn.branches[state.selection.index];
     if (!br) return;
     if (pdn.solved) {
-      const flow = (br.current_ma || 0) >= 0 ? `${br.a} → ${br.b}` : `${br.b} → ${br.a}`;
+      const flow = (br.current_ma || 0) >= 0 ? `${br.a} -> ${br.b}` : `${br.b} -> ${br.a}`;
       dom.inspectorText.textContent = `${br.kind.toUpperCase()} #${br.index} (${br.layer}) · ${flow} · R = ${fmtNum(br.resistance_ohm, 3)} Ω · |I| = ${fmtNum(br.abs_current_ma, 3)} mA · ΔV = ${fmtNum(br.drop_mv, 2)} mV · I²R = ${fmtNum(br.loss_uw, 2)} µW`;
-      dom.inspectorRight.textContent = `conductance ${(1.0 / br.resistance_ohm).toFixed(2)} S`;
+      dom.inspectorRight.textContent = `G = ${(1.0 / br.resistance_ohm).toFixed(2)} S`;
     } else {
-      dom.inspectorText.textContent = `${br.kind.toUpperCase()} #${br.index} (${br.layer}) · ${br.a} ↔ ${br.b} · R = ${fmtNum(br.resistance_ohm, 3)} Ω${br.is_island ? " · ON UNPOWERED ISLAND" : ""}`;
+      dom.inspectorText.textContent = `${br.kind.toUpperCase()} #${br.index} (${br.layer}) · ${br.a} <-> ${br.b} · R = ${fmtNum(br.resistance_ohm, 3)} Ω${br.is_island ? " · ON ISLAND" : ""}`;
       dom.inspectorRight.textContent = "";
     }
   }
@@ -2078,13 +1968,13 @@ function renderTopDropTable(resp) {
   while (tbody.firstChild) tbody.removeChild(tbody.firstChild);
 
   if (!pdn.solved) {
-    dom.dropTableMeta.textContent = "solve halted by unpowered island";
+    dom.dropTableMeta.textContent = "halted by unpowered island";
     const tr = document.createElement("tr");
     const td = document.createElement("td");
     td.colSpan = 7;
     td.style.color = "var(--neon-red)";
     td.textContent =
-      "Unpowered island detected before CG solve — repair missing VIA45 connection to rank node IR drops.";
+      "Unpowered island detected before CG solve: stitch missing VIA45 connection to rank node IR drops.";
     tr.appendChild(td);
     tbody.appendChild(tr);
     return;
@@ -2138,7 +2028,7 @@ function renderTopBranchTable(resp) {
   while (tbody.firstChild) tbody.removeChild(tbody.firstChild);
 
   if (!pdn.solved) {
-    dom.branchTableMeta.textContent = "solve halted by unpowered island";
+    dom.branchTableMeta.textContent = "halted by unpowered island";
     const tr = document.createElement("tr");
     const td = document.createElement("td");
     td.colSpan = 7;
@@ -2160,8 +2050,8 @@ function renderTopBranchTable(resp) {
 
     const cells = [
       { text: String(row.rank) },
-      { text: `${row.from} → ${row.to}` },
-      { text: `${row.layer} (${row.kind})` },
+      { text: `${row.from} -> ${row.to}` },
+      { text: row.layer },
       { text: fmtNum(row.resistance_ohm, 2), cls: "num" },
       { text: fmtNum(row.abs_current_ma, 2), cls: "num val-orange" },
       { text: fmtNum(row.drop_mv, 2), cls: "num" },
@@ -2185,16 +2075,15 @@ function renderTopBranchTable(resp) {
 
 function renderPowerSection(resp) {
   const summary = resp.power.report_summary;
-  dom.powerSchemaBadge.textContent = `schema: ${summary.schema} · library: ${resp.library} (${resp.liberty_info.cell_count} cells)`;
+  dom.powerSchemaBadge.textContent = `${summary.schema} · ${resp.library} (${resp.liberty_info.cell_count} cells)`;
 
-  // Hierarchy rollup cards
   const strip = dom.hierarchyStrip;
   while (strip.firstChild) strip.removeChild(strip.firstChild);
 
   const groups =
     summary.hierarchy && summary.hierarchy.length > 0
       ? summary.hierarchy
-      : [{ path: "(design total)", instance_count: summary.total_count, ...summary.design }];
+      : [{ path: "(design)", instance_count: summary.total_count, ...summary.design }];
 
   for (const g of groups) {
     const totMw = g.total_w * 1e3;
@@ -2235,9 +2124,9 @@ function renderPowerSection(resp) {
     const sub = document.createElement("div");
     sub.className = "hier-sub";
     const s1 = document.createElement("span");
-    s1.textContent = `sw ${fmtNum(swMw, 2)} · int ${fmtNum(intMw, 2)}`;
+    s1.textContent = `sw ${fmtNum(swMw, 1)} · int ${fmtNum(intMw, 1)}`;
     const s2 = document.createElement("span");
-    s2.textContent = `leak ${fmtNum(leakMw, 2)} mW`;
+    s2.textContent = `leak ${fmtNum(leakMw, 1)} mW`;
     sub.appendChild(s1);
     sub.appendChild(s2);
 
@@ -2247,7 +2136,6 @@ function renderPowerSection(resp) {
     strip.appendChild(card);
   }
 
-  // Per-instance table
   const tbody = dom.powerInstancesTbody;
   while (tbody.firstChild) tbody.removeChild(tbody.firstChild);
 
@@ -2266,17 +2154,15 @@ function renderPowerSection(resp) {
     if (isSel) tr.classList.add("row-selected");
 
     const plainCells = [
-      { text: String(inst.rank) },
       { text: inst.instance },
       { text: inst.cell, cls: "val-cyan" },
       { text: inst.pdn_node },
-      { text: inst.driven_net || "--" },
-      { text: fmtNum(inst.driven_load_pf, 2), cls: "num" },
-      { text: fmtNum(inst.leakage_uw, 1), cls: "num" },
-      { text: fmtNum(inst.internal_uw, 1), cls: "num" },
-      { text: fmtNum(inst.switching_uw, 1), cls: "num" },
+      {
+        text: `${fmtNum(inst.leakage_uw, 0)}/${fmtNum(inst.internal_uw, 0)}/${fmtNum(inst.switching_uw, 0)}`,
+        cls: "num"
+      },
       { text: fmtNum(inst.total_mw, 3), cls: "num val-orange" },
-      { text: fmtNum(inst.tap_ma, 3), cls: "num" }
+      { text: fmtNum(inst.tap_ma, 2), cls: "num" }
     ];
     for (const c of plainCells) {
       const td = document.createElement("td");
@@ -2285,7 +2171,6 @@ function renderPowerSection(resp) {
       tr.appendChild(td);
     }
 
-    // Share bar column
     const shareTd = document.createElement("td");
     shareTd.className = "num";
     const wrap = document.createElement("span");
@@ -2323,6 +2208,12 @@ function attachEvents() {
     });
   }
 
+  for (const btn of dom.inspectorTabBtns) {
+    btn.addEventListener("click", () => {
+      setInspectorView(btn.dataset.view);
+    });
+  }
+
   const onVddInput = (rawVal) => {
     const v = parseFloat(rawVal);
     if (!Number.isFinite(v) || v <= 0) return;
@@ -2330,7 +2221,7 @@ function attachEvents() {
     dom.vddSlider.value = String(Math.max(0.65, Math.min(1.20, v)));
     dom.vddNumber.value = v.toFixed(2);
     updateCornerReadout();
-    flushEditorToState();
+    if (state.inspectorView === "source") flushEditorToState();
     requestAnalysis();
   };
 
@@ -2344,7 +2235,7 @@ function attachEvents() {
     dom.toggleSlider.value = String(Math.max(0.05, Math.min(3.0, s)));
     dom.toggleNumber.value = s.toFixed(2);
     updateCornerReadout();
-    flushEditorToState();
+    if (state.inspectorView === "source") flushEditorToState();
     requestAnalysis();
   };
 
@@ -2355,7 +2246,7 @@ function attachEvents() {
     state.boundary = b;
     dom.boundaryClampBtn.classList.toggle("active", b === "clamp");
     dom.boundaryExtrapBtn.classList.toggle("active", b === "extrapolate");
-    flushEditorToState();
+    if (state.inspectorView === "source") flushEditorToState();
     requestAnalysis();
   };
   dom.boundaryClampBtn.addEventListener("click", () => setBoundary("clamp"));
@@ -2421,10 +2312,10 @@ function attachEvents() {
     try {
       await navigator.clipboard.writeText(text);
       const prev = dom.copyReportBtn.textContent;
-      dom.copyReportBtn.textContent = "Copied power-report/1!";
+      dom.copyReportBtn.textContent = "Copied";
       setTimeout(() => {
         dom.copyReportBtn.textContent = prev;
-      }, 1400);
+      }, 1200);
     } catch (_e) {
       // Clipboard blocked in non-secure context; ignore silently.
     }
