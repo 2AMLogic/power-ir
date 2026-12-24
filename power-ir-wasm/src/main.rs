@@ -20,11 +20,11 @@ use std::process::ExitCode;
 use json::{JsonValue, JsonWriter};
 use power_ir::liberty::{Boundary, Library};
 use power_ir::pdn::{
-    BranchKind, Model, NodeId, PadCurrent, SolveError, SolveOptions, MAX_LISTED_ISLANDS,
-    MAX_LISTED_ISLAND_NODES,
+    BranchKind, Currents, DcSolution, Island, Model, NodeId, PadCurrent, SolveError, SolveOptions,
+    MAX_LISTED_ISLANDS, MAX_LISTED_ISLAND_NODES,
 };
 use power_ir::power::{
-    analyze, current_taps, Activity, Connection, Instance, Net, Netlist, PinRole, Summary,
+    analyze, current_taps, Activity, Connection, Instance, Net, Netlist, PinRole, Report, Summary,
     TapMapping,
 };
 
@@ -598,7 +598,6 @@ pub fn run_workbench_json(raw_input: &str) -> Result<String, String> {
         analyze(&library, &netlist, req.boundary).map_err(|diag| format!("[power] {diag}"))?;
     let power_summary =
         Summary::new(&power_report, req.top_k).map_err(|err| format!("[power] {err}"))?;
-    let canonical_power_json = power_summary.to_string();
 
     // Compute total driven net load (wire + receiver pin capacitances) per net for UI inspection.
     let mut net_load_f: HashMap<&str, f64> = req
@@ -741,25 +740,37 @@ pub fn run_workbench_json(raw_input: &str) -> Result<String, String> {
     }
 
     // 6. Solve DC resistive PDN via power_ir::pdn::Model::solve.
-    let solve_options = SolveOptions::default();
-    let solve_outcome = pdn_model.solve(&solve_options);
-
     let reference_v = pad_volts_applied
         .iter()
         .copied()
         .fold(0.0_f64, f64::max)
         .max(supply_v);
 
-    // Prepare instance ranking enriched with cell, PDN node, load, and tap current.
-    let mut ranked_instances: Vec<_> = power_report.instances.iter().collect();
-    ranked_instances.sort_by(|a, b| {
-        b.power
-            .total_w()
-            .partial_cmp(&a.power.total_w())
-            .unwrap_or(Ordering::Equal)
-            .then_with(|| a.instance.cmp(&b.instance))
-    });
-    let design_total_w = power_summary.design.total_w;
+    let (solved, unpowered) = match pdn_model.solve(&SolveOptions::default()) {
+        Ok(solution) => {
+            let solved = SolvedPdn::new(
+                &pdn_model,
+                solution,
+                &pad_node_indices,
+                &req.pdn.nodes,
+                reference_v,
+            )?;
+            (Some(solved), None)
+        }
+        Err(err @ SolveError::Unpowered { .. }) => {
+            let message = err.to_string();
+            let SolveError::Unpowered { islands } = err else {
+                unreachable!("the arm above matched `Unpowered`")
+            };
+            (
+                None,
+                Some(UnpoweredIslands::new(message, islands, &tap_amps_by_node)),
+            )
+        }
+        Err(other_err) => return Err(format!("[pdn] {other_err}")),
+    };
+    let solved = solved.as_ref();
+    let island_of = |idx: usize| unpowered.as_ref().and_then(|d| d.island_of_node[idx]);
 
     let mut j = JsonWriter::new();
     j.begin_obj();
@@ -767,116 +778,72 @@ pub fn run_workbench_json(raw_input: &str) -> Result<String, String> {
     j.field_str("design", &req.design);
     j.field_str("library", &library.name);
 
-    match solve_outcome {
-        Ok(solution) => {
-            let currents = pdn_model
-                .currents(&solution)
-                .map_err(|err| format!("[pdn] failed to recover currents: {err}"))?;
+    let status = match solved {
+        Some(s) if s.worst_drop_mv > req.ir_drop_limit_mv => "HOTSPOT",
+        Some(s) if s.worst_drop_mv > req.ir_drop_warn_mv => "WARN",
+        Some(_) => "CLEAN",
+        None => "UNPOWERED_ISLAND",
+    };
+    j.field_str("status", status);
 
-            let mut node_volts = vec![0.0_f64; req.pdn.nodes.len()];
-            for (nid, v) in solution.voltages() {
-                node_volts[nid.index()] = v;
-            }
+    write_common_sections(
+        &mut j,
+        &req,
+        supply_v,
+        &library,
+        &power_report,
+        &power_summary,
+        &inst_meta_by_name,
+    );
 
-            let mut node_drops_mv = Vec::with_capacity(req.pdn.nodes.len());
-            let mut min_voltage_v = f64::INFINITY;
-            let mut worst_drop_mv = 0.0_f64;
-            let mut worst_node_idx: Option<usize> = None;
+    j.key("pdn");
+    j.begin_obj();
+    j.field_bool("solved", solved.is_some());
+    j.field_usize("node_count", req.pdn.nodes.len());
+    j.field_usize("branch_count", req.pdn.branches.len());
+    j.field_usize("segment_count", segment_count);
+    j.field_usize("via_count", via_count);
+    j.field_usize("pad_count", req.pdn.pads.len());
+    j.field_usize("tap_count", pdn_model.current_taps().len());
+    j.field_f64("reference_v", reference_v);
+    j.field_opt_f64("min_voltage_v", solved.map(|s| s.min_voltage_v));
+    j.field_opt_f64("worst_drop_mv", solved.map(|s| s.worst_drop_mv));
+    j.field_opt_f64(
+        "worst_drop_pct",
+        solved.map(|s| drop_pct(s.worst_drop_mv, reference_v)),
+    );
+    j.field_opt_str(
+        "worst_node",
+        solved
+            .and_then(|s| s.worst_node_idx)
+            .map(|i| req.pdn.nodes[i].name.as_str()),
+    );
+    j.field_f64(
+        "max_branch_current_ma",
+        solved.map_or(0.0, |s| s.max_branch_current_ma),
+    );
+    j.field_opt_usize(
+        "hottest_branch_index",
+        solved.and_then(|s| s.hottest_branch_idx),
+    );
 
-            for (idx, &v) in node_volts.iter().enumerate() {
-                min_voltage_v = min_voltage_v.min(v);
-                let drop_mv = ((reference_v - v) * 1e3).max(0.0);
-                node_drops_mv.push(drop_mv);
-                if worst_node_idx.is_none() || drop_mv > worst_drop_mv {
-                    worst_drop_mv = drop_mv;
-                    worst_node_idx = Some(idx);
-                }
-            }
-            if !min_voltage_v.is_finite() {
-                min_voltage_v = reference_v;
-            }
-            let worst_drop_pct = if reference_v > 0.0 {
-                (worst_drop_mv * 1e-3 / reference_v) * 100.0
-            } else {
-                0.0
-            };
-
-            let status = if worst_drop_mv > req.ir_drop_limit_mv {
-                "HOTSPOT"
-            } else if worst_drop_mv > req.ir_drop_warn_mv {
-                "WARN"
-            } else {
-                "CLEAN"
-            };
-            j.field_str("status", status);
-
-            write_common_sections(
-                &mut j,
-                &req,
-                supply_v,
-                &library,
-                &canonical_power_json,
-                &ranked_instances,
-                &inst_meta_by_name,
-                design_total_w,
-            );
-
-            // Aggregate delivered current per node from pads.
-            let mut node_pad_amps = vec![0.0_f64; req.pdn.nodes.len()];
-            let mut ideal_seen_on_node = vec![false; req.pdn.nodes.len()];
-            for (p_idx, pad_curr) in currents.pads.iter().enumerate() {
-                let n_idx = pad_node_indices[p_idx];
-                match *pad_curr {
-                    PadCurrent::Own { amps } => node_pad_amps[n_idx] += amps,
-                    PadCurrent::Shared { amps, .. } => {
-                        if !ideal_seen_on_node[n_idx] {
-                            node_pad_amps[n_idx] += amps;
-                            ideal_seen_on_node[n_idx] = true;
-                        }
-                    }
-                }
-            }
-
-            let mut max_branch_current_ma = 0.0_f64;
-            let mut hottest_branch_idx: Option<usize> = None;
-            for (b_idx, &amps) in currents.branches.iter().enumerate() {
-                let abs_ma = amps.abs() * 1e3;
-                if hottest_branch_idx.is_none() || abs_ma > max_branch_current_ma {
-                    max_branch_current_ma = abs_ma;
-                    hottest_branch_idx = Some(b_idx);
-                }
-            }
-
-            j.key("pdn");
+    j.key("solver");
+    match solved {
+        Some(s) => {
             j.begin_obj();
-            j.field_bool("solved", true);
-            j.field_usize("node_count", req.pdn.nodes.len());
-            j.field_usize("branch_count", req.pdn.branches.len());
-            j.field_usize("segment_count", segment_count);
-            j.field_usize("via_count", via_count);
-            j.field_usize("pad_count", req.pdn.pads.len());
-            j.field_usize("tap_count", pdn_model.current_taps().len());
-            j.field_f64("reference_v", reference_v);
-            j.field_opt_f64("min_voltage_v", Some(min_voltage_v));
-            j.field_opt_f64("worst_drop_mv", Some(worst_drop_mv));
-            j.field_opt_f64("worst_drop_pct", Some(worst_drop_pct));
-            j.field_opt_str(
-                "worst_node",
-                worst_node_idx.map(|i| req.pdn.nodes[i].name.as_str()),
-            );
-            j.field_f64("max_branch_current_ma", max_branch_current_ma);
-            j.field_opt_usize("hottest_branch_index", hottest_branch_idx);
-
-            j.key("solver");
-            j.begin_obj();
-            j.field_usize("iterations", solution.iterations());
-            j.field_f64("residual_norm_a", solution.residual_norm());
-            j.field_f64("rhs_norm_a", solution.rhs_norm());
-            j.field_f64("tolerance", solution.tolerance());
+            j.field_usize("iterations", s.solution.iterations());
+            j.field_f64("residual_norm_a", s.solution.residual_norm());
+            j.field_f64("rhs_norm_a", s.solution.rhs_norm());
+            j.field_f64("tolerance", s.solution.tolerance());
             j.end_obj();
+        }
+        None => j.null_val(),
+    }
 
-            let bal = currents.balance;
-            j.key("balance");
+    j.key("balance");
+    match solved {
+        Some(s) => {
+            let bal = s.currents.balance;
             j.begin_obj();
             j.field_f64("pad_current_ma", bal.pad_current * 1e3);
             j.field_f64("tap_current_ma", bal.tap_current * 1e3);
@@ -889,361 +856,381 @@ pub fn run_workbench_json(raw_input: &str) -> Result<String, String> {
             j.field_f64("power_tolerance_w", bal.power_tolerance);
             j.field_bool("balances_power", bal.balances_power());
             j.end_obj();
-
-            j.field_raw_json("island_diagnostic", "null");
-
-            // Mesh nodes (bounded).
-            let nodes_truncated = req.pdn.nodes.len() > MAX_MESH_NODES;
-            j.field_bool("nodes_truncated", nodes_truncated);
-            j.key("nodes");
-            j.begin_arr();
-            for (idx, n_spec) in req.pdn.nodes.iter().take(MAX_MESH_NODES).enumerate() {
-                let v = node_volts[idx];
-                let drop_mv = node_drops_mv[idx];
-                let drop_pct = if reference_v > 0.0 {
-                    (drop_mv * 1e-3 / reference_v) * 100.0
-                } else {
-                    0.0
-                };
-                j.begin_obj();
-                j.field_usize("index", idx);
-                j.field_str("name", &n_spec.name);
-                j.field_str("layer", &n_spec.layer);
-                j.field_f64("x", n_spec.x);
-                j.field_f64("y", n_spec.y);
-                j.field_opt_f64("volts", Some(v));
-                j.field_opt_f64("drop_mv", Some(drop_mv));
-                j.field_opt_f64("drop_pct", Some(drop_pct));
-                j.field_f64("tap_ma", tap_amps_by_node[idx] * 1e3);
-                j.field_opt_f64("residual_a", Some(currents.node_residuals[idx]));
-                j.field_bool("is_pad", node_pad_meta[idx].is_some());
-                j.field_opt_str("pad_kind", node_pad_meta[idx].map(|(k, _)| k));
-                j.field_opt_f64(
-                    "pad_amps_ma",
-                    node_pad_meta[idx].map(|_| node_pad_amps[idx] * 1e3),
-                );
-                j.field_bool("is_island", false);
-                j.field_opt_usize("island_index", None);
-                write_node_instances(&mut j, &instances_on_node[idx]);
-                j.end_obj();
-            }
-            j.end_arr();
-
-            // Mesh branches (bounded).
-            let branches_truncated = req.pdn.branches.len() > MAX_MESH_BRANCHES;
-            j.field_bool("branches_truncated", branches_truncated);
-            j.key("branches");
-            j.begin_arr();
-            for (idx, br_spec) in req.pdn.branches.iter().take(MAX_MESH_BRANCHES).enumerate() {
-                let (a_idx, b_idx) = branch_endpoints[idx];
-                let amps = currents.branches[idx];
-                let drop_v = node_volts[a_idx] - node_volts[b_idx];
-                let loss_uw = (amps * drop_v).abs() * 1e6;
-                j.begin_obj();
-                j.field_usize("index", idx);
-                j.field_str("a", &br_spec.a);
-                j.field_str("b", &br_spec.b);
-                j.field_usize("a_index", a_idx);
-                j.field_usize("b_index", b_idx);
-                j.field_str("kind", branch_kind_str(br_spec.kind));
-                j.field_str("layer", &br_spec.layer);
-                j.field_f64("resistance_ohm", br_spec.resistance_ohm);
-                j.field_opt_f64("current_ma", Some(amps * 1e3));
-                j.field_opt_f64("abs_current_ma", Some(amps.abs() * 1e3));
-                j.field_opt_f64("drop_mv", Some(drop_v.abs() * 1e3));
-                j.field_opt_f64("loss_uw", Some(loss_uw));
-                j.field_bool("is_island", false);
-                j.end_obj();
-            }
-            j.end_arr();
-
-            // Pads.
-            j.key("pads");
-            j.begin_arr();
-            for (idx, pad_spec) in req.pdn.pads.iter().enumerate() {
-                let pad_curr = currents.pads[idx];
-                let shared_pads = match pad_curr {
-                    PadCurrent::Own { .. } => 1,
-                    PadCurrent::Shared { pads, .. } => pads,
-                };
-                let (kind_name, res_opt) = match pad_spec.kind {
-                    PdnPadKind::Ideal => ("ideal", None),
-                    PdnPadKind::Thevenin { resistance_ohm } => ("thevenin", Some(resistance_ohm)),
-                };
-                j.begin_obj();
-                j.field_usize("index", idx);
-                j.field_str("node", &pad_spec.node);
-                j.field_usize("node_index", pad_node_indices[idx]);
-                j.field_str("kind", kind_name);
-                j.field_f64("volts", pad_volts_applied[idx]);
-                j.field_opt_f64("resistance_ohm", res_opt);
-                j.field_opt_f64("current_ma", Some(pad_curr.amps() * 1e3));
-                j.field_usize("shared_pads", shared_pads);
-                j.field_str("label", &pad_spec.label);
-                j.end_obj();
-            }
-            j.end_arr();
-
-            // Bounded top-K worst IR-drop nodes.
-            let mut drop_order: Vec<usize> = (0..req.pdn.nodes.len()).collect();
-            drop_order.sort_by(|&a, &b| {
-                node_drops_mv[b]
-                    .partial_cmp(&node_drops_mv[a])
-                    .unwrap_or(Ordering::Equal)
-                    .then_with(|| req.pdn.nodes[a].name.cmp(&req.pdn.nodes[b].name))
-            });
-            j.field_bool("top_drop_truncated", drop_order.len() > req.top_k);
-            j.key("top_drop_nodes");
-            j.begin_arr();
-            for (rank, &idx) in drop_order.iter().take(req.top_k).enumerate() {
-                let drop_mv = node_drops_mv[idx];
-                let drop_pct = if reference_v > 0.0 {
-                    (drop_mv * 1e-3 / reference_v) * 100.0
-                } else {
-                    0.0
-                };
-                j.begin_obj();
-                j.field_usize("rank", rank + 1);
-                j.field_usize("node_index", idx);
-                j.field_str("node", &req.pdn.nodes[idx].name);
-                j.field_str("layer", &req.pdn.nodes[idx].layer);
-                j.field_f64("volts", node_volts[idx]);
-                j.field_f64("drop_mv", drop_mv);
-                j.field_f64("drop_pct", drop_pct);
-                j.field_f64("tap_ma", tap_amps_by_node[idx] * 1e3);
-                j.end_obj();
-            }
-            j.end_arr();
-
-            // Bounded top-K highest-current branches.
-            let mut branch_order: Vec<usize> = (0..req.pdn.branches.len()).collect();
-            branch_order.sort_by(|&a, &b| {
-                currents.branches[b]
-                    .abs()
-                    .partial_cmp(&currents.branches[a].abs())
-                    .unwrap_or(Ordering::Equal)
-                    .then_with(|| a.cmp(&b))
-            });
-            j.field_bool("top_branches_truncated", branch_order.len() > req.top_k);
-            j.key("top_branches");
-            j.begin_arr();
-            for (rank, &idx) in branch_order.iter().take(req.top_k).enumerate() {
-                let br_spec = &req.pdn.branches[idx];
-                let (a_idx, b_idx) = branch_endpoints[idx];
-                let amps = currents.branches[idx];
-                let (from_name, to_name) = if amps >= 0.0 {
-                    (br_spec.a.as_str(), br_spec.b.as_str())
-                } else {
-                    (br_spec.b.as_str(), br_spec.a.as_str())
-                };
-                let drop_v = (node_volts[a_idx] - node_volts[b_idx]).abs();
-                j.begin_obj();
-                j.field_usize("rank", rank + 1);
-                j.field_usize("branch_index", idx);
-                j.field_str("from", from_name);
-                j.field_str("to", to_name);
-                j.field_str("kind", branch_kind_str(br_spec.kind));
-                j.field_str("layer", &br_spec.layer);
-                j.field_f64("resistance_ohm", br_spec.resistance_ohm);
-                j.field_f64("abs_current_ma", amps.abs() * 1e3);
-                j.field_f64("drop_mv", drop_v * 1e3);
-                j.field_f64("loss_uw", amps.abs() * drop_v * 1e6);
-                j.end_obj();
-            }
-            j.end_arr();
-
-            j.end_obj(); // end pdn
         }
-        Err(SolveError::Unpowered { islands }) => {
-            let message = SolveError::Unpowered {
-                islands: islands.clone(),
-            }
-            .to_string();
+        None => j.null_val(),
+    }
 
-            let mut island_of_node: Vec<Option<usize>> = vec![None; req.pdn.nodes.len()];
-            let mut total_unpowered_nodes = 0usize;
-            let mut unserved_tap_a = 0.0_f64;
-            for (isl_idx, isl) in islands.iter().enumerate() {
-                total_unpowered_nodes += isl.nodes.len();
-                for label in &isl.nodes {
-                    let n_idx = label.id.index();
-                    island_of_node[n_idx] = Some(isl_idx);
-                    unserved_tap_a += tap_amps_by_node[n_idx];
-                }
-            }
+    j.key("island_diagnostic");
+    match &unpowered {
+        Some(d) => write_island_diagnostic(&mut j, d, &tap_amps_by_node),
+        None => j.null_val(),
+    }
 
-            j.field_str("status", "UNPOWERED_ISLAND");
-            write_common_sections(
-                &mut j,
-                &req,
-                supply_v,
-                &library,
-                &canonical_power_json,
-                &ranked_instances,
-                &inst_meta_by_name,
-                design_total_w,
-            );
+    // Mesh nodes (bounded).
+    j.field_bool("nodes_truncated", req.pdn.nodes.len() > MAX_MESH_NODES);
+    j.key("nodes");
+    j.begin_arr();
+    for (idx, n_spec) in req.pdn.nodes.iter().take(MAX_MESH_NODES).enumerate() {
+        let volts = solved.map(|s| s.node_volts[idx]);
+        let drop_mv = solved.map(|s| s.node_drops_mv[idx]);
+        let island = island_of(idx);
+        j.begin_obj();
+        j.field_usize("index", idx);
+        j.field_str("name", &n_spec.name);
+        j.field_str("layer", &n_spec.layer);
+        j.field_f64("x", n_spec.x);
+        j.field_f64("y", n_spec.y);
+        j.field_opt_f64("volts", volts);
+        j.field_opt_f64("drop_mv", drop_mv);
+        j.field_opt_f64("drop_pct", drop_mv.map(|d| drop_pct(d, reference_v)));
+        j.field_f64("tap_ma", tap_amps_by_node[idx] * 1e3);
+        j.field_opt_f64("residual_a", solved.map(|s| s.currents.node_residuals[idx]));
+        j.field_bool("is_pad", node_pad_meta[idx].is_some());
+        j.field_opt_str("pad_kind", node_pad_meta[idx].map(|(k, _)| k));
+        j.field_opt_f64(
+            "pad_amps_ma",
+            node_pad_meta[idx]
+                .and(solved)
+                .map(|s| s.node_pad_amps[idx] * 1e3),
+        );
+        j.field_bool("is_island", island.is_some());
+        j.field_opt_usize("island_index", island);
+        write_node_instances(&mut j, &instances_on_node[idx]);
+        j.end_obj();
+    }
+    j.end_arr();
 
-            j.key("pdn");
+    // Mesh branches (bounded).
+    j.field_bool(
+        "branches_truncated",
+        req.pdn.branches.len() > MAX_MESH_BRANCHES,
+    );
+    j.key("branches");
+    j.begin_arr();
+    for (idx, br_spec) in req.pdn.branches.iter().take(MAX_MESH_BRANCHES).enumerate() {
+        let (a_idx, b_idx) = branch_endpoints[idx];
+        let flow = solved.map(|s| {
+            (
+                s.currents.branches[idx],
+                s.node_volts[a_idx] - s.node_volts[b_idx],
+            )
+        });
+        j.begin_obj();
+        j.field_usize("index", idx);
+        j.field_str("a", &br_spec.a);
+        j.field_str("b", &br_spec.b);
+        j.field_usize("a_index", a_idx);
+        j.field_usize("b_index", b_idx);
+        j.field_str("kind", branch_kind_str(br_spec.kind));
+        j.field_str("layer", &br_spec.layer);
+        j.field_f64("resistance_ohm", br_spec.resistance_ohm);
+        j.field_opt_f64("current_ma", flow.map(|(amps, _)| amps * 1e3));
+        j.field_opt_f64("abs_current_ma", flow.map(|(amps, _)| amps.abs() * 1e3));
+        j.field_opt_f64("drop_mv", flow.map(|(_, drop_v)| drop_v.abs() * 1e3));
+        j.field_opt_f64(
+            "loss_uw",
+            flow.map(|(amps, drop_v)| (amps * drop_v).abs() * 1e6),
+        );
+        j.field_bool(
+            "is_island",
+            island_of(a_idx).is_some() || island_of(b_idx).is_some(),
+        );
+        j.end_obj();
+    }
+    j.end_arr();
+
+    // Pads.
+    j.key("pads");
+    j.begin_arr();
+    for (idx, pad_spec) in req.pdn.pads.iter().enumerate() {
+        let pad_curr = solved.map(|s| s.currents.pads[idx]);
+        let shared_pads = match pad_curr {
+            Some(PadCurrent::Shared { pads, .. }) => pads,
+            Some(PadCurrent::Own { .. }) | None => 1,
+        };
+        let (kind_name, res_opt) = match pad_spec.kind {
+            PdnPadKind::Ideal => ("ideal", None),
+            PdnPadKind::Thevenin { resistance_ohm } => ("thevenin", Some(resistance_ohm)),
+        };
+        j.begin_obj();
+        j.field_usize("index", idx);
+        j.field_str("node", &pad_spec.node);
+        j.field_usize("node_index", pad_node_indices[idx]);
+        j.field_str("kind", kind_name);
+        j.field_f64("volts", pad_volts_applied[idx]);
+        j.field_opt_f64("resistance_ohm", res_opt);
+        j.field_opt_f64("current_ma", pad_curr.map(|c| c.amps() * 1e3));
+        j.field_usize("shared_pads", shared_pads);
+        j.field_str("label", &pad_spec.label);
+        j.end_obj();
+    }
+    j.end_arr();
+
+    // Bounded top-K worst IR-drop nodes.
+    j.field_bool(
+        "top_drop_truncated",
+        solved.is_some_and(|s| s.drop_order.len() > req.top_k),
+    );
+    j.key("top_drop_nodes");
+    j.begin_arr();
+    if let Some(s) = solved {
+        for (rank, &idx) in s.drop_order.iter().take(req.top_k).enumerate() {
+            let drop_mv = s.node_drops_mv[idx];
             j.begin_obj();
-            j.field_bool("solved", false);
-            j.field_usize("node_count", req.pdn.nodes.len());
-            j.field_usize("branch_count", req.pdn.branches.len());
-            j.field_usize("segment_count", segment_count);
-            j.field_usize("via_count", via_count);
-            j.field_usize("pad_count", req.pdn.pads.len());
-            j.field_usize("tap_count", pdn_model.current_taps().len());
-            j.field_f64("reference_v", reference_v);
-            j.field_opt_f64("min_voltage_v", None);
-            j.field_opt_f64("worst_drop_mv", None);
-            j.field_opt_f64("worst_drop_pct", None);
-            j.field_opt_str("worst_node", None);
-            j.field_f64("max_branch_current_ma", 0.0);
-            j.field_opt_usize("hottest_branch_index", None);
-            j.field_raw_json("solver", "null");
-            j.field_raw_json("balance", "null");
-
-            j.key("island_diagnostic");
-            j.begin_obj();
-            j.field_str("message", &message);
-            j.field_usize("total_islands", islands.len());
-            j.field_usize("total_unpowered_nodes", total_unpowered_nodes);
-            j.field_f64("unserved_tap_ma", unserved_tap_a * 1e3);
-            j.field_usize(
-                "omitted_islands",
-                islands.len().saturating_sub(MAX_LISTED_ISLANDS),
-            );
-            j.key("islands");
-            j.begin_arr();
-            for (isl_idx, isl) in islands.iter().take(MAX_LISTED_ISLANDS).enumerate() {
-                let isl_tap_ma: f64 = isl
-                    .nodes
-                    .iter()
-                    .map(|l| tap_amps_by_node[l.id.index()] * 1e3)
-                    .sum();
-                j.begin_obj();
-                j.field_usize("index", isl_idx);
-                j.field_usize("node_count", isl.nodes.len());
-                j.field_f64("tap_ma", isl_tap_ma);
-                j.field_usize(
-                    "omitted_nodes",
-                    isl.nodes.len().saturating_sub(MAX_LISTED_ISLAND_NODES),
-                );
-                j.key("nodes");
-                j.begin_arr();
-                for label in isl.nodes.iter().take(MAX_LISTED_ISLAND_NODES) {
-                    j.str_val(&label.name);
-                }
-                j.end_arr();
-                j.end_obj();
-            }
-            j.end_arr();
+            j.field_usize("rank", rank + 1);
+            j.field_usize("node_index", idx);
+            j.field_str("node", &req.pdn.nodes[idx].name);
+            j.field_str("layer", &req.pdn.nodes[idx].layer);
+            j.field_f64("volts", s.node_volts[idx]);
+            j.field_f64("drop_mv", drop_mv);
+            j.field_f64("drop_pct", drop_pct(drop_mv, reference_v));
+            j.field_f64("tap_ma", tap_amps_by_node[idx] * 1e3);
             j.end_obj();
-
-            let nodes_truncated = req.pdn.nodes.len() > MAX_MESH_NODES;
-            j.field_bool("nodes_truncated", nodes_truncated);
-            j.key("nodes");
-            j.begin_arr();
-            for (idx, n_spec) in req.pdn.nodes.iter().take(MAX_MESH_NODES).enumerate() {
-                let isl = island_of_node[idx];
-                j.begin_obj();
-                j.field_usize("index", idx);
-                j.field_str("name", &n_spec.name);
-                j.field_str("layer", &n_spec.layer);
-                j.field_f64("x", n_spec.x);
-                j.field_f64("y", n_spec.y);
-                j.field_opt_f64("volts", None);
-                j.field_opt_f64("drop_mv", None);
-                j.field_opt_f64("drop_pct", None);
-                j.field_f64("tap_ma", tap_amps_by_node[idx] * 1e3);
-                j.field_opt_f64("residual_a", None);
-                j.field_bool("is_pad", node_pad_meta[idx].is_some());
-                j.field_opt_str("pad_kind", node_pad_meta[idx].map(|(k, _)| k));
-                j.field_opt_f64("pad_amps_ma", None);
-                j.field_bool("is_island", isl.is_some());
-                j.field_opt_usize("island_index", isl);
-                write_node_instances(&mut j, &instances_on_node[idx]);
-                j.end_obj();
-            }
-            j.end_arr();
-
-            let branches_truncated = req.pdn.branches.len() > MAX_MESH_BRANCHES;
-            j.field_bool("branches_truncated", branches_truncated);
-            j.key("branches");
-            j.begin_arr();
-            for (idx, br_spec) in req.pdn.branches.iter().take(MAX_MESH_BRANCHES).enumerate() {
-                let (a_idx, b_idx) = branch_endpoints[idx];
-                let is_island = island_of_node[a_idx].is_some() || island_of_node[b_idx].is_some();
-                j.begin_obj();
-                j.field_usize("index", idx);
-                j.field_str("a", &br_spec.a);
-                j.field_str("b", &br_spec.b);
-                j.field_usize("a_index", a_idx);
-                j.field_usize("b_index", b_idx);
-                j.field_str("kind", branch_kind_str(br_spec.kind));
-                j.field_str("layer", &br_spec.layer);
-                j.field_f64("resistance_ohm", br_spec.resistance_ohm);
-                j.field_opt_f64("current_ma", None);
-                j.field_opt_f64("abs_current_ma", None);
-                j.field_opt_f64("drop_mv", None);
-                j.field_opt_f64("loss_uw", None);
-                j.field_bool("is_island", is_island);
-                j.end_obj();
-            }
-            j.end_arr();
-
-            j.key("pads");
-            j.begin_arr();
-            for (idx, pad_spec) in req.pdn.pads.iter().enumerate() {
-                let (kind_name, res_opt) = match pad_spec.kind {
-                    PdnPadKind::Ideal => ("ideal", None),
-                    PdnPadKind::Thevenin { resistance_ohm } => ("thevenin", Some(resistance_ohm)),
-                };
-                j.begin_obj();
-                j.field_usize("index", idx);
-                j.field_str("node", &pad_spec.node);
-                j.field_usize("node_index", pad_node_indices[idx]);
-                j.field_str("kind", kind_name);
-                j.field_f64("volts", pad_volts_applied[idx]);
-                j.field_opt_f64("resistance_ohm", res_opt);
-                j.field_opt_f64("current_ma", None);
-                j.field_usize("shared_pads", 1);
-                j.field_str("label", &pad_spec.label);
-                j.end_obj();
-            }
-            j.end_arr();
-
-            j.field_bool("top_drop_truncated", false);
-            j.key("top_drop_nodes");
-            j.begin_arr();
-            j.end_arr();
-
-            j.field_bool("top_branches_truncated", false);
-            j.key("top_branches");
-            j.begin_arr();
-            j.end_arr();
-
-            j.end_obj(); // end pdn
-        }
-        Err(other_err) => {
-            return Err(format!("[pdn] {other_err}"));
         }
     }
+    j.end_arr();
+
+    // Bounded top-K highest-current branches.
+    j.field_bool(
+        "top_branches_truncated",
+        solved.is_some_and(|s| s.branch_order.len() > req.top_k),
+    );
+    j.key("top_branches");
+    j.begin_arr();
+    if let Some(s) = solved {
+        for (rank, &idx) in s.branch_order.iter().take(req.top_k).enumerate() {
+            let br_spec = &req.pdn.branches[idx];
+            let (a_idx, b_idx) = branch_endpoints[idx];
+            let amps = s.currents.branches[idx];
+            let (from_name, to_name) = if amps >= 0.0 {
+                (br_spec.a.as_str(), br_spec.b.as_str())
+            } else {
+                (br_spec.b.as_str(), br_spec.a.as_str())
+            };
+            let drop_v = (s.node_volts[a_idx] - s.node_volts[b_idx]).abs();
+            j.begin_obj();
+            j.field_usize("rank", rank + 1);
+            j.field_usize("branch_index", idx);
+            j.field_str("from", from_name);
+            j.field_str("to", to_name);
+            j.field_str("kind", branch_kind_str(br_spec.kind));
+            j.field_str("layer", &br_spec.layer);
+            j.field_f64("resistance_ohm", br_spec.resistance_ohm);
+            j.field_f64("abs_current_ma", amps.abs() * 1e3);
+            j.field_f64("drop_mv", drop_v * 1e3);
+            j.field_f64("loss_uw", amps.abs() * drop_v * 1e6);
+            j.end_obj();
+        }
+    }
+    j.end_arr();
+
+    j.end_obj(); // end pdn
 
     j.end_obj();
     Ok(j.finish())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Debug)]
+struct SolvedPdn {
+    solution: DcSolution,
+    node_volts: Vec<f64>,
+    node_drops_mv: Vec<f64>,
+    currents: Currents,
+    node_pad_amps: Vec<f64>,
+    min_voltage_v: f64,
+    worst_drop_mv: f64,
+    worst_node_idx: Option<usize>,
+    max_branch_current_ma: f64,
+    hottest_branch_idx: Option<usize>,
+    drop_order: Vec<usize>,
+    branch_order: Vec<usize>,
+}
+
+impl SolvedPdn {
+    fn new(
+        model: &Model,
+        solution: DcSolution,
+        pad_node_indices: &[usize],
+        nodes: &[PdnNodeSpec],
+        reference_v: f64,
+    ) -> Result<Self, String> {
+        let currents = model
+            .currents(&solution)
+            .map_err(|err| format!("[pdn] failed to recover currents: {err}"))?;
+
+        let mut node_volts = vec![0.0_f64; nodes.len()];
+        for (nid, v) in solution.voltages() {
+            node_volts[nid.index()] = v;
+        }
+
+        let mut node_drops_mv = Vec::with_capacity(nodes.len());
+        let mut min_voltage_v = f64::INFINITY;
+        let mut worst_drop_mv = 0.0_f64;
+        let mut worst_node_idx: Option<usize> = None;
+        for (idx, &v) in node_volts.iter().enumerate() {
+            min_voltage_v = min_voltage_v.min(v);
+            let drop_mv = ((reference_v - v) * 1e3).max(0.0);
+            node_drops_mv.push(drop_mv);
+            if worst_node_idx.is_none() || drop_mv > worst_drop_mv {
+                worst_drop_mv = drop_mv;
+                worst_node_idx = Some(idx);
+            }
+        }
+        if !min_voltage_v.is_finite() {
+            min_voltage_v = reference_v;
+        }
+
+        // Aggregate delivered current per node from pads.
+        let mut node_pad_amps = vec![0.0_f64; nodes.len()];
+        let mut ideal_seen_on_node = vec![false; nodes.len()];
+        for (p_idx, pad_curr) in currents.pads.iter().enumerate() {
+            let n_idx = pad_node_indices[p_idx];
+            match *pad_curr {
+                PadCurrent::Own { amps } => node_pad_amps[n_idx] += amps,
+                PadCurrent::Shared { amps, .. } => {
+                    if !ideal_seen_on_node[n_idx] {
+                        node_pad_amps[n_idx] += amps;
+                        ideal_seen_on_node[n_idx] = true;
+                    }
+                }
+            }
+        }
+
+        let mut max_branch_current_ma = 0.0_f64;
+        let mut hottest_branch_idx: Option<usize> = None;
+        for (b_idx, &amps) in currents.branches.iter().enumerate() {
+            let abs_ma = amps.abs() * 1e3;
+            if hottest_branch_idx.is_none() || abs_ma > max_branch_current_ma {
+                max_branch_current_ma = abs_ma;
+                hottest_branch_idx = Some(b_idx);
+            }
+        }
+
+        let mut drop_order: Vec<usize> = (0..nodes.len()).collect();
+        drop_order.sort_by(|&a, &b| {
+            node_drops_mv[b]
+                .partial_cmp(&node_drops_mv[a])
+                .unwrap_or(Ordering::Equal)
+                .then_with(|| nodes[a].name.cmp(&nodes[b].name))
+        });
+
+        let mut branch_order: Vec<usize> = (0..currents.branches.len()).collect();
+        branch_order.sort_by(|&a, &b| {
+            currents.branches[b]
+                .abs()
+                .partial_cmp(&currents.branches[a].abs())
+                .unwrap_or(Ordering::Equal)
+                .then_with(|| a.cmp(&b))
+        });
+
+        Ok(Self {
+            solution,
+            node_volts,
+            node_drops_mv,
+            currents,
+            node_pad_amps,
+            min_voltage_v,
+            worst_drop_mv,
+            worst_node_idx,
+            max_branch_current_ma,
+            hottest_branch_idx,
+            drop_order,
+            branch_order,
+        })
+    }
+}
+
+#[derive(Debug)]
+struct UnpoweredIslands {
+    message: String,
+    islands: Vec<Island>,
+    island_of_node: Vec<Option<usize>>,
+    total_unpowered_nodes: usize,
+    unserved_tap_a: f64,
+}
+
+impl UnpoweredIslands {
+    fn new(message: String, islands: Vec<Island>, tap_amps_by_node: &[f64]) -> Self {
+        let mut island_of_node = vec![None; tap_amps_by_node.len()];
+        let mut total_unpowered_nodes = 0;
+        let mut unserved_tap_a = 0.0;
+        for (isl_idx, isl) in islands.iter().enumerate() {
+            total_unpowered_nodes += isl.nodes.len();
+            for label in &isl.nodes {
+                let n_idx = label.id.index();
+                island_of_node[n_idx] = Some(isl_idx);
+                unserved_tap_a += tap_amps_by_node[n_idx];
+            }
+        }
+        Self {
+            message,
+            islands,
+            island_of_node,
+            total_unpowered_nodes,
+            unserved_tap_a,
+        }
+    }
+}
+
+fn drop_pct(drop_mv: f64, reference_v: f64) -> f64 {
+    if reference_v > 0.0 {
+        (drop_mv * 1e-3 / reference_v) * 100.0
+    } else {
+        0.0
+    }
+}
+
+fn write_island_diagnostic(
+    j: &mut JsonWriter,
+    unpowered: &UnpoweredIslands,
+    tap_amps_by_node: &[f64],
+) {
+    let islands = &unpowered.islands;
+    j.begin_obj();
+    j.field_str("message", &unpowered.message);
+    j.field_usize("total_islands", islands.len());
+    j.field_usize("total_unpowered_nodes", unpowered.total_unpowered_nodes);
+    j.field_f64("unserved_tap_ma", unpowered.unserved_tap_a * 1e3);
+    j.field_usize(
+        "omitted_islands",
+        islands.len().saturating_sub(MAX_LISTED_ISLANDS),
+    );
+    j.key("islands");
+    j.begin_arr();
+    for (isl_idx, isl) in islands.iter().take(MAX_LISTED_ISLANDS).enumerate() {
+        let isl_tap_ma: f64 = isl
+            .nodes
+            .iter()
+            .map(|l| tap_amps_by_node[l.id.index()] * 1e3)
+            .sum();
+        j.begin_obj();
+        j.field_usize("index", isl_idx);
+        j.field_usize("node_count", isl.nodes.len());
+        j.field_f64("tap_ma", isl_tap_ma);
+        j.field_usize(
+            "omitted_nodes",
+            isl.nodes.len().saturating_sub(MAX_LISTED_ISLAND_NODES),
+        );
+        j.key("nodes");
+        j.begin_arr();
+        for label in isl.nodes.iter().take(MAX_LISTED_ISLAND_NODES) {
+            j.str_val(&label.name);
+        }
+        j.end_arr();
+        j.end_obj();
+    }
+    j.end_arr();
+    j.end_obj();
+}
+
 fn write_common_sections(
     j: &mut JsonWriter,
     req: &Request,
     supply_v: f64,
     library: &Library,
-    canonical_power_json: &str,
-    ranked_instances: &[&power_ir::power::InstancePower],
+    power_report: &Report,
+    power_summary: &Summary,
     inst_meta_by_name: &HashMap<&str, (&InstanceSpec, f64)>,
-    design_total_w: f64,
 ) {
     let boundary_str = match req.boundary {
         Boundary::Clamp => "clamp",
@@ -1306,9 +1293,11 @@ fn write_common_sections(
     j.end_arr();
     j.end_obj();
 
+    let design_total_w = power_summary.design.total_w;
+
     // Cell-type usage breakdown in deterministic BTreeMap order.
     let mut by_cell: BTreeMap<&str, (usize, f64)> = BTreeMap::new();
-    for entry in ranked_instances {
+    for entry in &power_report.instances {
         if let Some(&(spec, _)) = inst_meta_by_name.get(entry.instance.as_str()) {
             let slot = by_cell.entry(spec.cell.as_str()).or_insert((0, 0.0));
             slot.0 += 1;
@@ -1318,12 +1307,12 @@ fn write_common_sections(
 
     j.key("power");
     j.begin_obj();
-    j.field_raw_json("report_summary", canonical_power_json);
+    j.field_raw_json("report_summary", &power_summary.to_string());
     j.field_f64("total_tap_current_ma", (design_total_w / supply_v) * 1e3);
-    j.field_bool("instances_truncated", ranked_instances.len() > req.top_k);
+    j.field_bool("instances_truncated", power_summary.truncated);
     j.key("instances");
     j.begin_arr();
-    for (idx, entry) in ranked_instances.iter().take(req.top_k).enumerate() {
+    for entry in &power_summary.top {
         let (cell_name, pdn_node, driven_net, driven_load_f) =
             match inst_meta_by_name.get(entry.instance.as_str()) {
                 Some(&(spec, load_f)) => {
@@ -1348,7 +1337,7 @@ fn write_common_sections(
             0.0
         };
         j.begin_obj();
-        j.field_usize("rank", idx + 1);
+        j.field_usize("rank", entry.rank);
         j.field_str("instance", &entry.instance);
         j.field_str("cell", cell_name);
         j.field_str("pdn_node", pdn_node);
@@ -1545,5 +1534,180 @@ mod tests {
         assert!(diag.req_f64("diag", "unserved_tap_ma").unwrap() > 0.0);
         let msg = diag.req_str("diag", "message").unwrap();
         assert!(msg.contains("m4_1"), "{msg}");
+    }
+
+    fn chain_request(stages: usize, top_k: usize) -> String {
+        let mut nets = vec![r#"{"name":"in0","wire_cap_pf":0.05,"slew_ps":40.0,"activity":{"kind":"aggregate","toggles_ghz":1.0,"static_prob":0.5}}"#.to_owned()];
+        let mut instances = Vec::new();
+        for i in 0..stages {
+            nets.push(format!(
+                r#"{{"name":"out_{i}","wire_cap_ff":{},"slew_ps":50.0}}"#,
+                100 + 100 * i
+            ));
+            instances.push(format!(
+                r#"{{"name":"u_{i}","cell":"BUF_BANK","pdn_node":"m4_{}","pins":[{{"pin":"A","net":"in0","role":"receiver"}},{{"pin":"Z","net":"out_{i}","role":"driver"}}]}}"#,
+                i % 2
+            ));
+        }
+        let netlist = format!(
+            r#"{{"nets":[{}],"instances":[{}]}}"#,
+            nets.join(","),
+            instances.join(",")
+        );
+
+        let mut w = JsonWriter::new();
+        w.begin_obj();
+        w.field_str("design", "chain_demo");
+        w.field_str("liberty", SAMPLE_LIB);
+        w.field_f64("supply_v", 0.90);
+        w.field_f64("clock_hz", 1.0e9);
+        w.field_f64("toggle_scale", 1.0);
+        w.field_str("boundary", "clamp");
+        w.field_usize("top_k", top_k);
+        w.field_f64("ir_drop_warn_mv", 10.0);
+        w.field_f64("ir_drop_limit_mv", 25.0);
+        w.field_raw_json("netlist", &netlist);
+        w.field_raw_json(
+            "pdn",
+            r#"{"nodes":[
+                  {"name":"m5_0","layer":"M5","x":0.0,"y":0.0},
+                  {"name":"m4_0","layer":"M4","x":0.0,"y":0.0},
+                  {"name":"m4_1","layer":"M4","x":100.0,"y":0.0}
+                ],
+                "branches":[
+                  {"a":"m5_0","b":"m4_0","resistance_ohm":0.25,"kind":"via","layer":"VIA45"},
+                  {"a":"m4_0","b":"m4_1","resistance_ohm":0.50,"kind":"segment","layer":"M4"}
+                ],
+                "pads":[{"node":"m5_0","kind":"ideal","label":"VDD"}]}"#,
+        );
+        w.end_obj();
+        w.finish()
+    }
+
+    fn parse_response(request: &str) -> JsonValue {
+        let out = run_workbench_json(request).expect("request succeeds");
+        JsonValue::parse(&out).expect("output is valid RFC 8259 JSON")
+    }
+
+    fn pdn_field<'a>(root: &'a JsonValue, key: &str) -> &'a JsonValue {
+        root.req_field("root", "pdn")
+            .unwrap()
+            .req_field("pdn", key)
+            .unwrap()
+    }
+
+    fn object_keys(value: &JsonValue) -> Vec<String> {
+        value
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    #[test]
+    fn pdn_object_keeps_one_schema_for_solved_and_unpowered_outcomes() {
+        let solved = parse_response(&sample_request(true, 1.0, 0.90));
+        let unpowered = parse_response(&sample_request(false, 1.0, 0.90));
+        let solved_pdn = solved.req_field("root", "pdn").unwrap();
+        let unpowered_pdn = unpowered.req_field("root", "pdn").unwrap();
+
+        assert_eq!(object_keys(solved_pdn), object_keys(unpowered_pdn));
+        for list in ["nodes", "branches", "pads"] {
+            let solved_item = &solved_pdn.req_array("pdn", list).unwrap()[0];
+            let unpowered_item = &unpowered_pdn.req_array("pdn", list).unwrap()[0];
+            assert_eq!(
+                object_keys(solved_item),
+                object_keys(unpowered_item),
+                "{list}[0]"
+            );
+        }
+
+        for key in [
+            "min_voltage_v",
+            "worst_drop_mv",
+            "worst_drop_pct",
+            "worst_node",
+            "hottest_branch_index",
+            "solver",
+            "balance",
+        ] {
+            assert!(!pdn_field(&solved, key).is_null(), "solved {key}");
+            assert!(pdn_field(&unpowered, key).is_null(), "unpowered {key}");
+        }
+        assert!(pdn_field(&solved, "island_diagnostic").is_null());
+        assert!(!pdn_field(&unpowered, "island_diagnostic").is_null());
+
+        for (list, key) in [
+            ("nodes", "volts"),
+            ("branches", "current_ma"),
+            ("pads", "current_ma"),
+        ] {
+            let solved_item = &solved_pdn.req_array("pdn", list).unwrap()[0];
+            let unpowered_item = &unpowered_pdn.req_array("pdn", list).unwrap()[0];
+            assert!(
+                !solved_item.req_field(list, key).unwrap().is_null(),
+                "solved {list}[0].{key}"
+            );
+            assert!(
+                unpowered_item.req_field(list, key).unwrap().is_null(),
+                "unpowered {list}[0].{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn power_section_lists_the_ranked_top_and_rolls_up_every_instance() {
+        let parsed = parse_response(&chain_request(6, 2));
+        let power = parsed.req_field("root", "power").unwrap();
+        let summary = power.req_field("power", "report_summary").unwrap();
+
+        let names = |value: &JsonValue, ctx: &str, list: &str, item: &str| -> Vec<String> {
+            value
+                .req_array(ctx, list)
+                .unwrap()
+                .iter()
+                .map(|entry| entry.req_str(ctx, item).unwrap().to_owned())
+                .collect()
+        };
+        let listed = names(power, "power", "instances", "instance");
+        assert_eq!(listed, names(summary, "summary", "top", "instance"));
+        assert_eq!(listed.len(), 2);
+        let ranks: Vec<usize> = power
+            .req_array("power", "instances")
+            .unwrap()
+            .iter()
+            .map(|entry| entry.opt_usize("instances[]", "rank").unwrap().unwrap())
+            .collect();
+        assert_eq!(ranks, [1, 2]);
+        assert_eq!(
+            power.opt_bool("power", "instances_truncated").unwrap(),
+            summary.opt_bool("summary", "truncated").unwrap()
+        );
+        assert_eq!(
+            power.opt_bool("power", "instances_truncated").unwrap(),
+            Some(true)
+        );
+
+        let by_cell = power.req_array("power", "by_cell").unwrap();
+        assert_eq!(by_cell.len(), 1);
+        assert_eq!(by_cell[0].req_str("by_cell", "cell").unwrap(), "BUF_BANK");
+        let rolled_up = by_cell[0].opt_usize("by_cell", "instance_count").unwrap();
+        assert_eq!(
+            rolled_up,
+            summary.opt_usize("summary", "total_count").unwrap()
+        );
+        assert_eq!(rolled_up, Some(6));
+        let total_mw = by_cell[0].req_f64("by_cell", "total_mw").unwrap();
+        let design_mw = summary
+            .req_field("summary", "design")
+            .unwrap()
+            .req_f64("design", "total_w")
+            .unwrap()
+            * 1e3;
+        assert!(
+            (total_mw - design_mw).abs() <= 1e-9 * design_mw,
+            "{total_mw} vs {design_mw}"
+        );
     }
 }

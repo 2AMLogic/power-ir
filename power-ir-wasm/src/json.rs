@@ -497,6 +497,11 @@ impl JsonWriter {
         }
     }
 
+    pub fn null_val(&mut self) {
+        self.before_item();
+        self.buf.push_str("null");
+    }
+
     pub fn field_str(&mut self, name: &str, val: &str) {
         self.key(name);
         self.str_val(val);
@@ -597,6 +602,7 @@ mod tests {
         w.begin_arr();
         w.f64_val(1.25);
         w.str_val("M5");
+        w.null_val();
         w.end_arr();
         w.end_obj();
 
@@ -610,7 +616,11 @@ mod tests {
         assert_eq!(parsed.opt_usize("root", "count").unwrap(), Some(4));
         assert_eq!(parsed.req_f64("root", "volts").unwrap(), 0.9);
         assert!(parsed.get("non_finite").unwrap().is_null());
-        assert_eq!(parsed.req_array("root", "items").unwrap().len(), 2);
+        let items = parsed.req_array("root", "items").unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].as_f64(), Some(1.25));
+        assert_eq!(items[1].as_str(), Some("M5"));
+        assert!(items[2].is_null());
     }
 
     #[test]
