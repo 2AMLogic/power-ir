@@ -155,10 +155,13 @@ fn gaussian_elimination(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Vec<f64> {
             .unwrap();
         a.swap(col, pivot);
         b.swap(col, pivot);
-        for row in col + 1..n {
-            let factor = a[row][col] / a[col][col];
-            for k in col..n {
-                a[row][k] -= factor * a[col][k];
+        let (done, rest) = a.split_at_mut(col + 1);
+        let pivot_row = &done[col];
+        for (offset, row_vec) in rest.iter_mut().enumerate() {
+            let row = col + 1 + offset;
+            let factor = row_vec[col] / pivot_row[col];
+            for (cell, &piv) in row_vec[col..n].iter_mut().zip(&pivot_row[col..n]) {
+                *cell -= factor * piv;
             }
             b[row] -= factor * b[col];
         }

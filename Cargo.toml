@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["power-ir"]
+members = ["power-ir", "power-ir-wasm"]
 
 [workspace.package]
 version = "0.0.0"
