@@ -1,0 +1,16 @@
+[package]
+name = "power-ir-wasm"
+description = "Zero-dependency WASI WebAssembly gate-power and PDN IR-drop runner for the power-ir browser workbench."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[[bin]]
+name = "power_ir_wasm"
+path = "src/main.rs"
+
+[dependencies]
+power-ir = { path = "../power-ir" }

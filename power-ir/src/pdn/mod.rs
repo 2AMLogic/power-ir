@@ -19,60 +19,85 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+mod currents;
 mod report;
 mod solve;
 
+pub use currents::{Balance, Currents, CurrentsError, PadCurrent};
 pub use report::{IrDropReport, NodeDrop, ReportError};
 
 fn by_magnitude(a: &f64, b: &f64) -> std::cmp::Ordering {
     a.abs().total_cmp(&b.abs()).then_with(|| a.total_cmp(b))
 }
 
-/// Adds smaller magnitudes first, breaks ties by signed value, and carries a
-/// Neumaier compensation term. If the next addition could overflow, consume
-/// an opposite-sign contribution first. The ordering is independent of the
-/// insertion order, even for large currents that cancel.
-fn reproducible_sum(terms: &mut [f64]) -> f64 {
-    terms.sort_unstable_by(by_magnitude);
-    if terms.last().is_some_and(|term| !term.is_finite()) {
-        return f64::NAN;
-    }
-    let mut positive = terms.iter().copied().filter(|term| *term >= 0.0).peekable();
-    let mut negative = terms.iter().copied().filter(|term| *term < 0.0).peekable();
-    let mut sum = 0.0_f64;
-    let mut lost = 0.0_f64;
-    let mut scale = 1.0;
-    while let Some(term) = match (positive.peek(), negative.peek()) {
-        (Some(&p), Some(_)) if (sum + p).is_infinite() => negative.next(),
-        (Some(_), Some(&n)) if (sum + n).is_infinite() => positive.next(),
-        (Some(&p), Some(&n)) if by_magnitude(&n, &p).is_lt() => negative.next(),
-        (Some(_), _) => positive.next(),
-        (None, _) => negative.next(),
-    } {
-        let mut term = term * scale;
-        let mut next = sum + term;
-        if next.is_infinite() {
-            // All remaining terms have the same sign. Halve the accumulator
-            // and the rest of the terms so compensation can still correct a
-            // rounded partial sum at the finite limit. A second overflow is
-            // genuinely out of range.
-            if scale == 0.5 {
-                return next;
-            }
-            scale = 0.5;
-            sum *= scale;
-            lost *= scale;
-            term *= scale;
-            next = sum + term;
+/// The exact sum of `terms`, rounded once to the nearest `f64` with ties to
+/// even. A small term therefore survives the cancellation of much larger ones,
+/// and the result does not depend on the order of the terms. Returns NaN for a
+/// non-finite term and an infinity when the sum is out of range.
+///
+/// The sum is held as a signed integer in units of 2^-1074, the spacing of the
+/// smallest `f64`, so no addition rounds or overflows.
+fn reproducible_sum(terms: &[f64]) -> f64 {
+    // 32-bit digits, least significant first, spanning every finite `f64` with
+    // room for carries. The spare upper half of each `i64` defers carrying for
+    // up to 2^31 terms.
+    const DIGITS: usize = 70;
+    const LOW: i64 = u32::MAX as i64;
+    let mut digits = [0_i64; DIGITS];
+    for &term in terms {
+        if !term.is_finite() {
+            return f64::NAN;
         }
-        lost += if sum.abs() >= term.abs() {
-            (sum - next) + term
-        } else {
-            (term - next) + sum
+        let bits = term.to_bits();
+        let exponent = ((bits >> 52) & 0x7ff) as usize;
+        let fraction = bits & ((1 << 52) - 1);
+        let (mantissa, shift) = match exponent {
+            0 => (fraction, 0),
+            _ => (fraction | 1 << 52, exponent - 1),
         };
-        sum = next;
+        let spread = u128::from(mantissa) << (shift % 32);
+        for k in 0..3 {
+            let chunk = (spread >> (32 * k)) as i64 & LOW;
+            digits[shift / 32 + k] += if term < 0.0 { -chunk } else { chunk };
+        }
     }
-    (sum + lost) / scale
+
+    // Leaves every digit in `0..2^32`; the returned carry is -1 when negative.
+    let carry_up = |digits: &mut [i64; DIGITS]| {
+        digits.iter_mut().fold(0, |carry, digit| {
+            let value = *digit + carry;
+            *digit = value & LOW;
+            value >> 32
+        })
+    };
+    let negative = carry_up(&mut digits) < 0;
+    if negative {
+        digits.iter_mut().for_each(|digit| *digit = -*digit);
+        carry_up(&mut digits);
+    }
+
+    let bit = |i: usize| (digits[i / 32] >> (i % 32)) as u64 & 1;
+    let Some(top) = (0..32 * DIGITS).rev().find(|&i| bit(i) == 1) else {
+        return 0.0;
+    };
+    // Keep 53 bits from the top. Below that the integer is the encoding itself.
+    let shift = top.saturating_sub(52);
+    let mut mantissa = (shift..=top).rev().fold(0, |m, i| m << 1 | bit(i));
+    if shift > 0
+        && bit(shift - 1) == 1
+        && (mantissa & 1 == 1 || (0..shift - 1).any(|i| bit(i) == 1))
+    {
+        mantissa += 1;
+    }
+    // The implicit leading bit of `mantissa`, and any carry out of rounding,
+    // add into the exponent field.
+    let encoded = ((shift as u64) << 52) + mantissa;
+    let magnitude = f64::from_bits(encoded.min(f64::INFINITY.to_bits()));
+    if negative {
+        -magnitude
+    } else {
+        magnitude
+    }
 }
 
 /// Bound on how many unpowered components a [`SolveError`] message lists.
@@ -783,5 +808,30 @@ impl DcSolution {
     /// The relative tolerance the residual was held to.
     pub fn tolerance(&self) -> f64 {
         self.tolerance
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reproducible_sum;
+
+    #[test]
+    fn reproducible_sum_rounds_the_exact_total_once() {
+        let half_ulp = f64::EPSILON / 2.0;
+        let tiny = f64::from_bits(1);
+        for sign in [-1.0, 1.0] {
+            for (terms, expected) in [
+                // Ties go to even; anything beyond a tie rounds away.
+                (vec![1.0, half_ulp], 1.0),
+                (vec![1.0 + f64::EPSILON, half_ulp], 1.0 + 2.0 * f64::EPSILON),
+                (vec![1.0, half_ulp, tiny], 1.0 + f64::EPSILON),
+                (vec![f64::MAX, tiny, -f64::MAX], tiny),
+                (vec![f64::MIN_POSITIVE, -tiny], f64::MIN_POSITIVE - tiny),
+                (vec![f64::MAX, f64::MAX], f64::INFINITY),
+            ] {
+                let terms: Vec<f64> = terms.iter().map(|term| sign * term).collect();
+                assert_eq!(reproducible_sum(&terms), sign * expected, "{terms:?}");
+            }
+        }
     }
 }

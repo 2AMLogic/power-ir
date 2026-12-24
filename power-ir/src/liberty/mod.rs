@@ -133,6 +133,8 @@
 
 mod lookup;
 mod parse;
+#[cfg(test)]
+mod power_survey;
 
 use std::collections::HashSet;
 use std::fmt;

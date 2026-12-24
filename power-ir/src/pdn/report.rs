@@ -143,8 +143,8 @@ impl Model {
                 drop_percent: drop_volts / supply_volts * 100.0,
             });
         }
-        let mut currents: Vec<f64> = self.current_taps().iter().map(|tap| tap.current).collect();
-        let supply_current_a = reproducible_sum(&mut currents);
+        let currents: Vec<f64> = self.current_taps().iter().map(|tap| tap.current).collect();
+        let supply_current_a = reproducible_sum(&currents);
         if !supply_current_a.is_finite() {
             return Err(ReportError::NonFinite { node: None });
         }

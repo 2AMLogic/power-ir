@@ -24,6 +24,12 @@ Clean-room MIT Rust static/dynamic power analyzer, resistive/transient PDN IR-dr
 - **Siblings first.** Coordinate shared interchange formats with `chronos`, `pex`, `wavequery`, `iapyx`, `capsaicin`, `ariadne-pnr`, and `klayout-tools`
   rather than inventing duplicate ad-hoc schemas.
 
+## Direction
+
+Where this project is going, and what is next, is in [`ROADMAP.md`](ROADMAP.md).
+Read it before proposing or planning work. `WORK_PLAN.md` is a generated
+snapshot of the tracker, not direction.
+
 <!-- BEGIN LOOM ORCHESTRATION -->
 This repository uses [Loom](https://github.com/2AMLogic/loom) for AI-powered development orchestration — see the Loom repository for the full guide (roles, labels, worktrees, configuration). When installed, Loom also writes a locally-substituted copy of that guide to `.loom/CLAUDE.md`.
 
@@ -31,7 +37,7 @@ Work is coordinated through `loom:` labels on issues and pull requests, and the 
 <!-- END LOOM ORCHESTRATION -->
 
 <!-- BEGIN REPO-SKILLS -->
-This repository has [Repo Skills](https://github.com/2AMLogic/repo) v0.29.28 installed —
+This repository has [Repo Skills](https://github.com/2AMLogic/repo) v0.29.29 installed —
 general repository hygiene and environment commands invoked as `/repo:<command>`. Run
 `/repo:help` for the command list, or see `.claude/skills/repo/SKILL.md` for the full
 guide. Hygiene commands apply safe, reversible fixes by default and report each

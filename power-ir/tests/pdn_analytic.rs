@@ -158,10 +158,13 @@ fn gaussian_elimination(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Vec<f64> {
             .unwrap();
         a.swap(col, pivot);
         b.swap(col, pivot);
-        for row in col + 1..n {
-            let factor = a[row][col] / a[col][col];
-            for k in col..n {
-                a[row][k] -= factor * a[col][k];
+        let (done, rest) = a.split_at_mut(col + 1);
+        let pivot_row = &done[col];
+        for (offset, row_vec) in rest.iter_mut().enumerate() {
+            let row = col + 1 + offset;
+            let factor = row_vec[col] / pivot_row[col];
+            for (cell, &piv) in row_vec[col..n].iter_mut().zip(&pivot_row[col..n]) {
+                *cell -= factor * piv;
             }
             b[row] -= factor * b[col];
         }
@@ -1395,6 +1398,8 @@ fn large_opposing_current_taps_cancel_in_the_solver_and_report() {
     for (currents, expected) in [
         (vec![1e308, -1e308, 1e308, -1e308], 0.0),
         (vec![large, large, -1.5 * large, -0.5 * large, 0.25], 0.25),
+        // Each pair cancels exactly, but their rounding errors dwarf the load.
+        (vec![1e32, -1e32, 1e32, -1e32, 1e32, -1e32, 0.25], 0.25),
     ] {
         for ideal in [false, true] {
             let mut json = None;

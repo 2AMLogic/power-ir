@@ -115,26 +115,42 @@ fn ngspice_operating_point(
     let scratch = Scratch { dir };
     let path = scratch.dir.join("deck.cir");
     fs::write(&path, deck(model)).expect("write the deck");
-    let mut command = Command::new("ngspice");
-    if let Some(search_path) = search_path {
-        // Resolve relative (including empty) PATH entries against the caller,
-        // before the simulator changes into the scratch directory. Leave the
-        // platform's executable search to Command.
-        let absolute_path = std::env::join_paths(
-            std::env::split_paths(search_path).map(|entry| caller.join(entry)),
-        )
-        .expect("absolute simulator search path");
-        command.env("PATH", absolute_path);
-    }
-    let output = match command
-        .args(["-b", "-n"])
-        .arg("deck.cir")
-        .current_dir(&scratch.dir)
-        .output()
-    {
-        Ok(output) => output,
-        Err(error) if error.kind() == ErrorKind::NotFound => return None,
-        Err(error) => panic!("{case}: cannot run ngspice: {error}"),
+    // Resolve relative (including empty) PATH entries against the caller,
+    // before the simulator changes into the scratch directory. Each candidate
+    // is run by its own path: an absolute directory holding a colon cannot be
+    // joined back into a PATH list.
+    let candidates: Vec<PathBuf> = match search_path {
+        Some(search_path) => std::env::split_paths(search_path)
+            .map(|entry| caller.join(entry).join("ngspice"))
+            .collect(),
+        None => vec![PathBuf::from("ngspice")],
+    };
+    // As in a PATH search, a candidate that may not be run is reported only
+    // when no later one runs.
+    let mut denied = None;
+    let output = candidates.iter().find_map(|program| {
+        match Command::new(program)
+            .args(["-b", "-n"])
+            .arg("deck.cir")
+            .current_dir(&scratch.dir)
+            .output()
+        {
+            Ok(output) => Some(output),
+            Err(error) => match error.kind() {
+                ErrorKind::NotFound | ErrorKind::NotADirectory => None,
+                ErrorKind::PermissionDenied => {
+                    denied = Some(error);
+                    None
+                }
+                _ => panic!("{case}: cannot run ngspice: {error}"),
+            },
+        }
+    });
+    let Some(output) = output else {
+        if let Some(error) = denied {
+            panic!("{case}: cannot run ngspice: {error}");
+        }
+        return None;
     };
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -272,8 +288,11 @@ fn two_layer_mesh() -> Model {
 fn relative_path_finds_simulator_from_caller_directory() {
     use std::os::unix::fs::PermissionsExt;
 
-    let dir = std::env::temp_dir().join(format!("power-ir-ngspice-{}-tools", std::process::id()));
-    fs::create_dir(&dir).expect("create simulator directory");
+    // Not the temporary directory, which may be mounted `noexec`. The colon
+    // stands for a checkout path that cannot be listed in `PATH`.
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("power-ir-ngspice-{}-two:tools", std::process::id()));
+    fs::create_dir_all(&dir).expect("create simulator directory");
     let scratch = Scratch { dir };
     let executable = scratch.dir.join("ngspice");
     fs::write(
@@ -289,7 +308,7 @@ fn relative_path_finds_simulator_from_caller_directory() {
         .join(&scratch.dir);
     let mut model = Model::new();
     model.add_node("n0");
-    for relative in [".", ""] {
+    for relative in [".", "", "missing:."] {
         assert_eq!(
             ngspice_operating_point("relative_path", &model, &caller, Some(OsStr::new(relative))),
             Some(vec![Some(0.5)])
