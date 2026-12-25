@@ -12,6 +12,8 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-25
 
+- **PR #46**: test: flag paraphrased copyleft grants and source-copy verbs in the licence gate
+- **Issue #18** (closed): Licence gate misses paraphrased copyleft grants and non-verbatim source-copy verbs
 - **PR #43**: refactor: share one PDN dense reference and network fixtures across the tests
 - **PR #12**: test: add clean-room licence and provenance gate
 - **Issue #29** (closed): Unify the duplicated PDN dense reference and compensated-sum helpers
