@@ -10,6 +10,16 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-25
+
+- **PR #17**: feat: add JSON IR-drop report with ngspice differential test
+- **Issue #6** (closed): PDN IR-drop JSON summary and ngspice .op differential test
+
+### 2026-12-24
+
+- **PR #37**: refactor: write the workbench pdn object once for every solve outcome
+- **Issue #36** (closed): Write the workbench response's pdn object once instead of once per solve outcome
+
 ### 2026-12-22
 
 - **PR #33**: fix: apportion internal power across matching Liberty arcs
