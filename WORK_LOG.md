@@ -12,6 +12,11 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-25
 
+- **PR #43**: refactor: share one PDN dense reference and network fixtures across the tests
+- **PR #12**: test: add clean-room licence and provenance gate
+- **Issue #29** (closed): Unify the duplicated PDN dense reference and compensated-sum helpers
+- **Issue #4** (closed): CI clean-room licence and provenance gate
+- **Issue #1** (closed): CI clean-room licence gate and multi-layer PDN resistive mesh DC IR-drop solver vs ngspice
 - **PR #17**: feat: add JSON IR-drop report with ngspice differential test
 - **Issue #6** (closed): PDN IR-drop JSON summary and ngspice .op differential test
 
