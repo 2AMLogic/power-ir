@@ -48,17 +48,21 @@ Done and tested on `main`:
   taps exported into the PDN model
   ([`power-ir/src/power/report.rs`](power-ir/src/power/report.rs),
   [`power-ir/src/power/taps.rs`](power-ir/src/power/taps.rs)).
+- **`report_power` differential of the gate-power engine** (#40): leakage,
+  internal and switching power of a small netlist compared with OpenROAD
+  `report_power`, run as an external black box, against a committed capture
+  and live when the program is installed
+  ([`power-ir/tests/power_openroad.rs`](power-ir/tests/power_openroad.rs),
+  [`power-ir/tests/fixtures/report_power_openroad.txt`](power-ir/tests/fixtures/report_power_openroad.txt)).
 
 Not on `main`:
 
 - No licence gate runs in CI yet (#4; PR #12 is open).
 - No IR-drop report and no `ngspice` differential test (#6; PR #17 is open).
   The solver is so far verified analytically only.
-- No differential test against OpenROAD `psm` or OpenSTA `report_power`. One
-  Liberty unit convention was measured against `report_power` run as a black
-  box and is recorded in the module documentation of
-  [`power-ir/src/liberty/mod.rs`](power-ir/src/liberty/mod.rs); that is a
-  cited measurement, not a test.
+- No differential test against OpenROAD `psm`. The gate-power engine is
+  checked against OpenROAD `report_power` (#40); the DC solver has no `psm`
+  comparison yet.
 - The crate is a library only: there is no `src/main.rs` and no CLI. The first
   CLI is scoped in #3.
 - `docs/specs/` holds only its [`README.md`](docs/specs/README.md): no
@@ -145,7 +149,7 @@ Only what the repository already rules out:
 ## Open direction questions
 
 1. Milestones 4 (transient rail-droop solver) and 5 (LEF/DEF + SPEF bridge) have no issues. Should they be filed now so they can be curated while #3 is built, or only after #3 lands, and is the README's numbering the order to build them in?
-2. The README promises differential checks against OpenROAD `psm` and OpenSTA `report_power`, but only the `ngspice` comparison (#6) is tracked. Is a `psm` differential for the DC solver and a `report_power` differential for the gate-power engine wanted as their own issues now, or deferred until milestone 5 can feed both tools a real design?
+2. The README promises differential checks against OpenROAD `psm` and OpenSTA `report_power`. The `report_power` differential of the gate-power engine landed with #40, and the `ngspice` comparison (#6) has its issue; the `psm` differential of the DC solver has none. Is it wanted as its own issue now, or deferred until milestone 5 can feed the tool a real design?
 3. The README's milestone 2 names "vectorless propagation"; what landed in #9 is a fixed vectorless default activity per net, with no propagation through the netlist. Is activity propagation still in scope, or is the default plus a `wavequery` adapter the intended end state?
 4. The `wavequery` activity adapter has no issue and #2 is closed. Is it wanted next, and which repository's schema is the authority for the toggle/duty summary it reads?
 5. `power-ir/Cargo.toml` still describes a placeholder release and declares the `command-line-utilities` category. Is a published crate release planned, and if so after which milestone?

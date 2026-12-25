@@ -122,6 +122,28 @@
 //! Only edges with a positive rate require a lookup. Each selected table for
 //! such an edge is evaluated once per instance with [`crate::liberty::evaluate`].
 //!
+//! ## Differential check
+//!
+//! `tests/power_openroad.rs` compares this model with `report_power` of
+//! OpenROAD `26Q3-1510-g6cb3f2b704`, run as an external black box, on three
+//! inverters and a two-input NAND whose tables are read between their
+//! breakpoints (`cargo test --test power_openroad`; the committed capture is
+//! `tests/fixtures/report_power_openroad.txt`; measured on an x86-64 Linux
+//! host with the container image of that build). Leakage, internal and
+//! switching power agree for every instance and in total; the largest
+//! relative difference of the design is `8.2e-8`, the order of the single
+//! precision round-off of the external program.
+//!
+//! The split above is where the two could have parted, and do not: the
+//! related nets of the NAND toggle `0.25` and `0.3` times per cycle, so its
+//! arcs take `5/11` and `6/11` of its output transitions, and its internal
+//! power is `1.21068e-7 W` under this model and `1.210681830e-07 W` under
+//! `report_power`. Two conventions of the external program differ from this
+//! model by design and are kept out of that netlist: it counts the
+//! capacitance of the driving pin in the load of its net, and it looks
+//! `rise_power` up with the falling transition of the input and `fall_power`
+//! with the rising one.
+//!
 //! # Lookup policy
 //!
 //! - An input-transition axis uses the net slew on the connected receiver
