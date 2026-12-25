@@ -142,6 +142,14 @@ fn non_mit_header(head: &str) -> Option<(usize, String)> {
             lower.push_str(&next_lower);
             last_line = next;
         }
+        // These verbs also introduce citations, so what follows them decides.
+        // Judge the whole statement: a wrapped "(1976)" changes the answer.
+        if is_derived_code_notice(&notice, &lower) {
+            return Some((
+                index + 1,
+                format!("third-party source attribution: {notice}"),
+            ));
+        }
     }
     None
 }
@@ -268,15 +276,9 @@ fn is_copyleft_boilerplate(line: &str) -> bool {
         return true;
     }
     // Recognize a grant with an explicit subject or a standalone clause.
-    let clause = [
-        "this file is ",
-        "this program is ",
-        "this library is ",
-        "this software is ",
-    ]
-    .iter()
-    .find_map(|subject| line.strip_prefix(subject))
-    .unwrap_or(line);
+    let clause = strip_self_subject(line)
+        .and_then(|rest| rest.strip_prefix("is "))
+        .unwrap_or(line);
     let licence = [
         "it under the terms of the ",
         "under the terms of the ",
@@ -284,10 +286,15 @@ fn is_copyleft_boilerplate(line: &str) -> bool {
         "distributed under the terms of the ",
         "licensed under the ",
         "distributed under the ",
+        "licensed under ",
+        "distributed under ",
     ]
     .iter()
     .find_map(|prefix| clause.strip_prefix(prefix));
-    if licence.is_some_and(|name| titles.iter().any(|title| name.starts_with(title))) {
+    let is_gnu = |name: &str| {
+        titles.iter().any(|title| name.starts_with(title)) || is_gnu_abbreviation(name)
+    };
+    if licence.is_some_and(is_gnu) {
         return true;
     }
 
@@ -302,35 +309,126 @@ fn is_copyleft_boilerplate(line: &str) -> bool {
         let statement = grant.split(['.', '!', '?']).next().unwrap_or_default();
         statement.split_once("under the ").is_some_and(|(_, name)| {
             let name = name.strip_prefix("terms of the ").unwrap_or(name);
-            titles.iter().any(|title| name.starts_with(title))
+            is_gnu(name)
         })
     })
+}
+
+/// Whether `name` starts with GPL, LGPL or AGPL, optionally after "GNU" and
+/// followed by a version such as `v3` or `-3.0-or-later`.
+fn is_gnu_abbreviation(name: &str) -> bool {
+    let name = name.strip_prefix("gnu ").unwrap_or(name);
+    ["gpl", "lgpl", "agpl"]
+        .iter()
+        .find_map(|family| name.strip_prefix(family))
+        .is_some_and(|rest| {
+            let version = rest.strip_prefix('v').unwrap_or(rest);
+            version.starts_with(|c: char| c.is_ascii_digit())
+                || !rest.starts_with(|c: char| c.is_ascii_alphabetic())
+        })
+}
+
+/// The text after a subject that refers to the file carrying the header, such
+/// as "this module " or "the following code ".
+fn strip_self_subject(line: &str) -> Option<&str> {
+    let noun = line
+        .strip_prefix("this ")
+        .or_else(|| line.strip_prefix("the following "))?;
+    [
+        "source file",
+        "source code",
+        "file",
+        "program",
+        "library",
+        "software",
+        "module",
+        "code",
+        "work",
+        "implementation",
+        "function",
+        "solver",
+    ]
+    .iter()
+    .find_map(|name| noun.strip_prefix(name)?.strip_prefix(' '))
+}
+
+/// The predicate of an attribution: what remains after an optional subject and
+/// "was" or "is".
+fn attribution_predicate(line: &str) -> &str {
+    let subject = strip_self_subject(line).or_else(|| {
+        ["source code ", "source ", "code "]
+            .iter()
+            .find_map(|prefix| line.strip_prefix(prefix))
+    });
+    let predicate = subject.unwrap_or(line);
+    predicate
+        .strip_prefix("was ")
+        .or_else(|| predicate.strip_prefix("is "))
+        .unwrap_or(predicate)
 }
 
 fn is_source_copy_notice(line: &str) -> bool {
     // Restrict these verbs to attribution headers about code. Algorithm,
     // paper and specification citations are normal clean-room documentation.
-    let subject = [
-        "this source file ",
-        "this source code ",
-        "this file ",
-        "this implementation ",
-        "this code ",
-        "source code ",
-        "source ",
-        "code ",
-    ]
-    .iter()
-    .find_map(|prefix| line.strip_prefix(prefix));
-    let predicate = subject.unwrap_or(line);
-    let predicate = predicate
-        .strip_prefix("was ")
-        .or_else(|| predicate.strip_prefix("is "))
-        .unwrap_or(predicate);
+    let predicate = attribution_predicate(line);
     predicate.starts_with("copied verbatim from ")
         || predicate.starts_with("copied from ")
         || predicate.starts_with("ported from ")
         || predicate.starts_with("transliterated from ")
+}
+
+/// "Adapted from" and similar verbs cite papers as often as code, so they are
+/// reported only when their object looks like code: a source file, "code
+/// from", a possessive such as "X's solver", or a lone CamelCase tool name.
+/// `lower` is the ASCII-lowercased `notice`.
+fn is_derived_code_notice(notice: &str, lower: &str) -> bool {
+    let predicate = attribution_predicate(lower);
+    let Some(object) = [
+        "adapted from ",
+        "derived from ",
+        "based on ",
+        "taken from ",
+        "translated from ",
+    ]
+    .iter()
+    .find_map(|verb| predicate.strip_prefix(verb)) else {
+        return false;
+    };
+    // `predicate` is a suffix of `lower`, so lengths locate the original case.
+    let original = &notice[notice.len() - object.len()..];
+    let object = object.split(". ").next().unwrap_or_default();
+
+    let names_source_file = object.split_whitespace().any(|word| {
+        let word = word.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+        word.rsplit_once('.').is_some_and(|(_, extension)| {
+            [
+                "c", "cc", "cpp", "h", "hh", "hpp", "rs", "py", "tcl", "go", "java",
+            ]
+            .contains(&extension)
+        })
+    });
+    let possessive_code = object.split_once("'s ").is_some_and(|(_, owned)| {
+        owned.split_whitespace().take(2).any(|word| {
+            let word = word.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+            [
+                "code",
+                "source",
+                "implementation",
+                "solver",
+                "parser",
+                "routine",
+                "function",
+            ]
+            .contains(&word)
+        })
+    });
+    // A name followed by more words ("McCormick (1976)") reads as a citation.
+    let first = original.split_whitespace().next().unwrap_or_default();
+    let lone = first.len() == original.trim_end().len() || first.ends_with([',', '.']);
+    let camel_case = first.chars().skip(1).any(|c| c.is_ascii_uppercase())
+        && first.chars().any(|c| c.is_ascii_lowercase());
+
+    object.starts_with("code from ") || names_source_file || possessive_code || (lone && camel_case)
 }
 
 fn report(violations: &[String]) -> String {
@@ -555,6 +653,57 @@ fn explicit_source_copy_notices_are_flagged() {
     ] {
         assert!(matches!(non_mit_header(line), Some((1, _))), "{line}");
     }
+}
+
+#[test]
+fn derived_source_attributions_are_flagged() {
+    for line in [
+        "// This file was adapted from ExampleTool, src/solve.rs.",
+        "// This implementation was derived from ExampleTool's solver.",
+        "// Based on code from ExampleTool, src/solve.rs.",
+        "// This function was taken from ExampleTool.",
+        "// This file was translated from ExampleTool's C++ solver.",
+        "// Adapted from ExampleTool.",
+        "// Derived from ExampleTool.",
+        "// Adapted from\n// ExampleTool.",
+    ] {
+        assert!(matches!(non_mit_header(line), Some((1, _))), "{line}");
+    }
+}
+
+#[test]
+fn citations_using_attribution_verbs_pass() {
+    for line in [
+        "// Based on the Liberty specification, section 4.2.",
+        "// This implementation is derived from Black (1969).",
+        "// This code is based on the method of Kozhaya and Nassif.",
+        "// Values are derived from the node voltages.",
+        "// Derived from McCormick\n// (1976).",
+        "// Based on Black's equation.",
+    ] {
+        assert_eq!(non_mit_header(line), None, "{line}");
+    }
+}
+
+#[test]
+fn subject_and_abbreviation_grants_are_flagged() {
+    for line in [
+        "// This module is licensed under the terms of the GNU General Public License.",
+        "// This code is licensed under the GNU General Public License.",
+        "// This work is distributed under the terms of the GNU General Public License.",
+        "// The following code is licensed under the GNU General Public License.",
+        "// Licensed under the GPLv3.",
+        "// This file is licensed under GPL-3.0-or-later.",
+        "// This file is licensed under the terms of the GNU GPL, version 3.",
+        "// Licensed under the LGPL.",
+        "// Licensed under AGPL-3.0.",
+    ] {
+        assert!(matches!(non_mit_header(line), Some((1, _))), "{line}");
+    }
+    assert_eq!(
+        non_mit_header("We use ExampleTool, licensed under GPL-3.0, for comparisons."),
+        None
+    );
 }
 
 #[test]
