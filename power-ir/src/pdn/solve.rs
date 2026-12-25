@@ -7,7 +7,10 @@
 //! tolerance or the iteration budget expires, the solver recomputes the true
 //! residual `i - G v` and uses it to decide convergence.
 
-use super::{Branch, CurrentTap, DcSolution, Model, Pad, SolveError, SolveOptions};
+use super::{
+    by_magnitude, reproducible_sum, Branch, CurrentTap, DcSolution, Model, Pad, SolveError,
+    SolveOptions,
+};
 
 /// A square matrix in compressed sparse row form, columns sorted within a row.
 #[derive(Debug, Clone, PartialEq)]
@@ -19,15 +22,17 @@ pub(crate) struct Csr {
 
 impl Csr {
     /// Builds the matrix from unsorted rows, summing entries that share a
-    /// column. The sort is stable so that the two symmetric entries of a
-    /// branch, inserted in the same order on both rows, stay bit-identical.
+    /// column in magnitude order. Parallel branches then give bit-identical
+    /// coefficients regardless of insertion order.
     fn from_rows(mut rows: Vec<Vec<(usize, f64)>>) -> Self {
         let mut row_ptr = Vec::with_capacity(rows.len() + 1);
         let mut col_idx = Vec::new();
         let mut values = Vec::new();
         row_ptr.push(0);
         for row in &mut rows {
-            row.sort_by_key(|&(col, _)| col);
+            row.sort_unstable_by(|(col_a, a), (col_b, b)| {
+                col_a.cmp(col_b).then_with(|| by_magnitude(a, b))
+            });
             let mut merged: Vec<(usize, f64)> = Vec::with_capacity(row.len());
             for &(col, value) in row.iter() {
                 match merged.last_mut() {
@@ -109,7 +114,7 @@ impl FreeNodeSystem {
         }
         let unknowns = free_nodes.len();
         let mut rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); unknowns];
-        let mut rhs = vec![0.0; unknowns];
+        let mut rhs_terms = vec![Vec::new(); unknowns];
 
         for branch in model.branches() {
             let Branch { a, b, .. } = *branch;
@@ -120,7 +125,7 @@ impl FreeNodeSystem {
                 let g = 1.0 / branch.resistance;
                 rows[row].push((row, g));
                 match (fixed[to], row_of[to]) {
-                    (Some(volts), _) => rhs[row] += g * volts,
+                    (Some(volts), _) => rhs_terms[row].push(g * volts),
                     (None, Some(col)) => rows[row].push((col, -g)),
                     // A node without a fixed voltage always owns a row.
                     (None, None) => {}
@@ -137,17 +142,21 @@ impl FreeNodeSystem {
                 if let Some(row) = row_of[node.index()] {
                     let g = 1.0 / resistance;
                     rows[row].push((row, g));
-                    rhs[row] += g * volts;
+                    rhs_terms[row].push(g * volts);
                 }
             }
         }
         for CurrentTap { node, current } in model.current_taps() {
             if let Some(row) = row_of[node.index()] {
-                rhs[row] -= current;
+                rhs_terms[row].push(-current);
             }
         }
 
         let matrix = Csr::from_rows(rows);
+        let rhs: Vec<_> = rhs_terms
+            .into_iter()
+            .map(|terms| reproducible_sum(&terms))
+            .collect();
         let mut diagonal = Vec::with_capacity(unknowns);
         for (row, &source) in rhs.iter().enumerate() {
             let conductance = matrix
@@ -301,6 +310,30 @@ mod tests {
 
     fn system_of(model: &Model) -> FreeNodeSystem {
         FreeNodeSystem::assemble(model, &fixed_of(model)).expect("test system is finite")
+    }
+
+    #[test]
+    fn reordered_parallel_branches_and_pads_assemble_identically() {
+        let assemble = |resistances: [f64; 3]| {
+            let mut model = Model::new();
+            let pad = model.add_node("pad");
+            let x = model.add_node("x");
+            let y = model.add_node("y");
+            model.add_ideal_pad(pad, 1.0);
+            for resistance in resistances {
+                model.add_segment(pad, x, resistance);
+                model.add_via(x, y, resistance);
+                model.add_thevenin_pad(y, 1.0, resistance);
+            }
+            system_of(&model)
+        };
+        let resistances = [10.0, 5.0, 1.0 / 0.3];
+        let forward = assemble(resistances);
+        let mut reversed = resistances;
+        reversed.reverse();
+        let backward = assemble(reversed);
+        assert_eq!(forward.matrix, backward.matrix);
+        assert_eq!(forward.rhs, backward.rhs);
     }
 
     #[test]
