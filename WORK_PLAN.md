@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-25T08:45:22Z (snapshot; compare against live labels)_
+_Generated: 2026-12-25T11:45:28Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -31,7 +31,6 @@ _None._
 Human-approved issues (`loom:issue`) ready for implementation — excluding held (`loom:blocked`/`loom:operator`/`loom:frozen`), `loom:building`, and issues with an open linked PR (native admission `OPEN_PR`; listed under Issues with Open PRs).
 
 - **#3**: Wire and via current-density and Black's-law electromigration (EM) margin checker
-- **#18**: Licence gate misses paraphrased copyleft grants and non-verbatim source-copy verbs
 - **#38**: Add a transient rail-droop solver with decoupling capacitance and package RL to the PDN model
 - **#39**: Build a PDN model from strap and via geometry, with instance locations mapped to nodes
 - **#40**: Compare gate-level power with OpenSTA report_power as a black-box oracle
@@ -65,7 +64,6 @@ _None._
 Issues carrying `loom:curated`.
 
 - **#3**: Wire and via current-density and Black's-law electromigration (EM) margin checker *(curated)*
-- **#18**: Licence gate misses paraphrased copyleft grants and non-verbatim source-copy verbs *(curated)*
 - **#38**: Add a transient rail-droop solver with decoupling capacitance and package RL to the PDN model *(curated)*
 - **#39**: Build a PDN model from strap and via geometry, with instance locations mapped to nodes *(curated)*
 - **#40**: Compare gate-level power with OpenSTA report_power as a black-box oracle *(curated)*
@@ -85,12 +83,12 @@ _None._
 | Operator merge-risk holds | 0 |
 | Very important | 0 |
 | Important | 1 |
-| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 5 |
+| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 4 |
 | In Progress (`loom:building`) | 0 |
 | Held, no other bucket | 1 |
 | PRs awaiting review | 0 |
 | Approved PRs awaiting merge | 0 |
-| Curated | 5 |
+| Curated | 4 |
 | Architect / Hermit proposals | 1 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
