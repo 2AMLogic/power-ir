@@ -3,371 +3,328 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>power-ir: Gate-Level Liberty Power &amp; PDN IR-Drop Engine | 2AM Logic</title>
-  <meta name="description" content="Interactive Rust to WebAssembly static/dynamic Liberty gate-power analyzer and multi-layer resistive PDN IR-drop solver with unpowered island diagnostics running in your browser." />
-  <meta property="og:title" content="power-ir: Rust Gate-Power &amp; PDN IR-Drop Workbench | 2AM Logic" />
+  <title>power-ir · Gate-Level Liberty Power &amp; PDN IR-Drop Engine | 2AM Logic</title>
+  <meta name="description" content="Interactive Rust WebAssembly static/dynamic Liberty gate-power analyzer and multi-layer resistive PDN IR-drop solver with unpowered island diagnostics." />
+  <meta property="og:title" content="power-ir · Gate-Power &amp; PDN IR-Drop Workbench | 2AM Logic" />
   <meta property="og:description" content="Evaluate Liberty (.lib) leakage and 2D internal energy tables, compute switching power, map instance current taps, and solve multi-layer resistive PDN IR drop live in WebAssembly." />
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://power-ir.2amlogic.com/" />
   <meta name="theme-color" content="#0b0e13" />
+  <link rel="icon" type="image/webp" href="./assets/brand/2am.webp" />
   <link rel="stylesheet" href="./assets/styles.css" />
 </head>
 <body>
   <div class="shell">
     <header class="topbar">
       <div class="brand-cluster">
-        <a class="brand-wordmark" href="https://2amlogic.com" rel="noopener">2AM LOGIC</a>
-        <span class="brand-sep">/</span>
-        <span class="artifact-title">power-ir</span>
-        <span class="tag-pill accent-orange">MIT</span>
-        <span class="tag-pill">zero external crates</span>
-        <span class="tag-pill">wasm32-wasip1</span>
+        <a class="owl-sign" href="https://2amlogic.com" aria-label="2AM Logic">
+          <span class="owl-stack" aria-hidden="true">
+            <img src="./assets/brand/owl-hero.webp" alt="" class="owl-layer" />
+            <img src="./assets/brand/owl-hero-blink.webp" alt="" class="owl-layer owl-off" />
+          </span>
+        </a>
+        <a class="brand-wordmark" href="https://2amlogic.com">2AM LOGIC</a>
+        <span class="brand-sep">//</span>
+        <span class="instrument-id">power-ir</span>
+        <span class="instrument-tag">LIBERTY POWER &amp; PDN IR-DROP</span>
       </div>
       <div class="topbar-right">
         <div id="engine-status" class="engine-status" data-state="loading" aria-live="polite">
           <span class="status-dot"></span>
-          <span id="status-text" class="status-text">LOADING WASM</span>
-          <span id="status-meta" class="mono" style="color: var(--fog-400);"></span>
+          <span id="status-text" class="status-text">WASM · LOADING</span>
+          <span id="status-meta" class="mono status-meta"></span>
         </div>
-        <a class="nav-link" href="https://github.com/2AMLogic/power-ir" rel="noopener">github.com/2AMLogic/power-ir</a>
+        <a class="gh-link" href="https://github.com/2AMLogic/power-ir" target="_blank" rel="noreferrer">GitHub &#8599;</a>
       </div>
     </header>
 
-    <section class="hero">
-      <h1 class="hero-headline">
-        From-scratch <span class="hl-mono">power-ir</span> gate-level power &amp; resistive PDN IR-drop signoff, running in-browser via pure-<span class="hl-mono">std</span> Rust WebAssembly.
-      </h1>
-      <p class="hero-copy">
-        We built <code class="mono">power-ir</code> with zero third-party Rust crates so physical power and rail-integrity math stays deterministic and inspectable end to end. Sweep supply voltage <code class="mono">V_dd</code> and switching activity below — or edit the Liberty (<code class="mono">.lib</code>), netlist, and multi-layer PDN mesh buffers — to run state-dependent <code class="mono">when</code> leakage, 2D <code class="mono">(slew, load)</code> internal energy interpolation, <code class="mono">0.5&nbsp;&middot;&nbsp;C&nbsp;&middot;&nbsp;V&sup2;&nbsp;&middot;&nbsp;f</code> switching power, <code class="mono">I_tap&nbsp;=&nbsp;P&nbsp;/&nbsp;V_dd</code> current-sink mapping, BFS unpowered-island detection, and sparse conjugate-gradient DC IR-drop solving locally in your browser.
-      </p>
-      <div class="capability-strip">
-        <span class="tag-pill accent-cyan">Liberty .lib Leakage + 2D Internal Energy</span>
-        <span class="tag-pill accent-cyan">Boolean when State Probability</span>
-        <span class="tag-pill accent-cyan">0.5 &middot; C &middot; V&sup2; &middot; f Switching</span>
-        <span class="tag-pill accent-cyan">Sparse CG Multi-Layer PDN IR-Drop</span>
-        <span class="tag-pill accent-cyan">Unpowered Island &amp; KCL Balance Checks</span>
-      </div>
-    </section>
-
-    <section class="control-deck" aria-label="Block presets and operating corner sweep">
-      <div class="panel">
-        <div class="panel-header">
-          <span class="panel-title">Block &amp; PDN Mesh Presets</span>
-          <span id="active-design-badge" class="mono" style="font-size: 11px; color: var(--neon-orange);">design: corner_pad_asic</span>
-        </div>
-        <div class="panel-body">
-          <div id="preset-grid" class="preset-grid" role="group" aria-label="Select power and PDN preset">
-            <button type="button" class="preset-btn active" data-preset="corner_pad_asic">
-              <span class="preset-name">corner_pad_asic</span>
-              <span class="preset-desc">Balanced 4-corner C4 ASIC block (&lt; 25 mV clean drop)</span>
-            </button>
-            <button type="button" class="preset-btn" data-preset="mac_hotspot">
-              <span class="preset-name">mac_hotspot</span>
-              <span class="preset-desc">Localized MAC-array switching burst &amp; strap hotspot</span>
-            </button>
-            <button type="button" class="preset-btn" data-preset="missing_via_island">
-              <span class="preset-name">missing_via_island</span>
-              <span class="preset-desc">Omitted VIA45 stack (unpowered island diagnostic)</span>
-            </button>
-            <button type="button" class="preset-btn" data-preset="clock_spine_ulvt">
-              <span class="preset-name">clock_spine_ulvt</span>
-              <span class="preset-desc">3.2 GHz ULVT clock spine + high-leakage corner sweep</span>
-            </button>
-          </div>
-        </div>
+    <section class="toolbar" aria-label="Block presets and operating corner sweep">
+      <div id="preset-grid" class="preset-pills" role="group" aria-label="Select power and PDN preset">
+        <button type="button" class="preset-pill active" data-preset="corner_pad_asic" title="Balanced 4-corner C4 ASIC block (&lt; 25 mV clean drop)">
+          01 Corner Pad
+        </button>
+        <button type="button" class="preset-pill" data-preset="mac_hotspot" title="Localized MAC-array switching burst and strap hotspot">
+          02 MAC Hotspot
+        </button>
+        <button type="button" class="preset-pill" data-preset="missing_via_island" title="Omitted VIA45 stack (unpowered island diagnostic)">
+          03 Missing Via
+        </button>
+        <button type="button" class="preset-pill" data-preset="clock_spine_ulvt" title="3.2 GHz ULVT clock spine + high-leakage corner sweep">
+          04 ULVT Spine
+        </button>
       </div>
 
-      <div class="panel">
-        <div class="panel-header">
-          <span class="panel-title">Live Corner &amp; Activity Sweep</span>
-          <span id="corner-readout" class="mono" style="font-size: 11px; color: var(--neon-cyan);">0.90 V &middot; 1.00&times; (1.00 GHz)</span>
-        </div>
-        <div class="panel-body sweep-controls">
-          <div class="sweep-row">
-            <span class="sweep-label mono">V_dd</span>
+      <div class="toolbar-controls">
+        <div class="slider-cluster" title="Supply voltage V_dd (V)">
+          <span class="field-label mono">V_dd</span>
+          <input
+            id="vdd-slider"
+            class="sweep-slider"
+            type="range"
+            min="0.65"
+            max="1.20"
+            step="0.01"
+            value="0.90"
+            aria-label="Supply voltage V_dd in volts"
+          />
+          <label class="num-input-wrap">
             <input
-              id="vdd-slider"
-              class="sweep-slider"
-              type="range"
-              min="0.65"
-              max="1.20"
+              id="vdd-number"
+              class="num-input"
+              type="number"
+              min="0.40"
+              max="2.50"
               step="0.01"
               value="0.90"
-              aria-label="Supply voltage V_dd in volts"
+              aria-label="Supply voltage numeric value in volts"
             />
-            <label class="num-input-wrap">
-              <input
-                id="vdd-number"
-                class="num-input"
-                type="number"
-                min="0.40"
-                max="2.50"
-                step="0.01"
-                value="0.90"
-                aria-label="Supply voltage numeric value in volts"
-              />
-              <span class="num-unit">V</span>
-            </label>
-          </div>
-          <div class="sweep-row">
-            <span class="sweep-label mono">Toggle</span>
+            <span class="num-unit">V</span>
+          </label>
+        </div>
+
+        <div class="slider-cluster" title="Switching activity and clock multiplier">
+          <span class="field-label mono">Toggle</span>
+          <input
+            id="toggle-slider"
+            class="sweep-slider"
+            type="range"
+            min="0.05"
+            max="3.00"
+            step="0.05"
+            value="1.00"
+            aria-label="Switching activity and clock multiplier"
+          />
+          <label class="num-input-wrap">
             <input
-              id="toggle-slider"
-              class="sweep-slider"
-              type="range"
-              min="0.05"
-              max="3.00"
+              id="toggle-number"
+              class="num-input"
+              type="number"
+              min="0"
+              max="10"
               step="0.05"
               value="1.00"
-              aria-label="Switching activity and clock multiplier"
+              aria-label="Toggle rate scale factor"
             />
-            <label class="num-input-wrap">
-              <input
-                id="toggle-number"
-                class="num-input"
-                type="number"
-                min="0"
-                max="10"
-                step="0.05"
-                value="1.00"
-                aria-label="Toggle rate scale factor"
-              />
-              <span class="num-unit">&times;</span>
-            </label>
-          </div>
-          <div class="sweep-meta">
-            <div class="boundary-group">
-              <span class="mono" style="color: var(--fog-400);">LUT Out-of-Range:</span>
-              <button type="button" id="boundary-clamp-btn" class="mini-btn active" data-boundary="clamp">Clamp</button>
-              <button type="button" id="boundary-extrap-btn" class="mini-btn" data-boundary="extrapolate">Extrapolate</button>
-            </div>
-            <button id="reset-preset-btn" type="button" class="btn" title="Restore preset defaults">Reset</button>
-          </div>
+            <span class="num-unit">&times;</span>
+          </label>
         </div>
+
+        <div class="seg-group" role="group" aria-label="LUT out-of-range policy">
+          <button type="button" id="boundary-clamp-btn" class="seg-btn active" data-boundary="clamp" title="Clamp out-of-range LUT queries">Clamp</button>
+          <button type="button" id="boundary-extrap-btn" class="seg-btn" data-boundary="extrapolate" title="Extrapolate out-of-range LUT queries">Extrapolate</button>
+        </div>
+
+        <button id="reset-preset-btn" type="button" class="btn" title="Restore preset defaults">Reset</button>
+        <button id="copy-report-btn" type="button" class="btn">Copy JSON</button>
       </div>
     </section>
+
+    <div class="readout-strip mono" aria-label="Power and PDN rail sign-off telemetry">
+      <div class="readout-metrics">
+        <span id="kpi-status-card" class="readout-item" data-alert="loading">
+          <span class="readout-key">RAIL SIGN-OFF</span>
+          <strong id="kpi-status" class="readout-val">--</strong>
+        </span>
+        <span class="readout-sep">&middot;</span>
+        <span id="kpi-drop-card" class="readout-item">
+          <span class="readout-key">WORST IR DROP</span>
+          <strong id="kpi-worst-drop" class="readout-val">--</strong>
+        </span>
+        <span class="readout-sep">&middot;</span>
+        <span class="readout-item">
+          <span class="readout-key">GATE POWER</span>
+          <strong id="kpi-total-power" class="readout-val val-orange">--</strong>
+        </span>
+        <span class="readout-sep">&middot;</span>
+        <span class="readout-item">
+          <span class="readout-key">LEAK/INT/SW</span>
+          <strong id="kpi-power-split" class="readout-val">--</strong>
+        </span>
+        <span class="readout-sep">&middot;</span>
+        <span class="readout-item">
+          <span class="readout-key">SUPPLY I</span>
+          <strong id="kpi-total-current" class="readout-val">--</strong>
+        </span>
+        <span class="readout-sep">&middot;</span>
+        <span class="readout-item">
+          <span class="readout-key">KCL</span>
+          <strong id="kpi-solver" class="readout-val">--</strong>
+        </span>
+      </div>
+      <span id="corner-readout" class="readout-cli">0.90 V &middot; 1.00&times; (1.00 GHz)</span>
+    </div>
 
     <div id="error-banner" class="error-banner" role="alert" hidden></div>
 
     <div id="island-banner" class="island-banner" role="alert" hidden>
       <div class="island-banner-left">
-        <div class="island-banner-title">
-          <span class="tag-pill accent-red">power_ir::pdn::SolveError::Unpowered</span>
-          <span id="island-banner-summary" class="mono">Disconnected power island detected before CG solve</span>
-        </div>
-        <pre id="island-banner-detail" class="island-banner-pre"></pre>
+        <span class="tag-pill accent-red">SolveError::Unpowered</span>
+        <span id="island-banner-summary" class="mono val-red">Disconnected power island detected before CG solve</span>
+        <span id="island-banner-detail" class="mono muted-note"></span>
       </div>
       <div class="island-banner-actions">
-        <button id="stitch-via-btn" type="button" class="btn btn-primary" hidden>Stitch Missing Vias (ECO)</button>
+        <button id="stitch-via-btn" type="button" class="btn btn-primary btn-sm" hidden>Stitch Missing Vias (ECO)</button>
       </div>
     </div>
 
-    <section class="kpi-grid" aria-label="Power and PDN rail sign-off telemetry">
-      <div id="kpi-status-card" class="kpi-card" data-alert="loading">
-        <span class="kpi-label">Rail Sign-Off</span>
-        <span id="kpi-status" class="kpi-value">--</span>
-        <span id="kpi-budget-sub" class="kpi-sub">warn 25 mV / limit 45 mV</span>
-      </div>
-      <div id="kpi-drop-card" class="kpi-card">
-        <span class="kpi-label">Worst DC IR Drop</span>
-        <span id="kpi-worst-drop" class="kpi-value">--</span>
-        <span id="kpi-worst-node" class="kpi-sub">node: --</span>
-      </div>
-      <div class="kpi-card">
-        <span class="kpi-label">Total Gate Power</span>
-        <span id="kpi-total-power" class="kpi-value val-orange">--</span>
-        <span id="kpi-design-counts" class="kpi-sub">-- instances / -- nets</span>
-      </div>
-      <div class="kpi-card">
-        <span class="kpi-label">Leak / Int / Switch</span>
-        <span id="kpi-power-split" class="kpi-value">--</span>
-        <span id="kpi-power-mw-split" class="kpi-sub">-- / -- / -- mW</span>
-      </div>
-      <div class="kpi-card">
-        <span class="kpi-label">Total Supply Current</span>
-        <span id="kpi-total-current" class="kpi-value">--</span>
-        <span id="kpi-rail-loss" class="kpi-sub">I&sup2;R loss: --</span>
-      </div>
-      <div class="kpi-card">
-        <span class="kpi-label">Sparse CG &amp; KCL Balance</span>
-        <span id="kpi-solver" class="kpi-value">--</span>
-        <span id="kpi-solver-sub" class="kpi-sub">residual: --</span>
-      </div>
-    </section>
-
-    <section class="panel mesh-panel" aria-label="Interactive 2D multi-layer PDN IR-drop and branch current heatmap">
-      <div class="panel-header">
-        <div class="mesh-header-left">
-          <span class="panel-title">2D Multi-Layer PDN Mesh: IR-Drop &amp; Branch Current Heatmap</span>
-          <div class="mode-group" role="group" aria-label="Heatmap metric">
-            <button type="button" class="mini-btn active" data-metric="drop">Node IR Drop (mV)</button>
-            <button type="button" class="mini-btn" data-metric="current">Branch Current (mA)</button>
-          </div>
-          <div class="mode-group" role="group" aria-label="Layer visibility">
-            <button type="button" class="mini-btn active" data-layer="all">All (M5 + VIA45 + M4)</button>
-            <button type="button" class="mini-btn" data-layer="M4">M4 Cell Rails</button>
-            <button type="button" class="mini-btn" data-layer="M5">M5 Straps</button>
+    <main class="workbench-split" aria-label="2D PDN floorplan heatmap and tabbed power/hotspot inspector">
+      <section class="panel mesh-pane" aria-label="Interactive 2D multi-layer PDN IR-drop and branch current heatmap">
+        <div class="subpanel-header">
+          <span class="panel-title">2D Multi-Layer PDN Floorplan Heatmap</span>
+          <div class="mesh-controls">
+            <div class="seg-group" role="group" aria-label="Heatmap metric">
+              <button type="button" class="seg-btn active" data-metric="drop">IR Drop (mV)</button>
+              <button type="button" class="seg-btn" data-metric="current">Current (mA)</button>
+            </div>
+            <div class="seg-group" role="group" aria-label="Layer visibility">
+              <button type="button" class="seg-btn active" data-layer="all">All</button>
+              <button type="button" class="seg-btn" data-layer="M4">M4</button>
+              <button type="button" class="seg-btn" data-layer="M5">M5</button>
+            </div>
           </div>
         </div>
-        <div class="graph-legend">
-          <span class="legend-item"><span class="legend-dot dot-cyan"></span>0 mV Clean</span>
-          <span class="legend-item"><span class="legend-dot dot-orange"></span>25 mV Warn</span>
-          <span class="legend-item"><span class="legend-dot dot-red"></span>&ge; 45 mV Hotspot / Island</span>
+
+        <div class="legend-bar mono">
+          <span class="legend-item"><span class="legend-dot step-1"></span>Clean</span>
+          <span class="legend-item"><span class="legend-dot step-2"></span>Low</span>
+          <span class="legend-item"><span class="legend-dot step-3"></span>Elevated</span>
+          <span class="legend-item"><span class="legend-dot step-4"></span>&ge;25 mV Warn</span>
+          <span class="legend-item"><span class="legend-dot step-5"></span>&ge;45 mV Hotspot / Island</span>
           <span class="legend-item"><span class="legend-pad"></span>C4 Pad</span>
           <span class="legend-item"><span class="legend-via"></span>VIA45</span>
         </div>
-      </div>
-      <div class="svg-viewport">
-        <svg
-          id="pdn-svg"
-          class="pdn-svg"
-          viewBox="0 0 1180 480"
-          xmlns="http://www.w3.org/2000/svg"
-          role="img"
-          aria-label="Multi-layer resistive PDN mesh showing M5 vertical straps, VIA45 vias, M4 horizontal cell rails, supply pads, current taps, and IR-drop heatmap"
-        ></svg>
-      </div>
-      <div id="pdn-inspector" class="svg-inspector">
-        <span id="inspector-text">Click any PDN rail node, metal strap, inter-layer via, or C4 supply pad to inspect solved voltages, KCL residuals, branch currents, and mapped gate instances.</span>
-        <span id="inspector-right" class="mono" style="color: var(--fog-400);"></span>
-      </div>
-    </section>
 
-    <section class="dual-tables" aria-label="PDN hotspot rankings">
-      <div class="panel">
-        <div class="panel-header">
-          <span class="panel-title">Top PDN IR-Drop Hotspot Nodes</span>
-          <span id="drop-table-meta" class="mono" style="font-size: 11px; color: var(--fog-400);"></span>
+        <div class="svg-viewport">
+          <svg
+            id="pdn-svg"
+            class="pdn-svg"
+            viewBox="0 0 760 608"
+            xmlns="http://www.w3.org/2000/svg"
+            role="img"
+            aria-label="Multi-layer resistive PDN mesh showing M5 vertical straps, VIA45 vias, M4 horizontal cell rails, supply pads, current taps, and IR-drop heatmap"
+          ></svg>
         </div>
-        <div class="table-scroll">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>#</th>
-                <th>Node</th>
-                <th>Layer</th>
-                <th class="num">V_node (<span class="unit-case">V</span>)</th>
-                <th class="num">IR Drop (<span class="unit-case">mV</span>)</th>
-                <th class="num">% V_dd</th>
-                <th class="num">I_tap (<span class="unit-case">mA</span>)</th>
-              </tr>
-            </thead>
-            <tbody id="top-drops-tbody"></tbody>
-          </table>
-        </div>
-      </div>
 
-      <div class="panel">
-        <div class="panel-header">
-          <span class="panel-title">Highest-Current Straps &amp; Vias</span>
-          <span id="branch-table-meta" class="mono" style="font-size: 11px; color: var(--fog-400);"></span>
+        <div id="pdn-inspector" class="svg-inspector mono">
+          <span id="inspector-text">Click any PDN rail node, metal strap, inter-layer via, or C4 supply pad to inspect solved voltages, KCL residuals, branch currents, and mapped gate instances.</span>
+          <span id="inspector-right" class="muted-note"></span>
         </div>
-        <div class="table-scroll">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>#</th>
-                <th>Flow (From &rarr; To)</th>
-                <th>Kind</th>
-                <th class="num">R (<span class="unit-case">&Omega;</span>)</th>
-                <th class="num">|I| (<span class="unit-case">mA</span>)</th>
-                <th class="num">&Delta;V (<span class="unit-case">mV</span>)</th>
-                <th class="num">I&sup2;R (<span class="unit-case">&mu;W</span>)</th>
-              </tr>
-            </thead>
-            <tbody id="top-branches-tbody"></tbody>
-          </table>
-        </div>
-      </div>
-    </section>
+      </section>
 
-    <section class="panel table-panel" aria-label="Gate-level Liberty power breakdown">
-      <div class="panel-header">
-        <span class="panel-title">Gate-Level Liberty Power Breakdown &amp; PDN Current-Tap Mapping</span>
-        <span id="power-schema-badge" class="mono" style="font-size: 11px; color: var(--neon-cyan);">schema: power-ir/power-report/1</span>
-      </div>
-      <div id="hierarchy-strip" class="hierarchy-strip" aria-label="Hierarchy power rollups"></div>
-      <div class="table-scroll">
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th>#</th>
-              <th>Instance</th>
-              <th>Liberty Cell</th>
-              <th>PDN Tap Node</th>
-              <th>Driven Net</th>
-              <th class="num">Load (<span class="unit-case">pF</span>)</th>
-              <th class="num">Leakage (<span class="unit-case">&mu;W</span>)</th>
-              <th class="num">Internal (<span class="unit-case">&mu;W</span>)</th>
-              <th class="num">Switching (<span class="unit-case">&mu;W</span>)</th>
-              <th class="num">Total (<span class="unit-case">mW</span>)</th>
-              <th class="num">I_tap (<span class="unit-case">mA</span>)</th>
-              <th class="num">Share</th>
-            </tr>
-          </thead>
-          <tbody id="power-instances-tbody"></tbody>
-        </table>
-      </div>
-    </section>
+      <aside class="panel inspector-pane" aria-label="Hotspots, gate-level power, and editable Liberty/JSON buffers">
+        <div class="tab-bar">
+          <div id="inspector-tabs" class="tabs-left" role="tablist" aria-label="Inspector views">
+            <button type="button" class="inspector-tab-btn active" role="tab" aria-selected="true" data-view="hotspots">
+              Hotspots &amp; Straps
+            </button>
+            <button type="button" class="inspector-tab-btn" role="tab" aria-selected="false" data-view="power">
+              Gate-Level Power
+            </button>
+            <button type="button" class="inspector-tab-btn" role="tab" aria-selected="false" data-view="source">
+              Source (.lib / JSON)
+            </button>
+          </div>
+        </div>
 
-    <section class="panel editor-panel" aria-label="Editable Liberty, Gate Netlist JSON, and PDN Mesh JSON buffers">
-      <div class="tab-bar">
-        <div class="tabs-left" role="tablist" aria-label="Source buffer tabs">
-          <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="liberty">Liberty (.lib)</button>
-          <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="netlist">Gate Netlist &amp; Activity (.json)</button>
-          <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="pdn">PDN Mesh (.json)</button>
-        </div>
-        <div class="editor-actions">
-          <button id="copy-report-btn" type="button" class="btn">Copy power-ir Report JSON</button>
-          <button id="reanalyze-btn" type="button" class="btn btn-primary">Re-analyze in WASM</button>
-        </div>
-      </div>
-      <textarea
-        id="source-editor"
-        class="source-editor"
-        spellcheck="false"
-        autocapitalize="off"
-        autocomplete="off"
-        aria-label="Editable Liberty or JSON input buffer"
-      ></textarea>
-      <div class="editor-footer">
-        <span id="editor-hint">Editing Liberty (.lib) buffer. Press Cmd/Ctrl+Enter or click Re-analyze in WASM to run.</span>
-        <span id="wasm-size-readout">power_ir_wasm.wasm</span>
-      </div>
-    </section>
+        <div id="view-hotspots" class="inspector-view">
+          <div class="split-table-half">
+            <div class="subpanel-header">
+              <span class="panel-title">Top PDN IR-Drop Hotspot Nodes</span>
+              <span id="drop-table-meta" class="mono muted-note"></span>
+            </div>
+            <div class="table-scroll half-scroll">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>#</th>
+                    <th>Node</th>
+                    <th>Layer</th>
+                    <th class="num">V_node</th>
+                    <th class="num">Drop (<span class="unit-case">mV</span>)</th>
+                    <th class="num">% V_dd</th>
+                    <th class="num">I_tap (<span class="unit-case">mA</span>)</th>
+                  </tr>
+                </thead>
+                <tbody id="top-drops-tbody"></tbody>
+              </table>
+            </div>
+          </div>
 
-    <section class="scope-grid" aria-label="Current power-ir capabilities and roadmap">
-      <div class="panel">
-        <div class="panel-header">
-          <span class="panel-title">Implemented Today in power-ir (Live in WASM Above)</span>
+          <div class="split-table-half" style="border-top: 1px solid var(--night-700);">
+            <div class="subpanel-header">
+              <span class="panel-title">Highest-Current Straps &amp; Vias</span>
+              <span id="branch-table-meta" class="mono muted-note"></span>
+            </div>
+            <div class="table-scroll half-scroll">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>#</th>
+                    <th>Flow</th>
+                    <th>Layer</th>
+                    <th class="num">R (&Omega;)</th>
+                    <th class="num">|I| (<span class="unit-case">mA</span>)</th>
+                    <th class="num">&Delta;V (<span class="unit-case">mV</span>)</th>
+                    <th class="num">I&sup2;R (<span class="unit-case">&mu;W</span>)</th>
+                  </tr>
+                </thead>
+                <tbody id="top-branches-tbody"></tbody>
+              </table>
+            </div>
+          </div>
         </div>
-        <div class="panel-body">
-          <ul class="scope-list">
-            <li><strong>power_ir::pdn</strong>: Multi-layer resistive rail segments, inter-layer vias, ideal &amp; Thevenin supply pads, pre-solve BFS unpowered-island detection, sparse CSR Jacobi-preconditioned conjugate-gradient DC IR-drop solve (<code class="mono">G v = i</code>), and Neumaier-compensated branch/pad current recovery with KCL conservation and power-balance verification.</li>
-            <li><strong>power_ir::liberty</strong>: Clean-room Liberty power reader with SI normalization (<code class="mono">capacitive_load_unit &times; voltage_unit&sup2;</code> internal energy), 1D/2D <code class="mono">lu_table_template</code> and <code class="mono">power_lut_template</code> bilinear interpolation (<code class="mono">Clamp</code> / <code class="mono">Extrapolate</code>), <code class="mono">cell_leakage_power</code>, and conditional <code class="mono">leakage_power</code> / <code class="mono">internal_power</code> tables.</li>
-            <li><strong>power_ir::power</strong>: State-dependent boolean <code class="mono">when</code> probability evaluation, multi-arc transition energy weighting, <code class="mono">0.5 &middot; C_load &middot; V_dd&sup2; &middot; f_toggle</code> net switching power, canonical order-independent <code class="mono">power-ir/power-report/1</code> hierarchy JSON rollups, and <code class="mono">I_tap = P / V_dd</code> PDN current-tap export.</li>
-          </ul>
-        </div>
-      </div>
 
-      <div class="panel">
-        <div class="panel-header">
-          <span class="panel-title">On the Roadmap (ROADMAP.md)</span>
+        <div id="view-power" class="inspector-view" hidden>
+          <div class="subpanel-header">
+            <span class="panel-title">Liberty Power Breakdown</span>
+            <span id="power-schema-badge" class="mono val-cyan">schema: power-ir/power-report/1</span>
+          </div>
+          <div id="hierarchy-strip" class="hierarchy-strip" aria-label="Hierarchy power rollups"></div>
+          <div class="table-scroll full-scroll">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Instance</th>
+                  <th>Cell</th>
+                  <th>Tap</th>
+                  <th class="num">L / I / S (<span class="unit-case">&mu;W</span>)</th>
+                  <th class="num">Total (<span class="unit-case">mW</span>)</th>
+                  <th class="num">I_tap (<span class="unit-case">mA</span>)</th>
+                  <th class="num">Share</th>
+                </tr>
+              </thead>
+              <tbody id="power-instances-tbody"></tbody>
+            </table>
+          </div>
         </div>
-        <div class="panel-body">
-          <ul class="scope-list limits">
-            <li><strong>Electromigration (EM) margin signoff</strong>: Per-layer wire and via current-density checks with Black's-law temperature derating, bounded JSON hotspot rankings for <code class="mono">klayout-tools</code>, and the first standalone CLI entrypoint.</li>
-            <li><strong>External black-box differential suites</strong>: Automated differential verification harnesses against <code class="mono">ngspice</code> DC/transient resistive-capacitive meshes and OpenROAD <code class="mono">psm</code>, sharing zero oracle source code.</li>
-            <li><strong>Transient RLC / decap rail-droop solver</strong>: Backward-Euler and TR-BDF2 time-stepping over distributed on-die decoupling capacitance and package RLC networks driven by cycle-accurate switching waveforms.</li>
-            <li><strong>LEF/DEF + SPEF &amp; wavequery bridges</strong>: Routed DEF <code class="mono">SPECIALNETS</code> power-grid extraction and direct <code class="mono">wavequery</code> toggle/duty activity ingestion coordinated across the 2AM Logic EDA stack.</li>
-          </ul>
+
+        <div id="view-source" class="inspector-view" hidden>
+          <div class="source-subbar">
+            <div class="source-subtabs" role="tablist" aria-label="Source buffer tabs">
+              <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="liberty">Liberty (.lib)</button>
+              <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="netlist">Netlist (.json)</button>
+              <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="pdn">PDN Mesh (.json)</button>
+            </div>
+            <button id="reanalyze-btn" type="button" class="btn btn-primary btn-sm">Re-analyze</button>
+          </div>
+          <textarea
+            id="source-editor"
+            class="source-editor mono"
+            spellcheck="false"
+            autocapitalize="off"
+            autocomplete="off"
+            aria-label="Editable Liberty or JSON input buffer"
+          ></textarea>
+          <div class="editor-footer mono">
+            <span id="editor-hint">Editing Liberty (.lib) · Cmd/Ctrl+Enter to run</span>
+          </div>
         </div>
-      </div>
-    </section>
+      </aside>
+    </main>
 
     <footer class="site-footer">
-      <span><a href="https://2amlogic.com" rel="noopener">Two AM Logic, Inc.</a> / <code class="mono">power-ir</code> MIT-licensed Rust power &amp; PDN rail-integrity engine</span>
-      <span><a href="https://github.com/2AMLogic/power-ir" rel="noopener">Source &amp; Roadmap on GitHub</a></span>
+      <span><span class="mono">power-ir</span> &middot; MIT &middot; 2AM Logic &middot; <span id="wasm-size-readout" class="mono">power_ir_wasm.wasm</span></span>
+      <span><a href="https://github.com/2AMLogic/power-ir" target="_blank" rel="noreferrer">GitHub</a> &middot; <a href="https://2amlogic.com">2amlogic.com</a></span>
     </footer>
   </div>
 

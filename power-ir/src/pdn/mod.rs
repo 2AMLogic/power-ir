@@ -11,15 +11,94 @@
 //! positive-definite conductance system `G v = i` with a Jacobi-preconditioned
 //! conjugate gradient (Hestenes and Stiefel, 1952). Matrix storage is sparse
 //! (compressed rows) throughout.
+//!
+//! [`Model::ir_drop_report`] summarizes a solution against a nominal supply
+//! voltage as an [`IrDropReport`], whose JSON lists the worst-drop nodes.
 
 use std::collections::VecDeque;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 mod currents;
+mod report;
 mod solve;
 
 pub use currents::{Balance, Currents, CurrentsError, PadCurrent};
+pub use report::{IrDropReport, NodeDrop, ReportError};
+
+fn by_magnitude(a: &f64, b: &f64) -> std::cmp::Ordering {
+    a.abs().total_cmp(&b.abs()).then_with(|| a.total_cmp(b))
+}
+
+/// The exact sum of `terms`, rounded once to the nearest `f64` with ties to
+/// even. A small term therefore survives the cancellation of much larger ones,
+/// and the result does not depend on the order of the terms. Returns NaN for a
+/// non-finite term and an infinity when the sum is out of range.
+///
+/// The sum is held as a signed integer in units of 2^-1074, the spacing of the
+/// smallest `f64`, so no addition rounds or overflows.
+fn reproducible_sum(terms: &[f64]) -> f64 {
+    // 32-bit digits, least significant first, spanning every finite `f64` with
+    // room for carries. The spare upper half of each `i64` defers carrying for
+    // up to 2^31 terms.
+    const DIGITS: usize = 70;
+    const LOW: i64 = u32::MAX as i64;
+    let mut digits = [0_i64; DIGITS];
+    for &term in terms {
+        if !term.is_finite() {
+            return f64::NAN;
+        }
+        let bits = term.to_bits();
+        let exponent = ((bits >> 52) & 0x7ff) as usize;
+        let fraction = bits & ((1 << 52) - 1);
+        let (mantissa, shift) = match exponent {
+            0 => (fraction, 0),
+            _ => (fraction | 1 << 52, exponent - 1),
+        };
+        let spread = u128::from(mantissa) << (shift % 32);
+        for k in 0..3 {
+            let chunk = (spread >> (32 * k)) as i64 & LOW;
+            digits[shift / 32 + k] += if term < 0.0 { -chunk } else { chunk };
+        }
+    }
+
+    // Leaves every digit in `0..2^32`; the returned carry is -1 when negative.
+    let carry_up = |digits: &mut [i64; DIGITS]| {
+        digits.iter_mut().fold(0, |carry, digit| {
+            let value = *digit + carry;
+            *digit = value & LOW;
+            value >> 32
+        })
+    };
+    let negative = carry_up(&mut digits) < 0;
+    if negative {
+        digits.iter_mut().for_each(|digit| *digit = -*digit);
+        carry_up(&mut digits);
+    }
+
+    let bit = |i: usize| (digits[i / 32] >> (i % 32)) as u64 & 1;
+    let Some(top) = (0..32 * DIGITS).rev().find(|&i| bit(i) == 1) else {
+        return 0.0;
+    };
+    // Keep 53 bits from the top. Below that the integer is the encoding itself.
+    let shift = top.saturating_sub(52);
+    let mut mantissa = (shift..=top).rev().fold(0, |m, i| m << 1 | bit(i));
+    if shift > 0
+        && bit(shift - 1) == 1
+        && (mantissa & 1 == 1 || (0..shift - 1).any(|i| bit(i) == 1))
+    {
+        mantissa += 1;
+    }
+    // The implicit leading bit of `mantissa`, and any carry out of rounding,
+    // add into the exponent field.
+    let encoded = ((shift as u64) << 52) + mantissa;
+    let magnitude = f64::from_bits(encoded.min(f64::INFINITY.to_bits()));
+    if negative {
+        -magnitude
+    } else {
+        magnitude
+    }
+}
 
 /// Bound on how many unpowered components a [`SolveError`] message lists.
 pub const MAX_LISTED_ISLANDS: usize = 8;
@@ -553,7 +632,8 @@ impl Model {
                         });
                     }
                     match fixed[i] {
-                        None => fixed[i] = Some(volts),
+                        // Both signs of zero describe the same boundary voltage.
+                        None => fixed[i] = Some(if volts == 0.0 { 0.0 } else { volts }),
                         Some(previous) if previous == volts => {}
                         Some(previous) => {
                             return Err(SolveError::InconsistentPads {
@@ -728,5 +808,30 @@ impl DcSolution {
     /// The relative tolerance the residual was held to.
     pub fn tolerance(&self) -> f64 {
         self.tolerance
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reproducible_sum;
+
+    #[test]
+    fn reproducible_sum_rounds_the_exact_total_once() {
+        let half_ulp = f64::EPSILON / 2.0;
+        let tiny = f64::from_bits(1);
+        for sign in [-1.0, 1.0] {
+            for (terms, expected) in [
+                // Ties go to even; anything beyond a tie rounds away.
+                (vec![1.0, half_ulp], 1.0),
+                (vec![1.0 + f64::EPSILON, half_ulp], 1.0 + 2.0 * f64::EPSILON),
+                (vec![1.0, half_ulp, tiny], 1.0 + f64::EPSILON),
+                (vec![f64::MAX, tiny, -f64::MAX], tiny),
+                (vec![f64::MIN_POSITIVE, -tiny], f64::MIN_POSITIVE - tiny),
+                (vec![f64::MAX, f64::MAX], f64::INFINITY),
+            ] {
+                let terms: Vec<f64> = terms.iter().map(|term| sign * term).collect();
+                assert_eq!(reproducible_sum(&terms), sign * expected, "{terms:?}");
+            }
+        }
     }
 }

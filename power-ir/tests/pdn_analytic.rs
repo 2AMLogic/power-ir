@@ -1,12 +1,15 @@
-//! Analytical checks for the resistive PDN DC solver.
+//! Analytical checks for the resistive PDN DC solver and its IR-drop report.
 //!
 //! Every expected voltage is a closed-form value derived by hand, or comes from
 //! an independent dense Gaussian-elimination reference, so the solver is never
 //! compared against its own arithmetic.
 
+use std::cmp::Ordering;
+
 use power_ir::pdn::{
-    DcSolution, ElementKind, ElementRef, Field, Island, Model, NodeId, NodeLabel, Pad, SolveError,
-    SolveOptions, MAX_LISTED_ISLANDS, MAX_LISTED_ISLAND_NODES,
+    DcSolution, ElementKind, ElementRef, Field, IrDropReport, Island, Model, NodeDrop, NodeId,
+    NodeLabel, Pad, ReportError, SolveError, SolveOptions, MAX_LISTED_ISLANDS,
+    MAX_LISTED_ISLAND_NODES,
 };
 
 /// Largest accepted deviation from a closed-form voltage, in volts.
@@ -33,7 +36,7 @@ fn norm2(values: &[f64]) -> f64 {
 
 /// `assert_eq!` for errors: NaN never equals itself, so compare the Debug
 /// rendering too.
-fn assert_error(actual: SolveError, expected: SolveError) {
+fn assert_error<T: PartialEq + std::fmt::Debug>(actual: T, expected: T) {
     let rendered = format!("{actual:?}");
     assert!(
         actual == expected || rendered == format!("{expected:?}"),
@@ -903,4 +906,601 @@ fn non_convergence_is_reported() {
         max_iterations: 100,
     };
     assert!(model.solve(&relaxed).is_ok());
+}
+
+fn assert_within(actual: f64, expected: f64, tolerance: f64, what: &str) {
+    assert!(
+        (actual - expected).abs() <= tolerance,
+        "{what}: got {actual}, expected {expected}"
+    );
+}
+
+/// Solves `model`, reports it and decodes its JSON again, so every check
+/// reads what a consumer of the JSON reads.
+fn decoded_report(model: &Model, supply_volts: f64, max_items: usize) -> IrDropReport {
+    let solution = model.solve(&SolveOptions::default()).expect("model solves");
+    let report = model
+        .ir_drop_report(&solution, supply_volts, max_items)
+        .expect("the supply voltage is valid");
+    let decoded: IrDropReport =
+        serde_json::from_str(&report.to_json()).expect("the report JSON decodes");
+    assert_eq!(decoded, report, "the JSON carries the report");
+    decoded
+}
+
+fn assert_drop(
+    entry: &NodeDrop,
+    supply_volts: f64,
+    index: usize,
+    name: &str,
+    voltage: f64,
+    drop_mv: f64,
+    drop_percent: f64,
+) {
+    assert_eq!((entry.index, entry.name.as_str()), (index, name));
+    assert_within(entry.voltage, voltage, VOLTS_TOL, "voltage");
+    assert_within(entry.drop_mv, drop_mv, VOLTS_TOL * 1e3, "drop in mV");
+    assert_within(
+        entry.drop_percent,
+        drop_percent,
+        VOLTS_TOL * 1e2 / supply_volts,
+        "drop in percent",
+    );
+}
+
+/// The list is ranked by descending drop, and equal drops by node index.
+fn assert_ranked(report: &IrDropReport) {
+    for pair in report.worst_drop_nodes.windows(2) {
+        let first_drop = report.supply_volts - pair[0].voltage;
+        let second_drop = report.supply_volts - pair[1].voltage;
+        let order = first_drop.total_cmp(&second_drop);
+        assert_ne!(
+            order,
+            Ordering::Less,
+            "{} mV at node {} follows {} mV",
+            pair[1].drop_mv,
+            pair[1].index,
+            pair[0].drop_mv
+        );
+        if order == Ordering::Equal {
+            assert!(
+                pair[0].index < pair[1].index,
+                "tied drops list node {} before node {}",
+                pair[0].index,
+                pair[1].index
+            );
+        }
+    }
+}
+
+#[test]
+fn report_of_ideal_supply_ladder_matches_hand_calculation() {
+    // The ladder of `ladder_with_distributed_sinks_matches_closed_form`:
+    // v[k] = 1 V minus 0.02 * 1.5, 0.05 * 1.4, 0.01 * 1.2, 0.1 * 0.8 and
+    // 0.03 * 0.5 V along the rail.
+    let (segment_ohms, sink_amps, supply_volts) = (
+        [0.02, 0.05, 0.01, 0.1, 0.03],
+        [0.1, 0.2, 0.4, 0.3, 0.5],
+        1.0,
+    );
+    let mut model = Model::new();
+    let rail: Vec<NodeId> = (0..=segment_ohms.len())
+        .map(|k| model.add_node(format!("rail{k}")))
+        .collect();
+    model.add_ideal_pad(rail[0], supply_volts);
+    for (k, &ohms) in segment_ohms.iter().enumerate() {
+        model.add_segment(rail[k], rail[k + 1], ohms);
+    }
+    for (k, &amps) in sink_amps.iter().enumerate() {
+        model.add_current_sink(rail[k + 1], amps);
+    }
+
+    let report = decoded_report(&model, supply_volts, rail.len());
+    assert_eq!(report.supply_volts, supply_volts);
+    assert_eq!(report.node_count, rail.len());
+    assert_within(
+        report.min_voltage.unwrap(),
+        0.793,
+        VOLTS_TOL,
+        "minimum voltage",
+    );
+    assert_within(
+        report.max_voltage.unwrap(),
+        1.0,
+        VOLTS_TOL,
+        "maximum voltage",
+    );
+    assert_within(report.supply_current_a, 1.5, VOLTS_TOL, "supply current");
+    assert_drop(
+        report.worst_drop.as_ref().unwrap(),
+        supply_volts,
+        5,
+        "rail5",
+        0.793,
+        207.0,
+        20.7,
+    );
+
+    let expected = [
+        (5, "rail5", 0.793),
+        (4, "rail4", 0.808),
+        (3, "rail3", 0.888),
+        (2, "rail2", 0.9),
+        (1, "rail1", 0.97),
+        (0, "rail0", 1.0),
+    ];
+    assert_eq!(report.worst_drop_nodes.len(), expected.len());
+    for (entry, (index, name, voltage)) in report.worst_drop_nodes.iter().zip(expected) {
+        let drop_mv = (supply_volts - voltage) * 1e3;
+        assert_drop(
+            entry,
+            supply_volts,
+            index,
+            name,
+            voltage,
+            drop_mv,
+            drop_mv / 10.0,
+        );
+    }
+    assert_ranked(&report);
+}
+
+#[test]
+fn report_of_thevenin_supply_chain_matches_hand_calculation() {
+    // The chain of `via_and_thevenin_pad_match_closed_form`, with 0.5 A
+    // injected into the bottom node and a 0.25 A tap on the grounded pad
+    // node.  KCL of the four free nodes, scaled by 0.05, 0.1, 0.1 and
+    // 0.25 ohm:
+    //   2 v_src - v_top = 1
+    //   3 v_top - 2 v_src - v_bot = 0
+    //   3 v_bot - v_top - 2 v_tap = 0.05
+    //   6 v_tap - 5 v_bot = -0.5
+    // so v_src = 0.865 V, v_top = 0.73 V, v_bot = 0.46 V and v_tap = 0.3 V.
+    let (source_volts, source_ohms, top_ohms, via_ohms, bottom_ohms, return_ohms) =
+        (1.0, 0.05, 0.05, 0.10, 0.05, 0.25);
+    let (tap_amps, injected_amps, pad_tap_amps) = (2.0, 0.5, 0.25);
+    let mut model = Model::new();
+    let src = model.add_node("M9[src]");
+    let top = model.add_node("M9[top]");
+    let bot = model.add_node("M5[bot]");
+    let tap = model.add_node("M5[tap]");
+    let gnd = model.add_node("VSS[gnd]");
+    model.add_thevenin_pad(src, source_volts, source_ohms);
+    model.add_segment(src, top, top_ohms);
+    model.add_via(top, bot, via_ohms);
+    model.add_segment(bot, tap, bottom_ohms);
+    model.add_segment(tap, gnd, return_ohms);
+    model.add_ideal_pad(gnd, 0.0);
+    model.add_current_sink(tap, tap_amps);
+    model.add_current_sink(bot, -injected_amps);
+    model.add_current_sink(gnd, pad_tap_amps);
+
+    // Against a 0.8 V nominal supply the source node lies above the
+    // reference and takes a negative drop, while the grounded pad node
+    // drops the whole nominal supply.
+    let supply_volts = 0.8;
+    let report = decoded_report(&model, supply_volts, model.node_count());
+    assert_within(
+        report.min_voltage.unwrap(),
+        0.0,
+        VOLTS_TOL,
+        "minimum voltage",
+    );
+    assert_within(
+        report.max_voltage.unwrap(),
+        0.865,
+        VOLTS_TOL,
+        "maximum voltage",
+    );
+    assert_within(
+        report.supply_current_a,
+        tap_amps - injected_amps + pad_tap_amps,
+        VOLTS_TOL,
+        "supply current",
+    );
+    assert_drop(
+        report.worst_drop.as_ref().unwrap(),
+        supply_volts,
+        4,
+        "VSS[gnd]",
+        0.0,
+        800.0,
+        100.0,
+    );
+
+    let expected = [
+        (4, "VSS[gnd]", 0.0),
+        (3, "M5[tap]", 0.3),
+        (2, "M5[bot]", 0.46),
+        (1, "M9[top]", 0.73),
+        (0, "M9[src]", 0.865),
+    ];
+    assert_eq!(report.worst_drop_nodes.len(), expected.len());
+    for (entry, (index, name, voltage)) in report.worst_drop_nodes.iter().zip(expected) {
+        let drop_mv = (supply_volts - voltage) * 1e3;
+        assert_drop(
+            entry,
+            supply_volts,
+            index,
+            name,
+            voltage,
+            drop_mv,
+            drop_mv / supply_volts / 10.0,
+        );
+    }
+    assert_ranked(&report);
+}
+
+#[test]
+fn report_json_is_byte_identical_across_repeated_and_reconstructed_models() {
+    let model = two_layer_mesh();
+    let solution = model.solve(&SolveOptions::default()).expect("mesh solves");
+    let json = |max_items: usize| {
+        model
+            .ir_drop_report(&solution, 1.0, max_items)
+            .expect("the supply voltage is valid")
+            .to_json()
+    };
+    assert_eq!(json(5), json(5));
+
+    // A second construction mints new node identifiers; none may leak.
+    let copy = two_layer_mesh();
+    let copy_solution = copy.solve(&SolveOptions::default()).expect("mesh solves");
+    let copy_json = copy
+        .ir_drop_report(&copy_solution, 1.0, 5)
+        .expect("the supply voltage is valid")
+        .to_json();
+    assert_eq!(json(5), copy_json);
+
+    // An ideal pad holds the same voltage regardless of tap insertion order.
+    // Both the positive-only and signed sums must serialize identically.
+    let pad_report = |currents: [f64; 3]| {
+        let mut model = Model::new();
+        let pad = model.add_node("pad");
+        model.add_ideal_pad(pad, 1.0);
+        for current in currents {
+            model.add_current_sink(pad, current);
+        }
+        decoded_report(&model, 1.0, 1)
+    };
+    for (currents, expected) in [([0.1, 0.2, 0.3], 0.6), ([0.1, 0.2, -0.3], 0.0)] {
+        let report = pad_report(currents);
+        let mut reversed = currents;
+        reversed.reverse();
+        assert_eq!(report.to_json(), pad_report(reversed).to_json());
+        assert_within(
+            report.supply_current_a,
+            expected,
+            VOLTS_TOL,
+            "supply current",
+        );
+    }
+}
+
+#[test]
+fn reordering_taps_preserves_the_worst_free_node_and_report_json() {
+    let report = |taps_on_a: [f64; 2]| {
+        let mut model = Model::new();
+        for (name, taps) in [("a", taps_on_a), ("b", [0.1, 0.2])] {
+            let node = model.add_node(name);
+            model.add_thevenin_pad(node, 1.0, 1.0);
+            for amps in taps {
+                model.add_current_sink(node, amps);
+            }
+        }
+        decoded_report(&model, 1.0, 1)
+    };
+
+    let forward = report([0.1, 0.2]);
+    let reversed = report([0.2, 0.1]);
+    assert_eq!(forward.to_json(), reversed.to_json());
+    let worst = forward.worst_drop.as_ref().unwrap();
+    assert_drop(worst, 1.0, 0, "a", 0.7, 300.0, 30.0);
+    assert_eq!(
+        forward.worst_drop_nodes.as_slice(),
+        std::slice::from_ref(worst)
+    );
+}
+
+#[test]
+fn reordering_zero_volt_ideal_pads_preserves_report_json() {
+    let report = |voltages: [f64; 2]| {
+        let mut model = Model::new();
+        let ground = model.add_node("ground");
+        for volts in voltages {
+            model.add_ideal_pad(ground, volts);
+        }
+        decoded_report(&model, 1.0, 1).to_json()
+    };
+    assert_eq!(report([0.0, -0.0]), report([-0.0, 0.0]));
+}
+
+#[test]
+fn tied_drops_rank_by_node_index() {
+    // One pad feeds three identical 0.1 ohm branches that each draw 1 A, so
+    // all three far ends sit at 0.9 V, and a second pad has no drop at all.
+    let mut model = Model::new();
+    let pad = model.add_node("pad");
+    let ends: Vec<NodeId> = (0..3).map(|k| model.add_node(format!("end{k}"))).collect();
+    model.add_ideal_pad(pad, 1.0);
+    for &end in &ends {
+        model.add_segment(pad, end, 0.1);
+        model.add_current_sink(end, 1.0);
+    }
+    let spare = model.add_node("spare");
+    model.add_ideal_pad(spare, 1.0);
+
+    let report = decoded_report(&model, 1.0, model.node_count());
+    let ranked: Vec<usize> = report
+        .worst_drop_nodes
+        .iter()
+        .map(|entry| entry.index)
+        .collect();
+    assert_eq!(ranked, [1, 2, 3, 0, 4]);
+    assert_drop(
+        &report.worst_drop_nodes[0],
+        1.0,
+        1,
+        "end0",
+        0.9,
+        100.0,
+        10.0,
+    );
+    assert_drop(&report.worst_drop_nodes[4], 1.0, 4, "spare", 1.0, 0.0, 0.0);
+    assert_ranked(&report);
+}
+
+#[test]
+fn worst_drop_list_is_bounded_without_touching_the_summary() {
+    let model = two_layer_mesh();
+    let node_count = model.node_count();
+    let full = decoded_report(&model, 1.0, node_count);
+    assert!(!full.truncated);
+    assert_eq!(full.worst_drop_nodes.len(), node_count);
+    assert_ranked(&full);
+
+    let below = node_count - 1;
+    for (max_items, listed, truncated) in [
+        (0, 0, true),
+        (1, 1, true),
+        (below, below, true),
+        (node_count, node_count, false),
+        (node_count + 5, node_count, false),
+    ] {
+        let report = decoded_report(&model, 1.0, max_items);
+        assert_eq!(report.max_items, max_items);
+        assert_eq!(report.truncated, truncated, "max_items = {max_items}");
+        assert_eq!(
+            report.worst_drop_nodes.len(),
+            listed,
+            "max_items = {max_items}"
+        );
+        assert_eq!(
+            report.worst_drop_nodes,
+            full.worst_drop_nodes[..listed],
+            "max_items = {max_items}"
+        );
+        assert_eq!(report.supply_volts, full.supply_volts);
+        assert_eq!(report.node_count, full.node_count);
+        assert_eq!(report.min_voltage, full.min_voltage);
+        assert_eq!(report.max_voltage, full.max_voltage);
+        assert_eq!(report.worst_drop, full.worst_drop);
+        assert_eq!(report.supply_current_a, full.supply_current_a);
+    }
+}
+
+#[test]
+fn empty_solution_reports_an_empty_list_and_null_metrics() {
+    let model = Model::new();
+    let solution = model
+        .solve(&SolveOptions::default())
+        .expect("empty model solves");
+    let report = model
+        .ir_drop_report(&solution, 1.0, 10)
+        .expect("the supply voltage is valid");
+    assert_eq!(
+        report.to_json(),
+        r#"{"supply_volts":1.0,"node_count":0,"min_voltage":null,"max_voltage":null,"worst_drop":null,"supply_current_a":0.0,"max_items":10,"truncated":false,"worst_drop_nodes":[]}"#
+    );
+    assert_eq!(report.node_count, 0);
+    assert_eq!(report.min_voltage, None);
+    assert_eq!(report.max_voltage, None);
+    assert_eq!(report.worst_drop, None);
+    assert!(report.supply_current_a == 0.0);
+    assert!(!report.truncated);
+    assert!(report.worst_drop_nodes.is_empty());
+}
+
+#[test]
+fn report_rejects_a_non_positive_or_non_finite_supply_voltage() {
+    let (model, _, _) = grounded_grid();
+    let solution = model.solve(&SolveOptions::default()).expect("grid solves");
+    for supply_volts in [0.0, -0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_error(
+            model
+                .ir_drop_report(&solution, supply_volts, 4)
+                .unwrap_err(),
+            ReportError::InvalidSupplyVoltage { supply_volts },
+        );
+    }
+    let error = model
+        .ir_drop_report(&solution, 0.0, 4)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("finite and positive") && error.contains("0"),
+        "{error}"
+    );
+}
+
+#[test]
+fn report_rejects_the_solution_of_another_model() {
+    let (model, _, _) = grounded_grid();
+    let solution = model.solve(&SolveOptions::default()).expect("grid solves");
+    let (other, _, _) = grounded_grid();
+    assert_error(
+        other.ir_drop_report(&solution, 1.0, 4).unwrap_err(),
+        ReportError::UnknownNode { index: 0 },
+    );
+    let error = other
+        .ir_drop_report(&solution, 1.0, 4)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("index 0"), "{error}");
+}
+
+#[test]
+fn report_rejects_metrics_that_are_not_finite() {
+    // A pad at 1 V reported against the smallest positive nominal supply
+    // overflows its percentage.
+    let mut model = Model::new();
+    let pad = model.add_node("pad");
+    model.add_ideal_pad(pad, 1.0);
+    let solution = model.solve(&SolveOptions::default()).expect("model solves");
+    assert_error(
+        model
+            .ir_drop_report(&solution, f64::MIN_POSITIVE, 4)
+            .unwrap_err(),
+        ReportError::NonFinite { node: Some(0) },
+    );
+    let error = model
+        .ir_drop_report(&solution, f64::MIN_POSITIVE, 4)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("not finite") && error.contains("index 0"),
+        "{error}"
+    );
+}
+
+#[test]
+fn balanced_current_taps_cancel_exactly() {
+    // Three +0.1 A and three -0.1 A taps on one node behind a huge Thevenin
+    // resistance cancel exactly, so the node stays at the 0 V pad voltage.
+    let mut model = Model::new();
+    let x = model.add_node("x");
+    model.add_thevenin_pad(x, 0.0, 1e12);
+    for _ in 0..3 {
+        model.add_current_sink(x, 0.1);
+        model.add_current_sink(x, -0.1);
+    }
+    let solution = model.solve(&SolveOptions::default()).expect("solves");
+    assert!(volts(&solution, x).abs() < 1e-12, "{}", volts(&solution, x));
+    let report = model.ir_drop_report(&solution, 1.0, 1).expect("report");
+    assert_eq!(report.supply_current_a, 0.0);
+}
+
+#[test]
+fn large_opposing_current_taps_cancel_in_the_solver_and_report() {
+    let large = 2.0_f64.powi(1023);
+    // The intermediate sum of either sign alone overflows. Include an
+    // unequal-magnitude case with a small nonzero residual as well.
+    for (currents, expected) in [
+        (vec![1e308, -1e308, 1e308, -1e308], 0.0),
+        (vec![large, large, -1.5 * large, -0.5 * large, 0.25], 0.25),
+        // Each pair cancels exactly, but their rounding errors dwarf the load.
+        (vec![1e32, -1e32, 1e32, -1e32, 1e32, -1e32, 0.25], 0.25),
+    ] {
+        for ideal in [false, true] {
+            let mut json = None;
+            for reverse in [false, true] {
+                let mut model = Model::new();
+                let x = model.add_node("x");
+                if ideal {
+                    model.add_ideal_pad(x, 0.0);
+                } else {
+                    model.add_thevenin_pad(x, 0.0, 1.0);
+                }
+                let mut taps = currents.clone();
+                if reverse {
+                    taps.reverse();
+                }
+                for current in taps {
+                    model.add_current_sink(x, current);
+                }
+                let solution = model.solve(&SolveOptions::default()).expect("solves");
+                assert_eq!(volts(&solution, x), if ideal { 0.0 } else { -expected });
+                let report = model.ir_drop_report(&solution, 1.0, 1).expect("report");
+                assert_eq!(report.supply_current_a, expected);
+                let encoded = report.to_json();
+                if let Some(previous) = &json {
+                    assert_eq!(&encoded, previous);
+                }
+                json = Some(encoded);
+            }
+        }
+    }
+}
+
+#[test]
+fn report_preserves_a_finite_current_at_the_floating_point_limit() {
+    let step = 2.0_f64.powi(969);
+    // The exact total is MAX, although rounding the partial sums in
+    // magnitude order overflows on the final addition.
+    let currents = [
+        2.0_f64.powi(1021) + step,
+        2.0_f64.powi(1021) + 2.0 * step,
+        2.0_f64.powi(1022) - 5.0 * step,
+        2.0_f64.powi(1023) - 2.0 * step,
+    ];
+    for sign in [-1.0, 1.0] {
+        let mut model = Model::new();
+        let pad = model.add_node("pad");
+        model.add_ideal_pad(pad, 0.0);
+        for current in currents {
+            model.add_current_sink(pad, sign * current);
+        }
+        let report = decoded_report(&model, 1.0, 1);
+        assert_eq!(report.supply_current_a, sign * f64::MAX);
+    }
+}
+
+#[test]
+fn unrepresentable_current_total_is_diagnosed() {
+    for sign in [-1.0, 1.0] {
+        let mut ideal = Model::new();
+        let node = ideal.add_node("pad");
+        ideal.add_ideal_pad(node, 0.0);
+        ideal.add_current_sink(node, sign * f64::MAX);
+        ideal.add_current_sink(node, sign * f64::MAX);
+        let solution = ideal.solve(&SolveOptions::default()).expect("solves");
+        assert_error(
+            ideal.ir_drop_report(&solution, 1.0, 1).unwrap_err(),
+            ReportError::NonFinite { node: None },
+        );
+
+        let mut thevenin = Model::new();
+        let node = thevenin.add_node("pad");
+        thevenin.add_thevenin_pad(node, 0.0, 1.0);
+        thevenin.add_current_sink(node, sign * f64::MAX);
+        thevenin.add_current_sink(node, sign * f64::MAX);
+        assert_error(
+            thevenin.solve(&SolveOptions::default()).unwrap_err(),
+            SolveError::DegenerateSystem { row: 0 },
+        );
+    }
+}
+
+#[test]
+fn worst_node_uses_unrounded_drop_when_millivolts_tie() {
+    // Drops of 0.938 V and 0.9380000000000001 V both print as 938.0 mV; the
+    // second pad has the larger drop and must be named worst.
+    let mut model = Model::new();
+    let a = model.add_node("A");
+    let b = model.add_node("B");
+    model.add_ideal_pad(a, 0.062);
+    model.add_ideal_pad(b, 0.06199999999999999);
+    let solution = model.solve(&SolveOptions::default()).expect("solves");
+    let report = model.ir_drop_report(&solution, 1.0, 1).expect("report");
+    let worst = report.worst_drop.as_ref().expect("worst node");
+    assert_eq!(worst.index, b.index());
+    assert_eq!(report.worst_drop_nodes[0].index, b.index());
+
+    let full = model.ir_drop_report(&solution, 1.0, 2).expect("report");
+    assert_eq!(
+        full.worst_drop_nodes[0].drop_mv,
+        full.worst_drop_nodes[1].drop_mv
+    );
+    assert_eq!(full.worst_drop_nodes[1].index, a.index());
+    assert_ranked(&full);
 }
