@@ -4,8 +4,11 @@
 //! an independent dense Gaussian-elimination reference, so the solver is never
 //! compared against its own arithmetic.
 
+mod common;
+
 use std::cmp::Ordering;
 
+use common::{dense_reference, ladder, wheatstone, LADDER_AMPS, LADDER_OHMS, SUPPLY_VOLTS};
 use power_ir::pdn::{
     DcSolution, ElementKind, ElementRef, Field, IrDropReport, Island, Model, NodeDrop, NodeId,
     NodeLabel, Pad, ReportError, SolveError, SolveOptions, MAX_LISTED_ISLANDS,
@@ -115,71 +118,6 @@ fn assert_residual_within_tolerance(model: &Model, solution: &DcSolution, option
     assert!(solution.residual_norm() <= solution.tolerance() * solution.rhs_norm());
 }
 
-fn dense_reference(model: &Model) -> Vec<f64> {
-    let n = model.node_count();
-    let mut a = vec![vec![0.0; n]; n];
-    let mut b = vec![0.0; n];
-    for branch in model.branches() {
-        let (i, j) = (branch.a.index(), branch.b.index());
-        let g = 1.0 / branch.resistance;
-        a[i][i] += g;
-        a[j][j] += g;
-        a[i][j] -= g;
-        a[j][i] -= g;
-    }
-    for pad in model.pads() {
-        let i = pad.node().index();
-        match *pad {
-            Pad::Ideal { volts, .. } => {
-                a[i] = vec![0.0; n];
-                a[i][i] = 1.0;
-                b[i] = volts;
-            }
-            Pad::Thevenin {
-                volts, resistance, ..
-            } => {
-                let g = 1.0 / resistance;
-                a[i][i] += g;
-                b[i] += g * volts;
-            }
-        }
-    }
-    for tap in model.current_taps() {
-        b[tap.node.index()] -= tap.current;
-    }
-    gaussian_elimination(a, b)
-}
-
-fn gaussian_elimination(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Vec<f64> {
-    let n = b.len();
-    for col in 0..n {
-        let pivot = (col..n)
-            .max_by(|&x, &y| a[x][col].abs().total_cmp(&a[y][col].abs()))
-            .unwrap();
-        a.swap(col, pivot);
-        b.swap(col, pivot);
-        let (done, rest) = a.split_at_mut(col + 1);
-        let pivot_row = &done[col];
-        for (offset, row_vec) in rest.iter_mut().enumerate() {
-            let row = col + 1 + offset;
-            let factor = row_vec[col] / pivot_row[col];
-            for (cell, &piv) in row_vec[col..n].iter_mut().zip(&pivot_row[col..n]) {
-                *cell -= factor * piv;
-            }
-            b[row] -= factor * b[col];
-        }
-    }
-    let mut x = vec![0.0; n];
-    for row in (0..n).rev() {
-        let mut s = b[row];
-        for k in row + 1..n {
-            s -= a[row][k] * x[k];
-        }
-        x[row] = s / a[row][row];
-    }
-    x
-}
-
 fn next_ohms(seed: &mut u64) -> f64 {
     *seed = seed
         .wrapping_mul(6364136223846793005)
@@ -253,50 +191,19 @@ fn grounded_grid() -> (Model, Vec<Vec<NodeId>>, f64) {
     (model, nodes, ohms)
 }
 
-fn wheatstone(ohms: [f64; 5]) -> (Model, NodeId, NodeId) {
-    let [r1, r2, r3, r4, r5] = ohms;
-    let mut model = Model::new();
-    let a = model.add_node("A");
-    let b = model.add_node("B");
-    let c = model.add_node("C");
-    let d = model.add_node("D");
-    model.add_ideal_pad(a, 1.0).add_ideal_pad(d, 0.0);
-    model
-        .add_segment(a, b, r1)
-        .add_segment(b, d, r2)
-        .add_segment(a, c, r3)
-        .add_segment(c, d, r4)
-        .add_segment(b, c, r5);
-    (model, b, c)
-}
-
 #[test]
 fn ladder_with_distributed_sinks_matches_closed_form() {
-    let segment_ohms = [0.02, 0.05, 0.01, 0.1, 0.03];
-    let sink_amps = [0.1, 0.2, 0.4, 0.3, 0.5];
-    let supply_volts = 1.0;
-
-    let mut model = Model::new();
-    let rail: Vec<NodeId> = (0..=segment_ohms.len())
-        .map(|k| model.add_node(format!("rail{k}")))
-        .collect();
-    model.add_ideal_pad(rail[0], supply_volts);
-    for (k, &ohms) in segment_ohms.iter().enumerate() {
-        model.add_segment(rail[k], rail[k + 1], ohms);
-    }
-    for (k, &amps) in sink_amps.iter().enumerate() {
-        model.add_current_sink(rail[k + 1], amps);
-    }
+    let (model, rail) = ladder(false);
 
     let options = SolveOptions::default();
     let solution = model.solve(&options).expect("ladder solves");
 
     // Current through segment k is the sum of every downstream sink, so node k
     // sits at the supply minus the accumulated IR drop.
-    let mut expected = vec![supply_volts];
-    for k in 0..segment_ohms.len() {
-        let downstream: f64 = sink_amps[k..].iter().sum();
-        expected.push(expected[k] - segment_ohms[k] * downstream);
+    let mut expected = vec![SUPPLY_VOLTS];
+    for k in 0..LADDER_OHMS.len() {
+        let downstream: f64 = LADDER_AMPS[k..].iter().sum();
+        expected.push(expected[k] - LADDER_OHMS[k] * downstream);
     }
     for (k, &node) in rail.iter().enumerate() {
         assert_volts(&model, &solution, node, expected[k]);
@@ -318,7 +225,7 @@ fn wheatstone_bridge_matches_closed_form() {
     let v_b = (g1 * m22 - m12 * g3) / det;
     let v_c = (m11 * g3 - g1 * m12) / det;
 
-    let (model, b, c) = wheatstone(ohms);
+    let (model, b, c) = wheatstone(ohms, false);
     let options = SolveOptions::default();
     let solution = model.solve(&options).expect("unbalanced bridge solves");
     assert_volts(&model, &solution, b, v_b);
@@ -327,7 +234,7 @@ fn wheatstone_bridge_matches_closed_form() {
 
     // Balanced bridge: no current crosses R5, so by symmetry B and C both sit
     // at the midpoint of the supply.
-    let (model, b, c) = wheatstone([1.0; 5]);
+    let (model, b, c) = wheatstone([1.0; 5], false);
     let solution = model.solve(&options).expect("balanced bridge solves");
     assert_volts(&model, &solution, b, 0.5);
     assert_volts(&model, &solution, c, 0.5);
@@ -978,25 +885,10 @@ fn report_of_ideal_supply_ladder_matches_hand_calculation() {
     // The ladder of `ladder_with_distributed_sinks_matches_closed_form`:
     // v[k] = 1 V minus 0.02 * 1.5, 0.05 * 1.4, 0.01 * 1.2, 0.1 * 0.8 and
     // 0.03 * 0.5 V along the rail.
-    let (segment_ohms, sink_amps, supply_volts) = (
-        [0.02, 0.05, 0.01, 0.1, 0.03],
-        [0.1, 0.2, 0.4, 0.3, 0.5],
-        1.0,
-    );
-    let mut model = Model::new();
-    let rail: Vec<NodeId> = (0..=segment_ohms.len())
-        .map(|k| model.add_node(format!("rail{k}")))
-        .collect();
-    model.add_ideal_pad(rail[0], supply_volts);
-    for (k, &ohms) in segment_ohms.iter().enumerate() {
-        model.add_segment(rail[k], rail[k + 1], ohms);
-    }
-    for (k, &amps) in sink_amps.iter().enumerate() {
-        model.add_current_sink(rail[k + 1], amps);
-    }
+    let (model, rail) = ladder(false);
 
-    let report = decoded_report(&model, supply_volts, rail.len());
-    assert_eq!(report.supply_volts, supply_volts);
+    let report = decoded_report(&model, SUPPLY_VOLTS, rail.len());
+    assert_eq!(report.supply_volts, SUPPLY_VOLTS);
     assert_eq!(report.node_count, rail.len());
     assert_within(
         report.min_voltage.unwrap(),
@@ -1013,7 +905,7 @@ fn report_of_ideal_supply_ladder_matches_hand_calculation() {
     assert_within(report.supply_current_a, 1.5, VOLTS_TOL, "supply current");
     assert_drop(
         report.worst_drop.as_ref().unwrap(),
-        supply_volts,
+        SUPPLY_VOLTS,
         5,
         "rail5",
         0.793,
@@ -1031,10 +923,10 @@ fn report_of_ideal_supply_ladder_matches_hand_calculation() {
     ];
     assert_eq!(report.worst_drop_nodes.len(), expected.len());
     for (entry, (index, name, voltage)) in report.worst_drop_nodes.iter().zip(expected) {
-        let drop_mv = (supply_volts - voltage) * 1e3;
+        let drop_mv = (SUPPLY_VOLTS - voltage) * 1e3;
         assert_drop(
             entry,
-            supply_volts,
+            SUPPLY_VOLTS,
             index,
             name,
             voltage,
