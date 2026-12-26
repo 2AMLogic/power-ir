@@ -3,7 +3,12 @@
 //! Devices 16 (1969). Holding `J^-n exp(E_a / (k T))` constant gives
 //! `J(T) / J(ref) = exp((E_a / (n k)) (1/T - 1/T_ref))`.
 
-use serde::Deserialize;
+use std::collections::btree_map::Entry;
+use std::collections::BTreeMap;
+use std::fmt;
+
+use serde::de::{self, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 
 use crate::pdn::BranchKind;
 
@@ -28,6 +33,19 @@ pub enum Basis {
     Cut,
 }
 
+impl Basis {
+    pub(super) fn limit_amperes(self, limit: f64, geometry: f64) -> f64 {
+        let total = limit * geometry;
+        match self {
+            // Convert the total in mA, preserving exact limits at the boundary.
+            // Prescale only if the intermediate total overflows.
+            Self::Width if total.is_infinite() => limit * (geometry / 1000.0),
+            Self::Width => total / 1000.0,
+            _ => total,
+        }
+    }
+}
+
 /// Limits at the reference temperature. Every supplied value must be
 /// finite and positive. The same Black factor scales DC, RMS and peak
 /// limits, including via limits. Below the reference it increases the
@@ -49,6 +67,43 @@ pub struct LayerRule {
     pub rms: Option<f64>,
     /// Limit applied only to a supplied peak current.
     pub peak: Option<f64>,
+}
+
+pub(super) fn deserialize_layers<'de, D>(
+    deserializer: D,
+) -> Result<BTreeMap<String, LayerRule>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct Layers;
+
+    impl<'de> Visitor<'de> for Layers {
+        type Value = BTreeMap<String, LayerRule>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a map with one rule per layer")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+            let mut layers = BTreeMap::new();
+            while let Some(layer) = map.next_key::<String>()? {
+                match layers.entry(layer) {
+                    Entry::Vacant(entry) => {
+                        entry.insert(map.next_value()?);
+                    }
+                    Entry::Occupied(entry) => {
+                        return Err(de::Error::custom(format_args!(
+                            "duplicate layer rule for {:?}",
+                            entry.key()
+                        )));
+                    }
+                }
+            }
+            Ok(layers)
+        }
+    }
+
+    deserializer.deserialize_map(Layers)
 }
 
 /// Physical dimensions for one branch. The layer rule supplies thickness.
@@ -111,8 +166,7 @@ impl LayerRule {
 }
 
 impl BranchSpec {
-    // Convert the layer's limits to amperes for the entire branch. Comparing
-    // |I| to J_max * area gives the same ratio as comparing |I| / area to J_max.
+    // Geometry in the unit of the rule's denominator (area, width or cuts).
     pub(super) fn multiplier(&self, kind: BranchKind, basis: Basis) -> Result<f64, &'static str> {
         for value in [self.rms_a, self.peak_a].into_iter().flatten() {
             if !value.is_finite() || value < 0.0 {
@@ -124,7 +178,7 @@ impl BranchSpec {
                 positive(w * thickness_um, "invalid metal cross-section")
             }
             (BranchKind::Segment, Geometry::Width(w), Basis::Width) => {
-                positive(w / 1000.0, "invalid cross_um")
+                positive(w, "invalid cross_um")
             }
             (BranchKind::Via, Geometry::Cuts(n), Basis::Cut) => {
                 positive(f64::from(n), "n_cuts must be positive")

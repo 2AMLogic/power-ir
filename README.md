@@ -63,10 +63,12 @@ For a via array give the equivalent resistance of the whole array.
 | `"ma_per_um"` | `cross_um` wire width in µm | mA/µm × width / 1000 |
 | `"a_per_cut"` | `n_cuts` identical parallel cuts | A/cut × cut count, assuming equal sharing |
 
-Every layer requires a `dc` limit. Optional `rms` and `peak` limits use the
-same units and apply only when the branch's `em` object includes the
-corresponding `rms_a` or `peak_a` magnitude in amperes. The DC solve supplies
-only the signed DC current. All limits use the fixed-lifetime Black factor
+Layer names must be unique. Every layer requires a `dc` limit. Optional
+`rms` and `peak` limits use the same units and apply only when the branch's
+`em` object includes the corresponding `rms_a` or `peak_a` magnitude in
+amperes. DC currents follow the solved voltages. When a branch is the only
+feed to a region without pads, the checker uses the net tap current in that
+region directly. All limits use the fixed-lifetime Black factor
 `exp(activation_ev / (exponent × k) × (1/operating_k − 1/reference_k))`,
 with temperatures in kelvin, energy in eV and Boltzmann's constant in eV/K.
 The factor is one at the reference temperature, smaller above it and larger

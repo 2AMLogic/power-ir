@@ -130,6 +130,116 @@ fn cross_section_direction_and_one_step_over_the_limit() {
 }
 
 #[test]
+fn width_limits_hold_at_equality_and_one_step_above() {
+    let mut data = input();
+    data["taps"] = json!([]);
+    let rule = &mut data["check"]["layers"]["M1"];
+    for statistic in ["dc", "rms", "peak"] {
+        rule[statistic] = json!(3.125);
+    }
+    data["check"]["max_violations"] = json!(3);
+    for (width, limit) in [(35.0, 0.109375_f64), (145.0, 0.453125_f64)] {
+        data["branches"][0]["em"]["geometry"]["cross_um"] = json!(width);
+        for (current, code) in [(limit, 0), (limit.next_up(), 1)] {
+            data["pads"] = json!([{"node":0, "volts":current}, {"node":1, "volts":0.0}]);
+            data["branches"][0]["em"]["rms_a"] = json!(current);
+            data["branches"][0]["em"]["peak_a"] = json!(current);
+            let result = report(&data, code);
+            assert_eq!(result["worst_em_ratio"], current / limit);
+            assert_eq!(result["total_violations"], 3 * code);
+            for hit in result["hotspots"].as_array().unwrap() {
+                assert_eq!(hit["current_limit_a"], limit);
+            }
+        }
+    }
+
+    // The ampere limit is finite even when the intermediate mA value overflows.
+    data["branches"][0]["em"]["geometry"]["cross_um"] = json!(1000.0);
+    for statistic in ["dc", "rms", "peak"] {
+        data["check"]["layers"]["M1"][statistic] = json!(f64::MAX);
+    }
+    assert_eq!(
+        report(&data, 0)["worst_em_ratio"],
+        0.453125_f64.next_up() / f64::MAX
+    );
+}
+
+#[test]
+fn via_with_one_supply_path_carries_the_tap_current_at_the_limit() {
+    let mut data = input();
+    data["nodes"] = json!(["source", "wire_end", "load"]);
+    data["branches"][0]["resistance_ohm"] = json!(2.0);
+    data["branches"].as_array_mut().unwrap().push(json!({
+        "from": 1, "to": 2, "resistance_ohm": 2.0,
+        "em": {"layer": "V1", "geometry": {"n_cuts": 4}}
+    }));
+    data["check"]["layers"]["V1"] = json!({
+        "basis": "a_per_cut", "dc": 0.03125,
+        "reference_k": 300.0, "activation_ev": 0.6, "exponent": 2.0
+    });
+    let limit = 0.125_f64;
+    for (current, code) in [(limit.next_down(), 0), (limit, 0), (limit.next_up(), 1)] {
+        data["taps"] = json!([{"node": 2, "current_a": current}]);
+        let result = report(&data, code);
+        assert_eq!(result["worst_em_ratio"], current / limit);
+        assert_eq!(result["total_violations"], code);
+        if code == 1 {
+            let via = &result["hotspots"][0];
+            assert_eq!(via["branch_index"], 1);
+            assert_eq!(via["current_a"], current);
+            assert_eq!(via["margin_a"], limit - current);
+        }
+    }
+
+    // The net stays finite even when adding the taps in their input order
+    // would overflow. The via still sees the one-step overload.
+    let taps = data["taps"].as_array_mut().unwrap();
+    for current in [f64::MAX, f64::MAX, -f64::MAX, -f64::MAX] {
+        taps.push(json!({"node": 2, "current_a": current}));
+    }
+    assert_eq!(
+        report(&data, 1)["hotspots"][0]["current_a"],
+        limit.next_up()
+    );
+}
+
+#[test]
+fn sole_feed_sums_taps_across_parallel_branches_and_respects_a_second_pad() {
+    let mut data = input();
+    data["nodes"] = json!(["source", "split", "load", "other_load"]);
+    data["branches"] = json!([
+        {"from": 1, "to": 0, "resistance_ohm": 2.0,
+         "em": {"layer": "V1", "geometry": {"n_cuts": 4}}},
+        {"from": 1, "to": 2, "resistance_ohm": 1.0,
+         "em": {"layer": "M1", "geometry": {"cross_um": 2.0}}},
+        {"from": 1, "to": 2, "resistance_ohm": 1.0,
+         "em": {"layer": "M1", "geometry": {"cross_um": 2.0}}},
+        {"from": 1, "to": 3, "resistance_ohm": 1.0,
+         "em": {"layer": "M1", "geometry": {"cross_um": 2.0}}}
+    ]);
+    data["check"]["layers"]["V1"] = json!({
+        "basis": "a_per_cut", "dc": 0.03125,
+        "reference_k": 300.0, "activation_ev": 0.6, "exponent": 2.0
+    });
+    // Each wire carries half the load, below this 93.75 mA limit.
+    data["check"]["layers"]["M1"]["dc"] = json!(46.875);
+    let limit = 0.125_f64;
+    data["taps"] = json!([
+        {"node": 2, "current_a": limit},
+        {"node": 3, "current_a": limit.next_up() - limit}
+    ]);
+    let overloaded = report(&data, 1);
+    assert_eq!(overloaded["total_violations"], 1);
+    assert_eq!(overloaded["hotspots"][0]["branch_index"], 0);
+    assert_eq!(overloaded["hotspots"][0]["current_a"], limit.next_up());
+
+    data["pads"].as_array_mut().unwrap().push(json!({
+        "node": 2, "volts": 1.0, "resistance_ohm": 2.0
+    }));
+    assert_eq!(report(&data, 0)["total_violations"], 0);
+}
+
+#[test]
 fn via_array_shares_current_equally() {
     let mut data = input();
     let branch = &mut data["branches"][0];
@@ -254,6 +364,29 @@ fn invalid(input: &str, element: &str) {
         diagnostic["error"].as_str().unwrap().contains(element),
         "{diagnostic}"
     );
+}
+
+#[test]
+fn cli_rejects_duplicate_layer_rules_in_either_order() {
+    let mut data = input();
+    data["branches"][0]["em"] = json!({"layer": "V1", "geometry": {"n_cuts": 2}});
+    let rule = |dc| {
+        json!({
+            "basis": "a_per_cut", "dc": dc,
+            "reference_k": 300.0, "activation_ev": 0.6, "exponent": 2.0
+        })
+    };
+    let tight = rule(0.03125);
+    let loose = rule(0.125);
+    data["check"]["layers"] = json!({"V1": loose});
+    let original = data.to_string();
+    for (first, second) in [(&tight, &loose), (&loose, &tight)] {
+        let duplicate = original.replace(
+            &format!(r#""V1":{loose}"#),
+            &format!(r#""V1":{first},"V1":{second}"#),
+        );
+        invalid(&duplicate, r#"duplicate layer rule for "V1""#);
+    }
 }
 
 #[test]

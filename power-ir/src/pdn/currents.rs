@@ -13,7 +13,7 @@
 
 use std::fmt;
 
-use super::{DcSolution, Model, NodeId, Pad, SolveError};
+use super::{DcSolution, ExactSum, Model, NodeId, Pad, SolveError};
 
 /// Relative rounding allowance used in the tolerances of a [`Balance`].
 /// The allowance covers, with room to spare, the error of
@@ -241,7 +241,101 @@ struct Totals {
     equation_roundoff: Sum,
 }
 
+struct DfsFrame {
+    node: usize,
+    incoming_edge: usize,
+    next_neighbor: usize,
+    low: usize,
+    load: Option<Box<ExactSum>>,
+}
+
 impl Model {
+    /// Improves branch currents whose magnitude is fixed by current conservation.
+    /// A branch that is the sole connection to a pad-free region carries that
+    /// region's net tap current, independent of the solved voltages.
+    pub(crate) fn recover_bridge_currents(&self, currents: &mut [f64]) {
+        // One extra node joins all supply pads. A bridge in this augmented
+        // graph cuts off a pad-free region on the far side from the root.
+        let root = self.nodes.len();
+        let mut adjacency = vec![Vec::new(); root + 1];
+        for (edge, branch) in self.branches().iter().enumerate() {
+            let (a, b) = (branch.a.index(), branch.b.index());
+            adjacency[a].push((b, edge));
+            adjacency[b].push((a, edge));
+        }
+        for (index, pad) in self.pads().iter().enumerate() {
+            let node = pad.node().index();
+            let edge = self.branches.len() + index;
+            adjacency[root].push((node, edge));
+            adjacency[node].push((root, edge));
+        }
+        let mut taps = vec![Vec::new(); root];
+        for tap in self.current_taps() {
+            taps[tap.node.index()].push(tap.current);
+        }
+
+        // Iterative depth-first search. A subtree whose lowest reachable
+        // visit index exceeds its parent's can reach the parent only over
+        // the incoming edge. Tracking edges also handles parallel branches.
+        let mut visit = vec![0; root + 1];
+        visit[root] = 1;
+        let mut next_visit = 2;
+        let mut stack = vec![DfsFrame {
+            node: root,
+            incoming_edge: usize::MAX,
+            next_neighbor: 0,
+            low: 1,
+            load: None,
+        }];
+        while let Some(frame) = stack.last_mut() {
+            if let Some(&(node, edge)) = adjacency[frame.node].get(frame.next_neighbor) {
+                frame.next_neighbor += 1;
+                if edge == frame.incoming_edge {
+                    continue;
+                }
+                if visit[node] == 0 {
+                    visit[node] = next_visit;
+                    stack.push(DfsFrame {
+                        node,
+                        incoming_edge: edge,
+                        next_neighbor: 0,
+                        low: next_visit,
+                        load: None,
+                    });
+                    next_visit += 1;
+                } else {
+                    frame.low = frame.low.min(visit[node]);
+                }
+                continue;
+            }
+
+            let mut child = stack.pop().unwrap();
+            if let Some(parent) = stack.last_mut() {
+                parent.low = parent.low.min(child.low);
+                // Merge exact tap totals and round only when reporting a
+                // bridge current, retaining small taps through cancellation.
+                for &amps in &taps[child.node] {
+                    child.load.get_or_insert_with(Box::default).push(amps);
+                }
+                if child.low > visit[parent.node] && child.incoming_edge < self.branches.len() {
+                    let edge = child.incoming_edge;
+                    let amps = child.load.as_deref().map_or(0.0, ExactSum::rounded);
+                    currents[edge] = if self.branches[edge].b.index() == child.node {
+                        amps
+                    } else {
+                        -amps
+                    };
+                }
+                if let Some(load) = child.load {
+                    match &mut parent.load {
+                        Some(total) => total.merge(&load),
+                        slot => *slot = Some(load),
+                    }
+                }
+            }
+        }
+    }
+
     /// Recovers the currents of `solution`, a DC solve of this model.
     ///
     /// The currents follow the solved voltages: each branch from `a` to `b`,
