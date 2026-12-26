@@ -32,8 +32,11 @@ use serde::{Deserialize, Serialize};
 mod currents;
 pub mod geometry;
 mod report;
+mod signoff;
 mod solve;
 pub mod transient;
+
+pub(crate) use signoff::SignoffCurrents;
 
 pub use currents::{Balance, Currents, CurrentsError, PadCurrent};
 pub use report::{IrDropReport, NodeDrop, ReportError};
@@ -50,16 +53,38 @@ fn by_magnitude(a: &f64, b: &f64) -> std::cmp::Ordering {
 /// The sum is held as a signed integer in units of 2^-1074, the spacing of the
 /// smallest `f64`, so no addition rounds or overflows.
 fn reproducible_sum(terms: &[f64]) -> f64 {
+    let mut sum = ExactSum::default();
+    for &term in terms {
+        if !term.is_finite() {
+            return f64::NAN;
+        }
+        sum.push(term);
+    }
+    sum.rounded()
+}
+
+/// Exact accumulation of finite currents, including across groups of taps.
+struct ExactSum {
+    digits: [i64; Self::DIGITS],
+}
+
+impl Default for ExactSum {
+    fn default() -> Self {
+        Self {
+            digits: [0; Self::DIGITS],
+        }
+    }
+}
+
+impl ExactSum {
     // 32-bit digits, least significant first, spanning every finite `f64` with
     // room for carries. The spare upper half of each `i64` defers carrying for
     // up to 2^31 terms.
     const DIGITS: usize = 70;
     const LOW: i64 = u32::MAX as i64;
-    let mut digits = [0_i64; DIGITS];
-    for &term in terms {
-        if !term.is_finite() {
-            return f64::NAN;
-        }
+
+    fn push(&mut self, term: f64) {
+        debug_assert!(term.is_finite());
         let bits = term.to_bits();
         let exponent = ((bits >> 52) & 0x7ff) as usize;
         let fraction = bits & ((1 << 52) - 1);
@@ -69,46 +94,56 @@ fn reproducible_sum(terms: &[f64]) -> f64 {
         };
         let spread = u128::from(mantissa) << (shift % 32);
         for k in 0..3 {
-            let chunk = (spread >> (32 * k)) as i64 & LOW;
-            digits[shift / 32 + k] += if term < 0.0 { -chunk } else { chunk };
+            let chunk = (spread >> (32 * k)) as i64 & Self::LOW;
+            self.digits[shift / 32 + k] += if term < 0.0 { -chunk } else { chunk };
         }
     }
 
-    // Leaves every digit in `0..2^32`; the returned carry is -1 when negative.
-    let carry_up = |digits: &mut [i64; DIGITS]| {
-        digits.iter_mut().fold(0, |carry, digit| {
-            let value = *digit + carry;
-            *digit = value & LOW;
-            value >> 32
-        })
-    };
-    let negative = carry_up(&mut digits) < 0;
-    if negative {
-        digits.iter_mut().for_each(|digit| *digit = -*digit);
-        carry_up(&mut digits);
+    fn merge(&mut self, other: &Self) {
+        for (digit, other) in self.digits.iter_mut().zip(&other.digits) {
+            *digit += other;
+        }
     }
 
-    let bit = |i: usize| (digits[i / 32] >> (i % 32)) as u64 & 1;
-    let Some(top) = (0..32 * DIGITS).rev().find(|&i| bit(i) == 1) else {
-        return 0.0;
-    };
-    // Keep 53 bits from the top. Below that the integer is the encoding itself.
-    let shift = top.saturating_sub(52);
-    let mut mantissa = (shift..=top).rev().fold(0, |m, i| m << 1 | bit(i));
-    if shift > 0
-        && bit(shift - 1) == 1
-        && (mantissa & 1 == 1 || (0..shift - 1).any(|i| bit(i) == 1))
-    {
-        mantissa += 1;
-    }
-    // The implicit leading bit of `mantissa`, and any carry out of rounding,
-    // add into the exponent field.
-    let encoded = ((shift as u64) << 52) + mantissa;
-    let magnitude = f64::from_bits(encoded.min(f64::INFINITY.to_bits()));
-    if negative {
-        -magnitude
-    } else {
-        magnitude
+    fn rounded(&self) -> f64 {
+        // Leaves every digit in 0..2^32. The returned carry is -1 when negative.
+        let carry_up = |digits: &mut [i64; Self::DIGITS]| {
+            digits.iter_mut().fold(0, |carry, digit| {
+                let value = *digit + carry;
+                *digit = value & Self::LOW;
+                value >> 32
+            })
+        };
+        let mut digits = self.digits;
+        let negative = carry_up(&mut digits) < 0;
+        if negative {
+            digits.iter_mut().for_each(|digit| *digit = -*digit);
+            carry_up(&mut digits);
+        }
+
+        let Some(high) = digits.iter().rposition(|&digit| digit != 0) else {
+            return 0.0;
+        };
+        let top = 32 * high + 31 - (digits[high] as u32).leading_zeros() as usize;
+        let bit = |i: usize| (digits[i / 32] >> (i % 32)) as u64 & 1;
+        // Keep 53 bits from the top. Below that the integer is the encoding itself.
+        let shift = top.saturating_sub(52);
+        let mut mantissa = (shift..=top).rev().fold(0, |m, i| m << 1 | bit(i));
+        if shift > 0
+            && bit(shift - 1) == 1
+            && (mantissa & 1 == 1 || (0..shift - 1).any(|i| bit(i) == 1))
+        {
+            mantissa += 1;
+        }
+        // The implicit leading bit of `mantissa`, and any carry out of rounding,
+        // add into the exponent field.
+        let encoded = ((shift as u64) << 52) + mantissa;
+        let magnitude = f64::from_bits(encoded.min(f64::INFINITY.to_bits()));
+        if negative {
+            -magnitude
+        } else {
+            magnitude
+        }
     }
 }
 

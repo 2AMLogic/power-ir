@@ -179,6 +179,18 @@ impl FreeNodeSystem {
             }
         }
 
+        Self::from_rows(free_nodes, rows, rhs_terms)
+    }
+
+    /// Builds the reduced system from matrix columns in local row order and
+    /// the corresponding model node indices.
+    pub(super) fn from_rows(
+        free_nodes: Vec<usize>,
+        rows: Vec<Vec<(usize, f64)>>,
+        rhs_terms: Vec<Vec<f64>>,
+    ) -> Result<Self, SolveError> {
+        debug_assert_eq!(rows.len(), free_nodes.len());
+        debug_assert_eq!(rhs_terms.len(), free_nodes.len());
         let (matrix, rhs, diagonal) = stamp(rows, rhs_terms)?;
         Ok(Self {
             free_nodes,
@@ -186,6 +198,17 @@ impl FreeNodeSystem {
             rhs,
             diagonal,
         })
+    }
+
+    /// Solve a correction equation on the same free-node matrix. The caller
+    /// supplies the scaled nodal KCL residuals in row order.
+    pub(super) fn correction(&mut self, residual: Vec<f64>) -> Result<Vec<f64>, SolveError> {
+        debug_assert_eq!(self.free_nodes.len(), residual.len());
+        self.rhs = residual;
+        let options = SolveOptions::default();
+        Ok(self
+            .solve(options.tolerance, options.max_iterations)?
+            .solution)
     }
 
     /// Solves the system with Jacobi-preconditioned conjugate gradient from a
