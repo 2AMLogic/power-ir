@@ -6,6 +6,9 @@
 //! fixed voltage) or Thevenin (an open-circuit voltage behind a series
 //! resistance); a current tap draws amperes from a node. All quantities are SI.
 //!
+//! [`geometry`] builds the resistive network from metal straps and vias in
+//! database units and maps supply and instance positions to its nodes.
+//!
 //! [`Model::solve`] eliminates the ideal pads, checks that every component has
 //! a resistive path to a supply, and solves the remaining symmetric
 //! positive-definite conductance system `G v = i` with a Jacobi-preconditioned
@@ -20,6 +23,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 mod currents;
+pub mod geometry;
 mod report;
 mod solve;
 
