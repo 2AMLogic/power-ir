@@ -24,7 +24,7 @@ const ROUNDING: f64 = 16.0 * f64::EPSILON;
 /// Rounding allowance for the two voltage terms in a resistive current.
 /// Scale before adding or dividing large terms. For small resistances,
 /// scaling the divisor also preserves voltages too small to scale directly.
-fn resistive_roundoff(a: f64, b: f64, resistance: f64) -> f64 {
+pub(super) fn resistive_roundoff(a: f64, b: f64, resistance: f64) -> f64 {
     if resistance < 1.0 {
         let scaled_resistance = resistance / ROUNDING;
         a.abs() / scaled_resistance + b.abs() / scaled_resistance

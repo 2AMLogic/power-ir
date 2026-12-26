@@ -7,8 +7,8 @@
 mod transient_mesh;
 
 use power_ir::pdn::transient::{
-    DynamicKind, DynamicRef, Dynamics, Method, TransientError, TransientOptions, TransientResult,
-    Waveform, MAX_STEPS,
+    DynamicKind, DynamicRef, Dynamics, Method, TransientError, TransientField, TransientOptions,
+    TransientResult, Waveform, MAX_STEPS,
 };
 use power_ir::pdn::{Field, Model, NodeId, SolveError, SolveOptions};
 use transient_mesh::{transient_mesh, MESH_STEP, MESH_STEPS};
@@ -151,7 +151,7 @@ fn samples(
         .expect("the run solves");
     assert!(result.charge.conserves_charge(), "{:?}", result.charge);
     result
-        .waveform(node)
+        .waveform_by_index(node.index())
         .expect("the node was named")
         .iter()
         .map(|s| (s.time, s.voltage))
@@ -281,15 +281,21 @@ fn rlc(r: f64, l: f64, c: f64, amps: f64) -> (Model, Dynamics, NodeId, Response)
 }
 
 /// Damping ratio `alpha / omega_0 = R sqrt(C / L) / 2` of 0.1 and of 1.25,
-/// with a step of half a natural period and of 0.4 natural periods.
+/// with steps of 0.5 and 0.4 times `sqrt(L C)`.
 const RLC_CASES: [(&str, f64, f64, f64, f64, f64); 2] = [
-    ("underdamped", 2e-4, 1e-9, 1e-9, 0.1, 0.5e-9),
-    ("overdamped", 2.5e-3, 1e-9, 1e-9, 0.1, 0.4e-9),
+    ("underdamped", 0.2, 1e-9, 1e-9, 0.1, 0.5e-9),
+    ("overdamped", 2.5, 1e-9, 1e-9, 0.1, 0.4e-9),
 ];
 
 #[test]
 fn rlc_supply_matches_closed_form_in_both_damping_regimes() {
     for &(name, r, l, c, amps, coarse) in &RLC_CASES {
+        let ratio = 0.5 * r * (c / l).sqrt();
+        match name {
+            "underdamped" => assert!((ratio - 0.1).abs() < 1e-12, "{name}: {ratio}"),
+            "overdamped" => assert!((ratio - 1.25).abs() < 1e-12, "{name}: {ratio}"),
+            _ => panic!("unknown damping regime: {name}"),
+        }
         let (model, dynamics, rail, (exact, modes)) = rlc(r, l, c, amps);
         for method in METHODS {
             for factor in [1.0, 2.0, 4.0] {
@@ -316,8 +322,9 @@ fn closed_form_checks_fail_if_the_inductance_is_ignored() {
         let (model, dynamics, rail, (_, modes)) = rlc(r, l, c, amps);
         let without_l = move |t: f64| 1.0 - amps * r * (1.0 - (-t / (r * c)).exp());
         for method in METHODS {
-            // Half the step keeps the backward-Euler bound below the swing.
-            let step = coarse / 2.0;
+            // This resolution separates the overdamped backward-Euler
+            // error bound from the error of the missing-inductance control.
+            let step = coarse / 8.0;
             let steps = 20;
             let options = options(method, step, steps as f64 * step);
             let error = worst(&samples(&model, &dynamics, &options, rail), without_l);
@@ -429,7 +436,7 @@ fn constant_loads_stay_at_the_operating_point() {
             .fold(f64::INFINITY, |m, &k| m.min(1.0 / r0 + c * k / step));
         let allowed = result.solver.max_residual_norm / lambda + rounding;
         let dc = 1.0 - amps * r0;
-        for sample in result.waveform(rail).unwrap() {
+        for sample in result.waveform_by_index(rail.index()).unwrap() {
             assert!(
                 (sample.voltage - dc).abs() <= allowed,
                 "{method}: {} V at {} s departs from {dc} V by more than {allowed} V",
@@ -474,7 +481,7 @@ fn constant_loads_stay_at_the_operating_point() {
             .fold(f64::INFINITY, f64::min);
         let allowed = result.solver.max_residual_norm / lambda + rounding;
         let dc = 1.0 - 0.5 * 0.1;
-        for sample in result.waveform(rail).unwrap() {
+        for sample in result.waveform_by_index(rail.index()).unwrap() {
             assert!(
                 (sample.voltage - dc).abs() <= allowed,
                 "{method}: {}",
@@ -485,6 +492,48 @@ fn constant_loads_stay_at_the_operating_point() {
         assert!(
             (result.charge.pad_charge - result.charge.tap_charge).abs() <= result.charge.tolerance
         );
+    }
+}
+
+#[test]
+fn stiff_capacitor_does_not_disturb_an_unloaded_rail() {
+    let mut model = Model::new();
+    let pad = model.add_node("pad");
+    let decoupled = model.add_node("decoupled");
+    let midpoint = model.add_node("midpoint");
+    let endpoint = model.add_node("endpoint");
+    model
+        .add_ideal_pad(pad, 1.0)
+        .add_segment(pad, decoupled, 1.0)
+        .add_segment(pad, midpoint, 100_000.0)
+        .add_segment(midpoint, endpoint, 100_000.0);
+    let mut dynamics = Dynamics::new();
+    dynamics.add_capacitor(decoupled, 10e-6, 0.0);
+    let mut switching = dynamics.clone();
+    switching.add_waveform(endpoint, [(0.0, 0.0), (0.0, 1e-6)]);
+    for method in METHODS {
+        let opts = options(method, 1e-12, 1e-12);
+        let result = model
+            .transient(&dynamics, &opts, &[decoupled, midpoint, endpoint])
+            .unwrap();
+        for waveform in &result.waveforms {
+            for sample in &waveform.samples {
+                assert!(
+                    (sample.voltage - 1.0).abs() < 1e-12,
+                    "{method} {}: {sample:?}",
+                    waveform.name
+                );
+            }
+        }
+        assert!(result.charge.conserves_charge());
+
+        let response = model.transient(&switching, &opts, &[endpoint]).unwrap();
+        let endpoint_voltage = response.waveforms[0].samples.last().unwrap().voltage;
+        assert!(
+            (endpoint_voltage - 0.8).abs() < 1e-12,
+            "{method}: {endpoint_voltage}"
+        );
+        assert!(response.charge.conserves_charge());
     }
 }
 
@@ -513,7 +562,7 @@ fn charge_balance_closes_and_notices_a_missing_capacitance() {
         );
         assert!(balance.tap_charge > 0.0 && balance.capacitor_charge_change < 0.0);
 
-        let waveform = |node: NodeId| result.waveform(node).unwrap();
+        let waveform = |node: NodeId| result.waveform_by_index(node.index()).unwrap();
         let change = |farads: f64, node: NodeId| {
             farads * (waveform(node).last().unwrap().voltage - waveform(node)[0].voltage)
         };
@@ -534,6 +583,102 @@ fn charge_balance_closes_and_notices_a_missing_capacitance() {
         let mut no_taps = balance;
         no_taps.tap_charge = 0.0;
         assert!(!no_taps.conserves_charge(), "{method}: dropped taps passed");
+    }
+}
+
+#[test]
+fn shared_ideal_pads_contribute_once_per_node() {
+    let mut model = Model::new();
+    let rail = model.add_node("rail");
+    model
+        .add_ideal_pad(rail, 1.0)
+        .add_thevenin_pad(rail, 1.1, 1.0)
+        .add_ideal_pad(rail, 1.0)
+        .add_current_sink(rail, 1.0);
+    for method in METHODS {
+        let result = model
+            .transient(&Dynamics::new(), &options(method, 1e-9, 1e-9), &[])
+            .unwrap();
+        assert!((result.charge.pad_charge - 1e-9).abs() < 1e-24);
+        assert!(
+            result.charge.conserves_charge(),
+            "{method}: {:?}",
+            result.charge
+        );
+    }
+}
+
+#[test]
+fn charge_tolerance_accounts_for_small_resistive_voltage_drops() {
+    for via_dynamic_supply in [false, true] {
+        let mut model = Model::new();
+        let rail = model.add_node("rail");
+        let mut dynamics = Dynamics::new();
+        if via_dynamic_supply {
+            dynamics.add_supply(rail, 1.0, 0.1, 0.0);
+        } else {
+            model.add_thevenin_pad(rail, 1.0, 0.1);
+        }
+        model.add_current_sink(rail, 1e-3);
+        for method in METHODS {
+            let result = model
+                .transient(&dynamics, &options(method, 1e-9, 1e-9), &[])
+                .unwrap();
+            assert!(
+                result.charge.conserves_charge(),
+                "{method}: {:?}",
+                result.charge
+            );
+            assert!(result.charge.tolerance < 1e-15);
+        }
+    }
+}
+
+#[test]
+fn decimal_grid_jump_matches_the_computed_grid_time() {
+    let mut model = Model::new();
+    let rail = model.add_node("rail");
+    model.add_thevenin_pad(rail, 1.0, 0.1);
+    let step = 1e-9_f64;
+    let at = 3e-9;
+    let grid_time = 3.0 * step;
+    assert_ne!(at, grid_time);
+    let dynamics_at = |time| {
+        let mut dynamics = Dynamics::new();
+        dynamics
+            .add_capacitor(rail, 1e-9, 0.0)
+            .add_waveform(rail, [(0.0, 0.0), (time, 0.0), (time, 1.0)]);
+        dynamics
+    };
+    for method in METHODS {
+        let run = |jump, stop| {
+            model
+                .transient(&dynamics_at(jump), &options(method, step, stop), &[rail])
+                .unwrap()
+        };
+        let before = run(at, at);
+        assert_eq!(before.steps, 3);
+        assert_eq!(before.charge.tap_charge, 0.0);
+        assert!(before.waveforms[0]
+            .samples
+            .iter()
+            .all(|sample| (sample.voltage - 1.0).abs() < 1e-14));
+
+        let through = run(at, 4.0 * step);
+        assert_eq!(through, run(grid_time, 4.0 * step));
+        assert_eq!(through, run(grid_time.next_up(), 4.0 * step));
+        assert_eq!(through.charge.tap_charge, step);
+        assert!(
+            (through.waveforms[0].samples.last().unwrap().voltage - (1.0 - 1.0 / 11.0)).abs()
+                < 1e-14
+        );
+        assert_eq!(
+            through.waveforms[0].samples.len(),
+            if method == Method::TrBdf2 { 8 } else { 5 }
+        );
+
+        let off_grid = run(at - 0.1 * step, at);
+        assert!(off_grid.charge.tap_charge > 0.0);
     }
 }
 
@@ -560,7 +705,7 @@ fn jump_on_the_grid_acts_from_the_step_that_starts_at_it() {
         let result = model
             .transient(&dynamics, &options(method, step, 15.0 * step), &[rail])
             .expect("the run solves");
-        let waveform = result.waveform(rail).unwrap();
+        let waveform = result.waveform_by_index(rail.index()).unwrap();
         assert_eq!(waveform[0].voltage, 1.0);
         let settled = waveform.iter().filter(|s| s.time <= at).count();
         assert_eq!(settled, if method == Method::TrBdf2 { 7 } else { 4 });
@@ -747,10 +892,10 @@ fn waveforms_come_only_for_named_nodes_in_caller_order() {
     assert_eq!(order, [20, 4, 20]);
     assert_eq!(result.waveforms[0].name, "M5[2,2]");
     assert_eq!(
-        result.waveform(nodes[20]).unwrap().len(),
+        result.waveform_by_index(nodes[20].index()).unwrap().len(),
         2 * MESH_STEPS + 1
     );
-    assert_eq!(result.waveform(nodes[7]), None);
+    assert_eq!(result.waveform_by_index(nodes[7].index()), None);
     assert_eq!(result.waveforms[0].samples, result.waveforms[2].samples);
     let waveform = &result.waveforms[0].samples;
     assert_eq!(waveform[0].time, 0.0);
@@ -758,6 +903,12 @@ fn waveforms_come_only_for_named_nodes_in_caller_order() {
     assert!(waveform.windows(2).all(|pair| pair[0].time < pair[1].time));
     // The intermediate sample sits between its step's ends.
     assert!(waveform[1].time > 0.0 && waveform[1].time < waveform[2].time);
+    let decoded: TransientResult = serde_json::from_str(&result.to_json()).unwrap();
+    assert_eq!(
+        decoded.waveform_by_index(20),
+        Some(decoded.waveforms[0].samples.as_slice())
+    );
+    assert_eq!(decoded.waveform_by_index(7), None);
     let with_euler = model
         .transient(
             &dynamics,
@@ -770,7 +921,10 @@ fn waveforms_come_only_for_named_nodes_in_caller_order() {
         )
         .expect("the run solves");
     assert_eq!(
-        with_euler.waveform(nodes[20]).unwrap().len(),
+        with_euler
+            .waveform_by_index(nodes[20].index())
+            .unwrap()
+            .len(),
         MESH_STEPS + 1
     );
 }
@@ -864,11 +1018,16 @@ fn inputs_are_validated_before_any_solve() {
         },
     );
     for (farads, series, field, value) in [
-        (-1e-9, 0.0, Field::Capacitance, -1e-9),
-        (0.0, 0.0, Field::Capacitance, 0.0),
-        (f64::NAN, 0.0, Field::Capacitance, f64::NAN),
-        (1e-9, -0.1, Field::SeriesResistance, -0.1),
-        (1e-9, f64::INFINITY, Field::SeriesResistance, f64::INFINITY),
+        (-1e-9, 0.0, TransientField::Capacitance, -1e-9),
+        (0.0, 0.0, TransientField::Capacitance, 0.0),
+        (f64::NAN, 0.0, TransientField::Capacitance, f64::NAN),
+        (1e-9, -0.1, TransientField::SeriesResistance, -0.1),
+        (
+            1e-9,
+            f64::INFINITY,
+            TransientField::SeriesResistance,
+            f64::INFINITY,
+        ),
     ] {
         let mut d = Dynamics::new();
         d.add_capacitor(rail, farads, series);
@@ -882,11 +1041,17 @@ fn inputs_are_validated_before_any_solve() {
         );
     }
     for (volts, resistance, inductance, field, value) in [
-        (f64::NAN, 0.1, 0.0, Field::Voltage, f64::NAN),
-        (1.0, 0.0, 1e-9, Field::Resistance, 0.0),
-        (1.0, -0.1, 0.0, Field::Resistance, -0.1),
-        (1.0, 0.1, -1e-12, Field::Inductance, -1e-12),
-        (1.0, 0.1, f64::INFINITY, Field::Inductance, f64::INFINITY),
+        (f64::NAN, 0.1, 0.0, TransientField::Voltage, f64::NAN),
+        (1.0, 0.0, 1e-9, TransientField::Resistance, 0.0),
+        (1.0, -0.1, 0.0, TransientField::Resistance, -0.1),
+        (1.0, 0.1, -1e-12, TransientField::Inductance, -1e-12),
+        (
+            1.0,
+            0.1,
+            f64::INFINITY,
+            TransientField::Inductance,
+            f64::INFINITY,
+        ),
     ] {
         let mut d = Dynamics::new();
         d.add_supply(rail, volts, resistance, inductance);
@@ -941,10 +1106,14 @@ fn inputs_are_validated_before_any_solve() {
         },
     );
     for (points, field, value) in [
-        (vec![(0.0, f64::NAN), (1e-9, 0.1)], Field::Current, f64::NAN),
+        (
+            vec![(0.0, f64::NAN), (1e-9, 0.1)],
+            TransientField::Current,
+            f64::NAN,
+        ),
         (
             vec![(0.0, 0.0), (f64::INFINITY, 0.1)],
-            Field::Time,
+            TransientField::Time,
             f64::INFINITY,
         ),
     ] {
@@ -1070,14 +1239,15 @@ fn operating_point_failures_are_reported_with_their_cause() {
         other => panic!("expected a step failure, got {other:?}"),
     }
 
-    // A companion conductance that overflows leaves a degenerate system.
+    // Individually finite companion conductances can overflow the diagonal.
     let mut model = Model::new();
     let rail = model.add_node("rail");
     model.add_thevenin_pad(rail, 1.0, 0.1);
     let mut huge = Dynamics::new();
-    huge.add_capacitor(rail, f64::MAX, 0.0);
+    huge.add_capacitor(rail, f64::MAX * 0.75, 0.0)
+        .add_capacitor(rail, f64::MAX * 0.75, 0.0);
     match model
-        .transient(&huge, &options(Method::TrBdf2, 1e-3, 1e-2), &[])
+        .transient(&huge, &options(Method::BackwardEuler, 1.0, 1.0), &[])
         .unwrap_err()
     {
         TransientError::CompanionSystem { source } => {
@@ -1139,6 +1309,90 @@ fn a_model_without_nodes_or_dynamics_runs() {
         result.to_json(),
         r#"{"method":"TrBdf2","step":1e-9,"stop":1e-9,"final_time":1e-9,"steps":1,"node_count":0,"branch_count":0,"max_items":8,"lowest_voltage":null,"worst_droop":null,"nodes_truncated":false,"nodes":[],"branches_truncated":false,"branches":[],"waveforms":[],"charge":{"pad_charge":0.0,"tap_charge":0.0,"capacitor_charge_change":0.0,"tolerance":0.0},"solver":{"tolerance":1e-12,"max_residual_norm":0.0,"max_rhs_norm":0.0,"total_iterations":0,"max_iterations":0}}"#
     );
+}
+
+#[test]
+fn solver_statistics_include_the_dc_operating_point() {
+    let mut model = Model::new();
+    let rail = model.add_node("rail");
+    model
+        .add_thevenin_pad(rail, 1.0, 0.1)
+        .add_current_sink(rail, 1e-3);
+    for method in METHODS {
+        let options = options(method, 1e-9, 0.5e-9);
+        let dc = model.solve(&options.solve).unwrap();
+        let result = model.transient(&Dynamics::new(), &options, &[]).unwrap();
+        assert_eq!(result.steps, 0);
+        assert_eq!(result.solver.max_rhs_norm, dc.rhs_norm());
+        assert_eq!(result.solver.max_residual_norm, dc.residual_norm());
+        assert_eq!(result.solver.total_iterations, dc.iterations());
+        assert_eq!(result.solver.max_iterations, dc.iterations());
+    }
+}
+
+#[test]
+fn non_finite_derived_quantities_return_errors() {
+    let mut model = Model::new();
+    let rail = model.add_node("rail");
+    model.add_ideal_pad(rail, 1.0);
+    let mut dynamics = Dynamics::new();
+    dynamics.add_capacitor(rail, f64::MAX, 0.0);
+    for method in METHODS {
+        let mut options = options(method, 1e-9, 1e-9);
+        options.max_items = 0;
+        assert!(matches!(
+            model.transient(&dynamics, &options, &[]),
+            Err(TransientError::NonFiniteQuantity {
+                quantity: "capacitor companion conductance"
+            })
+        ));
+    }
+
+    // Both endpoints are held, so the overflow is in current recovery.
+    let mut model = Model::new();
+    let rail = model.add_node("rail");
+    let far = model.add_node("far");
+    model
+        .add_ideal_pad(rail, 1e308)
+        .add_ideal_pad(far, -1e308)
+        .add_segment(rail, far, 1.0);
+    let mut options = options(Method::BackwardEuler, 1e-9, 0.5e-9);
+    options.max_items = 0;
+    assert!(matches!(
+        model.transient(&Dynamics::new(), &options, &[]),
+        Err(TransientError::NonFiniteQuantity {
+            quantity: "branch current"
+        })
+    ));
+
+    // Finite current samples can overflow their time integral.
+    let mut model = Model::new();
+    let rail = model.add_node("rail");
+    model.add_ideal_pad(rail, 1.0).add_current_sink(rail, 1e100);
+    options.step = 1e250;
+    options.stop = 1e250;
+    assert!(matches!(
+        model.transient(&Dynamics::new(), &options, &[]),
+        Err(TransientError::NonFiniteQuantity {
+            quantity: "charge balance"
+        })
+    ));
+}
+
+#[test]
+fn downstream_dc_field_matches_remain_exhaustive() {
+    let units = |field| match field {
+        Field::Resistance => "ohms",
+        Field::Voltage => "volts",
+        Field::Current => "amperes",
+    };
+    let mut model = Model::new();
+    let rail = model.add_node("rail");
+    model.add_thevenin_pad(rail, 1.0, 0.0);
+    let Err(SolveError::InvalidValue { field, .. }) = model.solve(&SolveOptions::default()) else {
+        panic!("expected DC resistance validation to fail");
+    };
+    assert_eq!(units(field), "ohms");
 }
 
 #[test]

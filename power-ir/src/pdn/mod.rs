@@ -262,22 +262,13 @@ pub enum Field {
     Voltage,
     /// A current in amperes.
     Current,
-    /// A capacitance in farads.
-    Capacitance,
-    /// A series resistance in ohms that may be zero.
-    SeriesResistance,
-    /// An inductance in henries that may be zero.
-    Inductance,
-    /// A time in seconds.
-    Time,
 }
 
 impl Field {
     fn requirement(self) -> &'static str {
         match self {
-            Field::Resistance | Field::Capacitance => "finite and positive",
-            Field::Voltage | Field::Current | Field::Time => "finite",
-            Field::SeriesResistance | Field::Inductance => "finite and non-negative",
+            Field::Resistance => "finite and positive",
+            Field::Voltage | Field::Current => "finite",
         }
     }
 }
@@ -288,10 +279,6 @@ impl fmt::Display for Field {
             Field::Resistance => "resistance",
             Field::Voltage => "voltage",
             Field::Current => "current",
-            Field::Capacitance => "capacitance",
-            Field::SeriesResistance => "series resistance",
-            Field::Inductance => "inductance",
-            Field::Time => "time",
         })
     }
 }

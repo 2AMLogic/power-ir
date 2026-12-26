@@ -27,10 +27,9 @@
 //! within a few rounding errors of one, and its floor otherwise. A stop time
 //! off the grid therefore ends the run at the last grid point before it, and
 //! a stop time meant as a whole number of steps keeps its last step. A run
-//! needs at most [`MAX_STEPS`] steps. The waveform is evaluated wherever a stage needs it; a breakpoint
-//! between two grid points is therefore not aligned with the grid, and the
-//! step that straddles it carries a first-order error. Put breakpoints on
-//! the grid when they matter.
+//! needs at most [`MAX_STEPS`] steps. Waveform breakpoints within the same
+//! rounding allowance use their grid time during the solve. A step that
+//! straddles an off-grid breakpoint carries a first-order error.
 //!
 //! # Methods
 //!
@@ -104,11 +103,12 @@
 //! the average and the RMS current are zero. The extrema are taken over the
 //! same samples, the first occurrence of an extreme kept.
 //!
-//! **Solver tolerance.** Each stage is held to the relative tolerance of
-//! [`SolveOptions`], measured against a right-hand side whose companion
-//! terms can dominate the norm. The result therefore reports the largest
-//! residual norm and right-hand-side norm of the run, and the bounds that
-//! depend on them allow for the latter.
+//! **Solver tolerance.** Each stage solves for a voltage correction from
+//! its latest state, with the relative tolerance of [`SolveOptions`] applied
+//! to the current imbalance at that state. Since `k0 + k1 + k2 = 0`, the
+//! derivative uses differences from the latest state. This cancels constant
+//! capacitor and inductor histories before assembly, keeping the tolerance
+//! sensitive to small currents even with large companion conductances.
 //!
 //! # Checks
 //!
@@ -135,12 +135,13 @@
 //! the charge the taps draw plus that change, up to the residual of every
 //! stage solve and rounding. [`ChargeBalance::tolerance`] is that allowance:
 //! each sample's residual norm times the square root of the number of
-//! unknowns and its weight, plus a rounding term.
+//! unknowns and its weight, plus allowances for integration, recovery of
+//! resistive currents from terminal voltages, and stored charge.
 //!
-//! **Operating point.** With constant loads the transient solution is the
-//! operating point itself, and a sample departs from it in the 2-norm by at
-//! most the stage's residual norm over the smallest eigenvalue of its
-//! matrix.
+//! **Operating point.** With constant loads and exact arithmetic the
+//! transient solution is the operating point itself. For a given stage
+//! history, the stage's residual norm divided by its smallest matrix
+//! eigenvalue bounds the 2-norm error of the voltage correction.
 //!
 //! # Convergence order
 //!
@@ -175,11 +176,9 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use super::currents::Sum;
+use super::currents::{resistive_roundoff, Sum};
 use super::solve::{conjugate_gradient, stamp, Converged, Csr};
-use super::{
-    reproducible_sum, BranchKind, DcSolution, Field, Model, NodeId, Pad, SolveError, SolveOptions,
-};
+use super::{BranchKind, DcSolution, Model, NodeId, Pad, SolveError, SolveOptions};
 
 /// Largest number of steps one run may take.
 pub const MAX_STEPS: usize = 1_000_000;
@@ -268,45 +267,56 @@ pub struct Waveform {
 impl Waveform {
     /// The current at `time`, taking the later value at a jump.
     pub fn at(&self, time: f64) -> f64 {
-        let points = &self.points;
-        let reached = points.partition_point(|&(at, _)| at <= time);
-        if reached == 0 {
-            return points[0].1;
-        }
-        match points.get(reached) {
-            None => points[reached - 1].1,
-            Some(&(at, current)) => {
-                let (before, previous) = points[reached - 1];
-                previous + (current - previous) * (time - before) / (at - before)
-            }
-        }
+        self.evaluate(time, false, std::convert::identity)
     }
 
     /// The current at `time` as the stage that ends there sees it: the
     /// earlier value when a jump falls exactly on `time`, otherwise
     /// [`Waveform::at`].
     pub fn before(&self, time: f64) -> f64 {
-        match self.points.partition_point(|&(at, _)| at < time) {
-            first
-                if self.points.get(first).is_some_and(|&(at, _)| at == time)
-                    && self
-                        .points
-                        .get(first + 1)
-                        .is_some_and(|&(at, _)| at == time) =>
-            {
-                self.points[first].1
-            }
-            _ => self.at(time),
+        self.evaluate(time, true, std::convert::identity)
+    }
+
+    fn evaluate(&self, time: f64, left_limit: bool, point_time: impl Fn(f64) -> f64) -> f64 {
+        let reached = self.points.partition_point(|&(at, _)| {
+            let at = point_time(at);
+            at < time || (!left_limit && at == time)
+        });
+        if reached == 0 {
+            return self.points[0].1;
+        }
+        let (before, previous) = self.points[reached - 1];
+        let Some(&(at, current)) = self.points.get(reached) else {
+            return previous;
+        };
+        let (before, at) = (point_time(before), point_time(at));
+        if before == time {
+            return previous;
+        }
+        if at == time {
+            return current;
+        }
+        let fraction = (time - before) / (at - before);
+        let change = current - previous;
+        if change.is_finite() {
+            previous + change * fraction
+        } else {
+            previous * (1.0 - fraction) + current * fraction
         }
     }
 
-    fn jump_at(&self, time: f64) -> bool {
-        let first = self.points.partition_point(|&(at, _)| at < time);
-        self.points.get(first).is_some_and(|&(at, _)| at == time)
+    fn jump_at(&self, time: f64, step: f64) -> bool {
+        let point_time = |at| aligned_time(at, step);
+        let first = self
+            .points
+            .partition_point(|&(at, _)| point_time(at) < time);
+        self.points
+            .get(first)
+            .is_some_and(|&(at, _)| point_time(at) == time)
             && self
                 .points
                 .get(first + 1)
-                .is_some_and(|&(at, _)| at == time)
+                .is_some_and(|&(at, _)| point_time(at) == time)
     }
 }
 
@@ -482,8 +492,8 @@ pub struct SolverStats {
     /// Largest true residual norm `||b - A x||_2` over the operating point
     /// and every stage, in amperes.
     pub max_residual_norm: f64,
-    /// Largest right-hand-side norm `||b||_2` over the same solves, in
-    /// amperes.
+    /// Largest right-hand-side norm `||b||_2` in amperes, with the stages
+    /// measured in correction coordinates.
     pub max_rhs_norm: f64,
     /// Conjugate-gradient iterations of every solve added up.
     pub total_iterations: usize,
@@ -540,12 +550,13 @@ impl TransientResult {
         serde_json::to_string(self).expect("a transient result serializes")
     }
 
-    /// The waveform of `node`, the first one when the node was named more
-    /// than once, or `None` when it was not named.
-    pub fn waveform(&self, node: NodeId) -> Option<&[Sample]> {
+    /// The waveform at a node position in the model used for this run.
+    /// Returns the first waveform when the position was probed more than
+    /// once, or `None` when it was omitted.
+    pub fn waveform_by_index(&self, index: usize) -> Option<&[Sample]> {
         self.waveforms
             .iter()
-            .find(|waveform| waveform.index == node.index())
+            .find(|waveform| waveform.index == index)
             .map(|waveform| waveform.samples.as_slice())
     }
 }
@@ -590,6 +601,49 @@ impl fmt::Display for DynamicRef {
     }
 }
 
+/// The numeric input of a transient element that failed validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TransientField {
+    /// A capacitance in farads.
+    Capacitance,
+    /// A series resistance in ohms that may be zero.
+    SeriesResistance,
+    /// A supply resistance in ohms that must be positive.
+    Resistance,
+    /// An inductance in henries.
+    Inductance,
+    /// A voltage in volts.
+    Voltage,
+    /// A time in seconds.
+    Time,
+    /// A current in amperes.
+    Current,
+}
+
+impl TransientField {
+    fn requirement(self) -> &'static str {
+        match self {
+            Self::Capacitance | Self::Resistance => "finite and positive",
+            Self::SeriesResistance | Self::Inductance => "finite and non-negative",
+            Self::Voltage | Self::Time | Self::Current => "finite",
+        }
+    }
+}
+
+impl fmt::Display for TransientField {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Capacitance => "capacitance",
+            Self::SeriesResistance => "series resistance",
+            Self::Resistance => "resistance",
+            Self::Inductance => "inductance",
+            Self::Voltage => "voltage",
+            Self::Time => "time",
+            Self::Current => "current",
+        })
+    }
+}
+
 /// Why a transient run did not produce a result.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -627,7 +681,7 @@ pub enum TransientError {
         /// The offending element.
         element: DynamicRef,
         /// Which input.
-        field: Field,
+        field: TransientField,
         /// The rejected value.
         value: f64,
     },
@@ -669,6 +723,11 @@ pub enum TransientError {
         step: usize,
         /// The rejection.
         source: SolveError,
+    },
+    /// A derived quantity cannot be represented as a finite number.
+    NonFiniteQuantity {
+        /// The quantity being computed.
+        quantity: &'static str,
     },
 }
 
@@ -724,6 +783,9 @@ impl fmt::Display for TransientError {
             Self::StepFailed { step, source } => {
                 write!(f, "step {step} did not solve: {source}")
             }
+            Self::NonFiniteQuantity { quantity } => {
+                write!(f, "{quantity} is not finite")
+            }
         }
     }
 }
@@ -740,17 +802,17 @@ impl std::error::Error for TransientError {
             | Self::InvalidValue { .. }
             | Self::EmptyWaveform { .. }
             | Self::WaveformStartsAfterZero { .. }
-            | Self::UnsortedWaveform { .. } => None,
+            | Self::UnsortedWaveform { .. }
+            | Self::NonFiniteQuantity { .. } => None,
         }
     }
 }
 
-/// The linear combination of states a stage uses for a time derivative:
-/// `x' = k0 x_new + k1 x_a + k2 x_b - trapezoid * x'_a`.
+/// The time derivative in terms of changes from the latest state:
+/// `x' = k0 (x_new - x_a) + k2 (x_b - x_a) - trapezoid * x'_a`.
 #[derive(Debug, Clone, Copy)]
 struct Derivative {
     k0: f64,
-    k1: f64,
     k2: f64,
     trapezoid: bool,
 }
@@ -759,17 +821,14 @@ impl Derivative {
     fn backward_euler(step: f64) -> Self {
         Self {
             k0: 1.0 / step,
-            k1: -1.0 / step,
             k2: 0.0,
             trapezoid: false,
         }
     }
 
     fn trapezoid(step: f64) -> Self {
-        let k = 2.0 / (GAMMA * step);
         Self {
-            k0: k,
-            k1: -k,
+            k0: 2.0 / (GAMMA * step),
             k2: 0.0,
             trapezoid: true,
         }
@@ -778,7 +837,6 @@ impl Derivative {
     fn bdf2(step: f64) -> Self {
         Self {
             k0: D0 / step,
-            k1: D1 / step,
             k2: D2 / step,
             trapezoid: false,
         }
@@ -803,23 +861,21 @@ struct Layout {
     /// ideal capacitance, an internal node behind a series resistance. An
     /// ideal capacitance on a held node has none.
     cap_row: Vec<Option<usize>>,
-    /// Voltage of every held node.
-    held_volts: Vec<f64>,
     unknowns: usize,
 }
 
 impl Layout {
     fn new(model: &Model, dynamics: &Dynamics) -> Self {
-        let mut held: Vec<Option<f64>> = vec![None; model.node_count()];
+        let mut held = vec![false; model.node_count()];
         for pad in model.pads() {
-            if let Pad::Ideal { node, volts } = *pad {
-                held[node.index()] = Some(volts);
+            if let Pad::Ideal { node, .. } = *pad {
+                held[node.index()] = true;
             }
         }
         let mut next = 0;
         let row_of: Vec<Option<usize>> = (0..model.node_count())
             .map(|node| {
-                if held[node].is_some() {
+                if held[node] {
                     None
                 } else {
                     next += 1;
@@ -842,73 +898,45 @@ impl Layout {
         Self {
             row_of,
             cap_row,
-            held_volts: held.iter().map(|volts| volts.unwrap_or_default()).collect(),
             unknowns: next,
         }
     }
-
-    /// How a model node connects to a conductance.
-    fn terminal(&self, node: NodeId) -> Terminal {
-        match self.row_of[node.index()] {
-            Some(row) => Terminal::Unknown(row),
-            None => Terminal::Fixed(self.held_volts[node.index()]),
-        }
-    }
 }
 
-/// A connection point of a conductance: an unknown, or a held voltage.
-#[derive(Debug, Clone, Copy)]
-enum Terminal {
-    Unknown(usize),
-    Fixed(f64),
-}
-
-/// Equations under construction: unsorted matrix rows and right-hand-side
-/// terms.
-#[derive(Debug, Clone, Default)]
-struct Builder {
+/// Unsorted matrix rows for the voltage corrections.
+#[derive(Clone)]
+struct MatrixBuilder {
     rows: Vec<Vec<(usize, f64)>>,
-    terms: Vec<Vec<f64>>,
 }
 
-impl Builder {
+impl MatrixBuilder {
     fn new(unknowns: usize) -> Self {
         Self {
             rows: vec![Vec::new(); unknowns],
-            terms: vec![Vec::new(); unknowns],
         }
     }
 
-    /// Stamps a conductance `g` between `a` and `b`.
-    fn link(&mut self, a: Terminal, b: Terminal, g: f64) {
+    /// Stamps a conductance between two rows. A held voltage has no row
+    /// because its correction is zero.
+    fn link(&mut self, a: Option<usize>, b: Option<usize>, g: f64) {
         for (from, to) in [(a, b), (b, a)] {
-            if let Terminal::Unknown(row) = from {
+            if let Some(row) = from {
                 self.rows[row].push((row, g));
-                match to {
-                    Terminal::Unknown(other) => self.rows[row].push((other, -g)),
-                    Terminal::Fixed(volts) => self.terms[row].push(g * volts),
+                if let Some(other) = to {
+                    self.rows[row].push((other, -g));
                 }
             }
         }
     }
-
-    /// Adds a current `amps` leaving the node of `row`.
-    fn draws(&mut self, row: Option<usize>, amps: f64) {
-        if let Some(row) = row {
-            self.terms[row].push(-amps);
-        }
-    }
 }
 
-/// The equations of one kind of stage: a constant matrix and, per row, the
-/// constant right-hand-side terms followed by the stage terms, which are
-/// rewritten before every solve.
+/// The equations of one kind of stage: a constant matrix and a right-hand
+/// side formed from the currents at the latest voltages.
 struct Stage {
     derivative: Derivative,
     matrix: Csr,
     diagonal: Vec<f64>,
-    terms: Vec<Vec<f64>>,
-    constant_len: Vec<usize>,
+    leaving: Vec<Sum>,
     rhs: Vec<f64>,
     /// Companion conductance `C k0` of every capacitance.
     capacitance: Vec<f64>,
@@ -920,7 +948,7 @@ impl Stage {
     /// Assembles the stage over the model's resistive equations, which `base`
     /// holds, with the companion models of `derivative`.
     fn new(
-        base: &Builder,
+        base: &MatrixBuilder,
         layout: &Layout,
         dynamics: &Dynamics,
         derivative: Derivative,
@@ -928,105 +956,111 @@ impl Stage {
         let mut builder = base.clone();
         let mut conductance = Vec::with_capacity(dynamics.supplies.len());
         for supply in &dynamics.supplies {
-            let g = 1.0 / (supply.resistance + supply.inductance * derivative.k0);
+            let resistance = supply.resistance + supply.inductance * derivative.k0;
+            let g = 1.0 / resistance;
+            require_finite("supply companion", [resistance, g])?;
             conductance.push(g);
-            builder.link(
-                layout.terminal(supply.node),
-                Terminal::Fixed(supply.volts),
-                g,
-            );
+            builder.link(layout.row_of[supply.node.index()], None, g);
         }
         let mut capacitance = Vec::with_capacity(dynamics.capacitors.len());
         for (capacitor, &own) in dynamics.capacitors.iter().zip(&layout.cap_row) {
             let g = capacitor.farads * derivative.k0;
+            require_finite("capacitor companion conductance", [g])?;
             capacitance.push(g);
-            if let Some(own) = own {
-                if capacitor.series_resistance > 0.0 {
-                    builder.link(
-                        layout.terminal(capacitor.node),
-                        Terminal::Unknown(own),
-                        1.0 / capacitor.series_resistance,
-                    );
-                }
-                builder.link(Terminal::Unknown(own), Terminal::Fixed(0.0), g);
+            if capacitor.series_resistance > 0.0 {
+                builder.link(
+                    layout.row_of[capacitor.node.index()],
+                    own,
+                    1.0 / capacitor.series_resistance,
+                );
             }
+            builder.link(own, None, g);
         }
-        let Builder { rows, terms } = builder;
-        let constant_len = terms.iter().map(Vec::len).collect();
-        let (matrix, _, diagonal) = stamp(rows, terms.clone())
+        let (matrix, rhs, diagonal) = stamp(builder.rows, vec![Vec::new(); layout.unknowns])
             .map_err(|source| TransientError::CompanionSystem { source })?;
         Ok(Self {
             derivative,
             matrix,
             diagonal,
-            rhs: vec![0.0; terms.len()],
-            terms,
-            constant_len,
+            rhs,
+            leaving: vec![Sum::default(); layout.unknowns],
             capacitance,
             conductance,
         })
     }
 
-    /// Solves the stage that ends at `time` from `latest`, the state at the
-    /// start of the step, and for a BDF2 stage also `earlier`, the state
-    /// before the intermediate one. Returns the new state and the solver's
-    /// outcome.
+    /// Solves for the voltage correction from `latest`. For BDF2,
+    /// `earlier` is the state before the intermediate one.
     fn advance(
         &mut self,
         run: &Run<'_>,
         latest: &State,
         earlier: Option<&State>,
-        time: f64,
-        step_end: bool,
+        waveform_currents: &[f64],
         solve: &SolveOptions,
     ) -> Result<(State, Converged), SolveError> {
-        for (terms, &len) in self.terms.iter_mut().zip(&self.constant_len) {
-            terms.truncate(len);
+        self.leaving.fill(Sum::default());
+        let passive = &run.last.as_ref().expect("latest sample recorded").passive;
+        for (&row, &current) in run.layout.row_of.iter().zip(passive) {
+            if let Some(row) = row {
+                self.leaving[row] = current;
+            }
         }
-        let derivative = self.derivative;
+        let Derivative { k2, trapezoid, .. } = self.derivative;
         let (a, b) = (latest, earlier.unwrap_or(latest));
-        let mut supply_history = Vec::with_capacity(self.conductance.len());
-        for ((k, supply), &g) in run
+        let mut supply_sources = Vec::with_capacity(self.conductance.len());
+        for (k, (supply, &g)) in run
             .dynamics
             .supplies
             .iter()
-            .enumerate()
             .zip(&self.conductance)
+            .enumerate()
         {
-            let mut history = -supply.inductance
-                * (derivative.k1 * a.supply_currents[k] + derivative.k2 * b.supply_currents[k]);
-            if derivative.trapezoid && supply.inductance > 0.0 {
-                let node = supply.node.index();
-                history += supply.volts - a.volts[node] - supply.resistance * a.supply_currents[k];
-            }
-            supply_history.push(history);
-            if let Some(row) = run.layout.row_of[supply.node.index()] {
-                self.terms[row].push(g * history);
-            }
+            let node = supply.node.index();
+            let rise = supply.volts - a.volts[node];
+            let current = if supply.inductance == 0.0 {
+                rise / supply.resistance
+            } else {
+                // With zero voltage correction the companion delivers its
+                // latest current plus the correction driven by the inductor.
+                let latest_current = a.supply_currents[k];
+                let inductor_voltage = rise - supply.resistance * latest_current;
+                let history = supply.inductance * k2 * (b.supply_currents[k] - latest_current);
+                let drive = if trapezoid {
+                    2.0 * inductor_voltage
+                } else {
+                    inductor_voltage
+                };
+                latest_current + g * (drive - history)
+            };
+            supply_sources.push(current);
+            add_current(&mut self.leaving, run.layout.row_of[node], -current);
         }
         let mut cap_history = Vec::with_capacity(self.capacitance.len());
         for (k, capacitor) in run.dynamics.capacitors.iter().enumerate() {
-            let mut history = capacitor.farads
-                * (derivative.k1 * a.cap_volts[k] + derivative.k2 * b.cap_volts[k]);
-            if derivative.trapezoid {
+            let own = run.layout.cap_row[k];
+            let mut history = capacitor.farads * k2 * (b.cap_volts[k] - a.cap_volts[k]);
+            if trapezoid {
                 history -= a.cap_currents[k];
             }
             cap_history.push(history);
-            if let Some(row) = run.layout.cap_row[k] {
-                self.terms[row].push(-history);
+            add_current(&mut self.leaving, own, history);
+            if capacitor.series_resistance > 0.0 {
+                let node = capacitor.node.index();
+                let series_current = (a.volts[node] - a.cap_volts[k]) / capacitor.series_resistance;
+                add_current(&mut self.leaving, run.layout.row_of[node], series_current);
+                add_current(&mut self.leaving, own, -series_current);
             }
         }
-        for (amps, waveform) in run
-            .waveform_currents(time, false, step_end)
-            .into_iter()
-            .zip(&run.dynamics.waveforms)
-        {
-            if let Some(row) = run.layout.row_of[waveform.node.index()] {
-                self.terms[row].push(-amps);
-            }
+        for (&amps, waveform) in waveform_currents.iter().zip(&run.dynamics.waveforms) {
+            add_current(
+                &mut self.leaving,
+                run.layout.row_of[waveform.node.index()],
+                amps,
+            );
         }
-        for (rhs, terms) in self.rhs.iter_mut().zip(&self.terms) {
-            *rhs = reproducible_sum(terms);
+        for (rhs, leaving) in self.rhs.iter_mut().zip(&self.leaving) {
+            *rhs = -leaving.total();
         }
         let converged = conjugate_gradient(
             &self.matrix,
@@ -1035,37 +1069,35 @@ impl Stage {
             solve.tolerance,
             solve.max_iterations,
         )?;
-        let x = &converged.solution;
-
-        let mut volts = latest.volts.clone();
-        for (node, &row) in run.layout.row_of.iter().enumerate() {
-            if let Some(row) = row {
-                volts[node] = x[row];
-            }
-        }
-        let cap_volts = run
+        let correction = |row: Option<usize>| row.map_or(0.0, |row| converged.solution[row]);
+        let volts = a
+            .volts
+            .iter()
+            .zip(&run.layout.row_of)
+            .map(|(&volts, &row)| row.map_or(volts, |row| volts + converged.solution[row]))
+            .collect();
+        let cap_volts = a
+            .cap_volts
+            .iter()
+            .zip(&run.layout.cap_row)
+            .map(|(&volts, &row)| row.map_or(volts, |row| volts + converged.solution[row]))
+            .collect();
+        let cap_currents = run
             .layout
             .cap_row
             .iter()
-            .zip(run.dynamics.capacitors.iter())
-            .map(|(&row, capacitor)| row.map_or(volts[capacitor.node.index()], |row| x[row]))
-            .collect::<Vec<f64>>();
-        let cap_currents = cap_volts
-            .iter()
-            .zip(run.dynamics.capacitors.iter())
+            .zip(&self.capacitance)
             .zip(&cap_history)
-            .map(|((&volts, capacitor), &history)| {
-                capacitor.farads * derivative.k0 * volts + history
-            })
+            .map(|((&row, &g), &history)| g * correction(row) + history)
             .collect();
         let supply_currents = run
             .dynamics
             .supplies
             .iter()
             .zip(&self.conductance)
-            .zip(&supply_history)
-            .map(|((supply, &g), &history)| {
-                g * (supply.volts - volts[supply.node.index()] + history)
+            .zip(&supply_sources)
+            .map(|((supply, &g), &current)| {
+                current - g * correction(run.layout.row_of[supply.node.index()])
             })
             .collect();
         Ok((
@@ -1080,14 +1112,33 @@ impl Stage {
     }
 }
 
+fn add_current(leaving: &mut [Sum], row: Option<usize>, amps: f64) {
+    if let Some(row) = row {
+        leaving[row].push(amps);
+    }
+}
+
+fn require_finite(
+    quantity: &'static str,
+    values: impl IntoIterator<Item = f64>,
+) -> Result<(), TransientError> {
+    if values.into_iter().all(f64::is_finite) {
+        Ok(())
+    } else {
+        Err(TransientError::NonFiniteQuantity { quantity })
+    }
+}
+
 /// The currents of one sample that the charge and the statistics accumulate.
-#[derive(Debug, Clone)]
 struct SampleCurrents {
+    /// Currents leaving the nodes through DC resistances and constant taps.
+    passive: Vec<Sum>,
     branches: Vec<f64>,
     pad: f64,
     pad_magnitude: f64,
     tap: f64,
     tap_magnitude: f64,
+    resistive_roundoff: f64,
     residual_norm: f64,
 }
 
@@ -1109,13 +1160,10 @@ struct Run<'a> {
     tap_charge: Sum,
     magnitude: Sum,
     stored: Sum,
-    residual_allowance: Sum,
+    current_allowance: Sum,
     probes: Vec<Vec<Sample>>,
     last: Option<SampleCurrents>,
-    max_residual_norm: f64,
-    max_rhs_norm: f64,
-    total_iterations: usize,
-    max_iterations: usize,
+    solver: SolverStats,
 }
 
 impl<'a> Run<'a> {
@@ -1124,6 +1172,7 @@ impl<'a> Run<'a> {
         dynamics: &'a Dynamics,
         layout: &'a Layout,
         probes: &[NodeId],
+        operating: &DcSolution,
     ) -> Self {
         let branches = model.branches().len();
         Self {
@@ -1143,65 +1192,67 @@ impl<'a> Run<'a> {
             tap_charge: Sum::default(),
             magnitude: Sum::default(),
             stored: Sum::default(),
-            residual_allowance: Sum::default(),
+            current_allowance: Sum::default(),
             probes: probes.iter().map(|_| Vec::new()).collect(),
             last: None,
-            max_residual_norm: 0.0,
-            max_rhs_norm: 0.0,
-            total_iterations: 0,
-            max_iterations: 0,
+            solver: SolverStats {
+                tolerance: operating.tolerance(),
+                max_residual_norm: operating.residual_norm(),
+                max_rhs_norm: operating.rhs_norm(),
+                total_iterations: operating.iterations(),
+                max_iterations: operating.iterations(),
+            },
         }
     }
 
-    /// The current of every waveform at a sample: the first point at the
-    /// operating point, the value a stage ending at a jump uses at the end
-    /// of a step, and [`Waveform::at`] elsewhere.
-    fn waveform_currents(&self, time: f64, operating_point: bool, step_end: bool) -> Vec<f64> {
+    /// The stage loads, evaluated with the run's grid alignment.
+    fn waveform_currents(&self, time: f64, step: f64, step_end: bool) -> Vec<f64> {
         self.dynamics
             .waveforms
             .iter()
-            .map(|waveform| {
-                if operating_point {
-                    waveform.points[0].1
-                } else if step_end {
-                    waveform.before(time)
-                } else {
-                    waveform.at(time)
-                }
-            })
+            .map(|waveform| waveform.evaluate(time, step_end, |at| aligned_time(at, step)))
             .collect()
     }
 
     /// Notes the outcome of one solve.
     fn record(&mut self, converged: &Converged) {
-        self.max_residual_norm = self.max_residual_norm.max(converged.residual_norm);
-        self.max_rhs_norm = self.max_rhs_norm.max(converged.rhs_norm);
-        self.total_iterations += converged.iterations;
-        self.max_iterations = self.max_iterations.max(converged.iterations);
+        self.solver.max_residual_norm = self.solver.max_residual_norm.max(converged.residual_norm);
+        self.solver.max_rhs_norm = self.solver.max_rhs_norm.max(converged.rhs_norm);
+        self.solver.total_iterations += converged.iterations;
+        self.solver.max_iterations = self.solver.max_iterations.max(converged.iterations);
     }
 
     /// Records a solved sample: its extrema and its probe values.
     /// `coefficients` is the sum of the absolute derivative coefficients of
     /// the stage that produced the sample, times the step, and sizes its
-    /// rounding allowance. The sample's currents are kept as the latest ones
-    /// of the run and returned.
+    /// rounding allowance.
     fn account(
         &mut self,
         state: &State,
         time: f64,
         residual_norm: f64,
-        operating_point: bool,
-        step_end: bool,
+        waveform_currents: &[f64],
         coefficients: f64,
-    ) -> SampleCurrents {
-        let mut leaving = vec![0.0_f64; self.model.node_count()];
+    ) -> Result<(), TransientError> {
+        require_finite("sample time", [time])?;
+        require_finite("node voltage", state.volts.iter().copied())?;
+        require_finite("capacitor voltage", state.cap_volts.iter().copied())?;
+        require_finite("capacitor current", state.cap_currents.iter().copied())?;
+        require_finite("supply current", state.supply_currents.iter().copied())?;
+        require_finite("waveform current", waveform_currents.iter().copied())?;
+
+        let mut passive = vec![Sum::default(); self.model.node_count()];
+        let mut roundoff = Sum::default();
         let mut branches = Vec::with_capacity(self.model.branches().len());
         for (k, branch) in self.model.branches().iter().enumerate() {
             let (a, b) = (branch.a.index(), branch.b.index());
-            let amps = (state.volts[a] - state.volts[b]) / branch.resistance;
+            let (va, vb) = (state.volts[a], state.volts[b]);
+            let amps = (va - vb) / branch.resistance;
+            require_finite("branch current", [amps])?;
             branches.push(amps);
-            leaving[a] += amps;
-            leaving[b] -= amps;
+            passive[a].push(amps);
+            passive[b].push(-amps);
+            roundoff.push(resistive_roundoff(va, vb, branch.resistance));
             self.branch_min[k] = self.branch_min[k].min(amps);
             self.branch_max[k] = self.branch_max[k].max(amps);
         }
@@ -1212,42 +1263,54 @@ impl<'a> Run<'a> {
                 volts, resistance, ..
             } = *pad_element
             {
-                let amps = (volts - state.volts[node]) / resistance;
+                let node_volts = state.volts[node];
+                let amps = (volts - node_volts) / resistance;
                 pad.push(amps);
                 pad_magnitude.push(amps.abs());
-                leaving[node] -= amps;
+                passive[node].push(-amps);
+                roundoff.push(resistive_roundoff(volts, node_volts, resistance));
             }
-        }
-        for (k, supply) in self.dynamics.supplies.iter().enumerate() {
-            let amps = state.supply_currents[k];
-            pad.push(amps);
-            pad_magnitude.push(amps.abs());
-            leaving[supply.node.index()] -= amps;
         }
         let (mut tap, mut tap_magnitude) = (Sum::default(), Sum::default());
         for element in self.model.current_taps() {
             tap.push(element.current);
             tap_magnitude.push(element.current.abs());
-            leaving[element.node.index()] += element.current;
+            passive[element.node.index()].push(element.current);
         }
-        for (amps, waveform) in self
-            .waveform_currents(time, operating_point, step_end)
-            .into_iter()
-            .zip(&self.dynamics.waveforms)
-        {
+        let mut leaving = passive.clone();
+        for (supply, &amps) in self.dynamics.supplies.iter().zip(&state.supply_currents) {
+            let node = supply.node.index();
+            pad.push(amps);
+            pad_magnitude.push(amps.abs());
+            leaving[node].push(-amps);
+            roundoff.push(resistive_roundoff(
+                supply.volts,
+                state.volts[node],
+                supply.resistance,
+            ));
+        }
+        for (&amps, waveform) in waveform_currents.iter().zip(&self.dynamics.waveforms) {
             tap.push(amps);
             tap_magnitude.push(amps.abs());
-            leaving[waveform.node.index()] += amps;
+            leaving[waveform.node.index()].push(amps);
         }
         for (k, capacitor) in self.dynamics.capacitors.iter().enumerate() {
-            leaving[capacitor.node.index()] += state.cap_currents[k];
+            let node = capacitor.node.index();
+            leaving[node].push(state.cap_currents[k]);
+            if capacitor.series_resistance > 0.0 {
+                roundoff.push(resistive_roundoff(
+                    state.volts[node],
+                    state.cap_volts[k],
+                    capacitor.series_resistance,
+                ));
+            }
             self.stored
-                .push(coefficients * (capacitor.farads * state.cap_volts[k]).abs());
+                .push(ROUNDING * coefficients * (capacitor.farads * state.cap_volts[k]).abs());
         }
-        // An ideal pad delivers whatever its node takes beyond its other pads.
-        for pad_element in self.model.pads() {
-            if let Pad::Ideal { node, .. } = *pad_element {
-                let amps = leaving[node.index()];
+        // The ideal pads on each held node collectively deliver its remaining current.
+        for (&row, total) in self.layout.row_of.iter().zip(leaving) {
+            if row.is_none() {
+                let amps = total.total();
                 pad.push(amps);
                 pad_magnitude.push(amps.abs());
             }
@@ -1270,28 +1333,44 @@ impl<'a> Run<'a> {
             });
         }
         let sample = SampleCurrents {
+            passive,
             branches,
             pad: pad.total(),
             pad_magnitude: pad_magnitude.total(),
             tap: tap.total(),
             tap_magnitude: tap_magnitude.total(),
+            resistive_roundoff: roundoff.total(),
             residual_norm,
         };
-        self.last = Some(sample.clone());
-        sample
+        require_finite(
+            "sample current totals",
+            [
+                sample.pad,
+                sample.pad_magnitude,
+                sample.tap,
+                sample.tap_magnitude,
+                sample.resistive_roundoff,
+            ],
+        )?;
+        self.last = Some(sample);
+        Ok(())
     }
 
-    /// Adds a sample's currents to the integrals with `weight`.
-    fn accumulate(&mut self, sample: &SampleCurrents, weight: f64) {
+    /// Adds the latest sample's currents to the integrals with `weight`.
+    fn accumulate(&mut self, weight: f64) {
         if weight <= 0.0 {
             return;
         }
+        let sample = self.last.as_ref().expect("latest sample recorded");
         self.pad_charge.push(weight * sample.pad);
         self.tap_charge.push(weight * sample.tap);
         self.magnitude
-            .push(weight * (sample.pad_magnitude + sample.tap_magnitude));
-        self.residual_allowance
-            .push(weight * (self.layout.unknowns as f64).sqrt() * sample.residual_norm);
+            .push(weight * (ROUNDING * sample.pad_magnitude + ROUNDING * sample.tap_magnitude));
+        self.current_allowance.push(
+            weight
+                * ((self.layout.unknowns as f64).sqrt() * sample.residual_norm
+                    + sample.resistive_roundoff),
+        );
         for ((integral, square), &amps) in self
             .branch_integral
             .iter_mut()
@@ -1310,7 +1389,7 @@ impl<'a> Run<'a> {
         steps: usize,
         initial: &State,
         final_state: &State,
-    ) -> TransientResult {
+    ) -> Result<TransientResult, TransientError> {
         let duration = steps as f64 * options.step;
         let nodes: Vec<NodeExtrema> = self
             .model
@@ -1328,6 +1407,7 @@ impl<'a> Run<'a> {
                 droop: initial.volts[index] - self.node_min[index],
             })
             .collect();
+        require_finite("voltage droop", nodes.iter().map(|node| node.droop))?;
         let mut ranked: Vec<&NodeExtrema> = nodes.iter().collect();
         ranked.sort_by(|a, b| {
             b.droop
@@ -1369,6 +1449,12 @@ impl<'a> Run<'a> {
                 },
             })
             .collect();
+        require_finite(
+            "branch current statistics",
+            branches
+                .iter()
+                .flat_map(|branch| [branch.average_current, branch.rms_current]),
+        )?;
         let mut ranked_branches: Vec<&BranchCurrents> = branches.iter().collect();
         ranked_branches.sort_by(|a, b| {
             b.rms_current
@@ -1389,10 +1475,29 @@ impl<'a> Run<'a> {
         {
             let farads = capacitor.farads;
             capacitor_charge.push(farads * (end - start));
-            stored_magnitude.push((farads * end).abs() + (farads * start).abs());
+            stored_magnitude.push(ROUNDING * (farads * end).abs());
+            stored_magnitude.push(ROUNDING * (farads * start).abs());
         }
 
-        TransientResult {
+        let charge = ChargeBalance {
+            pad_charge: self.pad_charge.total(),
+            tap_charge: self.tap_charge.total(),
+            capacitor_charge_change: capacitor_charge.total(),
+            tolerance: self.current_allowance.total()
+                + self.magnitude.total()
+                + self.stored.total()
+                + stored_magnitude.total(),
+        };
+        require_finite(
+            "charge balance",
+            [
+                charge.pad_charge,
+                charge.tap_charge,
+                charge.capacitor_charge_change,
+                charge.tolerance,
+            ],
+        )?;
+        Ok(TransientResult {
             method: options.method,
             step: options.step,
             stop: options.stop,
@@ -1417,22 +1522,9 @@ impl<'a> Run<'a> {
                     samples: std::mem::take(samples),
                 })
                 .collect(),
-            charge: ChargeBalance {
-                pad_charge: self.pad_charge.total(),
-                tap_charge: self.tap_charge.total(),
-                capacitor_charge_change: capacitor_charge.total(),
-                tolerance: self.residual_allowance.total()
-                    + ROUNDING
-                        * (self.magnitude.total() + self.stored.total() + stored_magnitude.total()),
-            },
-            solver: SolverStats {
-                tolerance: options.solve.tolerance,
-                max_residual_norm: self.max_residual_norm,
-                max_rhs_norm: self.max_rhs_norm,
-                total_iterations: self.total_iterations,
-                max_iterations: self.max_iterations,
-            },
-        }
+            charge,
+            solver: self.solver,
+        })
     }
 }
 
@@ -1504,120 +1596,111 @@ impl Model {
         validate(self, dynamics, options, probes)?;
         let steps = step_count(options)?;
         let operating = operating_point(self, dynamics, &options.solve)?;
-        let mut state = operating_state(dynamics, &operating);
+        let initial = operating_state(dynamics, &operating);
         let layout = Layout::new(self, dynamics);
+        let mut run = Run::new(self, dynamics, &layout, probes, &operating);
+        let initial_currents: Vec<_> = dynamics.waveforms.iter().map(|w| w.points[0].1).collect();
+        run.account(
+            &initial,
+            0.0,
+            operating.residual_norm(),
+            &initial_currents,
+            1.0,
+        )?;
+        if steps == 0 {
+            return run.finish(options, steps, &initial, &initial);
+        }
+        let mut state = initial.clone();
         let base = base_equations(self, &layout);
-        let euler = Stage::new(
+        let mut euler = Stage::new(
             &base,
             &layout,
             dynamics,
             Derivative::backward_euler(options.step),
         )?;
-        let mut trapezoid = None;
-        let mut bdf2 = None;
-        if options.method.has_intermediate_stage() {
-            trapezoid = Some(Stage::new(
-                &base,
-                &layout,
-                dynamics,
-                Derivative::trapezoid(options.step),
-            )?);
-            bdf2 = Some(Stage::new(
-                &base,
-                &layout,
-                dynamics,
-                Derivative::bdf2(options.step),
-            )?);
-        }
-        let mut euler = euler;
-        let mut run = Run::new(self, dynamics, &layout, probes);
-        run.account(&state, 0.0, operating.residual_norm(), true, false, 1.0);
-
+        let mut tr_bdf2 = if options.method.has_intermediate_stage() {
+            Some((
+                Stage::new(
+                    &base,
+                    &layout,
+                    dynamics,
+                    Derivative::trapezoid(options.step),
+                )?,
+                Stage::new(&base, &layout, dynamics, Derivative::bdf2(options.step))?,
+            ))
+        } else {
+            None
+        };
         let step = options.step;
         for n in 0..steps {
             let failed = |source| TransientError::StepFailed { step: n, source };
             let (t0, t1) = (n as f64 * step, (n as f64 + 1.0) * step);
-            let restart = dynamics.waveforms.iter().any(|w| w.jump_at(t0));
-            let next = match trapezoid.as_mut().filter(|_| !restart) {
+            let end_currents = run.waveform_currents(t1, step, true);
+            let restart = dynamics.waveforms.iter().any(|w| w.jump_at(t0, step));
+            let next = match tr_bdf2.as_mut().filter(|_| !restart) {
                 None => {
                     let (next, converged) = euler
-                        .advance(&run, &state, None, t1, true, &options.solve)
+                        .advance(&run, &state, None, &end_currents, &options.solve)
                         .map_err(failed)?;
                     run.record(&converged);
-                    let sample = run.account(&next, t1, converged.residual_norm, false, true, 2.0);
-                    run.accumulate(&sample, step);
+                    run.account(&next, t1, converged.residual_norm, &end_currents, 2.0)?;
+                    run.accumulate(step);
                     next
                 }
-                Some(trapezoid) => {
+                Some((trapezoid, bdf2)) => {
                     let intermediate = (n as f64 + GAMMA) * step;
-                    if let Some(last) = run.last.clone() {
-                        run.accumulate(&last, WEIGHT_START * step);
-                    }
+                    let mid_currents = run.waveform_currents(intermediate, step, false);
+                    run.accumulate(WEIGHT_START * step);
                     let (mid, converged) = trapezoid
-                        .advance(&run, &state, None, intermediate, false, &options.solve)
+                        .advance(&run, &state, None, &mid_currents, &options.solve)
                         .map_err(failed)?;
                     run.record(&converged);
-                    let sample = run.account(
+                    run.account(
                         &mid,
                         intermediate,
                         converged.residual_norm,
-                        false,
-                        false,
+                        &mid_currents,
                         4.0 / GAMMA,
-                    );
-                    run.accumulate(&sample, WEIGHT_START * step);
+                    )?;
+                    run.accumulate(WEIGHT_START * step);
                     let (next, converged) = bdf2
-                        .as_mut()
-                        .expect("a BDF2 stage accompanies the trapezoidal one")
-                        .advance(&run, &mid, Some(&state), t1, true, &options.solve)
+                        .advance(&run, &mid, Some(&state), &end_currents, &options.solve)
                         .map_err(failed)?;
                     run.record(&converged);
-                    let sample = run.account(
+                    run.account(
                         &next,
                         t1,
                         converged.residual_norm,
-                        false,
-                        true,
+                        &end_currents,
                         D0 - D1 + D2,
-                    );
-                    run.accumulate(&sample, (1.0 - 2.0 * WEIGHT_START) * step);
+                    )?;
+                    run.accumulate((1.0 - 2.0 * WEIGHT_START) * step);
                     next
                 }
             };
             state = next;
         }
-        let initial = operating_state(dynamics, &operating);
-        Ok(run.finish(options, steps, &initial, &state))
+        run.finish(options, steps, &initial, &state)
     }
 }
 
-/// The resistive equations of the model: branches, Thevenin pads and the
-/// constant current taps.
-fn base_equations(model: &Model, layout: &Layout) -> Builder {
-    let mut builder = Builder::new(layout.unknowns);
+/// The conductance matrix for the model's branches and Thevenin pads.
+fn base_equations(model: &Model, layout: &Layout) -> MatrixBuilder {
+    let mut builder = MatrixBuilder::new(layout.unknowns);
     for branch in model.branches() {
         builder.link(
-            layout.terminal(branch.a),
-            layout.terminal(branch.b),
+            layout.row_of[branch.a.index()],
+            layout.row_of[branch.b.index()],
             1.0 / branch.resistance,
         );
     }
     for pad in model.pads() {
         if let Pad::Thevenin {
-            node,
-            volts,
-            resistance,
+            node, resistance, ..
         } = *pad
         {
-            builder.link(
-                layout.terminal(node),
-                Terminal::Fixed(volts),
-                1.0 / resistance,
-            );
+            builder.link(layout.row_of[node.index()], None, 1.0 / resistance);
         }
-    }
-    for tap in model.current_taps() {
-        builder.draws(layout.row_of[tap.node.index()], tap.current);
     }
     builder
 }
@@ -1684,17 +1767,20 @@ fn validate(
         }
         Ok(())
     };
-    let value =
-        |element: DynamicRef, field: Field, x: f64, ok: bool| -> Result<(), TransientError> {
-            if !ok {
-                return Err(TransientError::InvalidValue {
-                    element,
-                    field,
-                    value: x,
-                });
-            }
-            Ok(())
-        };
+    let value = |element: DynamicRef,
+                 field: TransientField,
+                 x: f64,
+                 ok: bool|
+     -> Result<(), TransientError> {
+        if !ok {
+            return Err(TransientError::InvalidValue {
+                element,
+                field,
+                value: x,
+            });
+        }
+        Ok(())
+    };
     for (index, capacitor) in dynamics.capacitors.iter().enumerate() {
         let element = DynamicRef {
             kind: DynamicKind::Capacitor,
@@ -1703,13 +1789,13 @@ fn validate(
         known(element, capacitor.node)?;
         value(
             element,
-            Field::Capacitance,
+            TransientField::Capacitance,
             capacitor.farads,
             capacitor.farads.is_finite() && capacitor.farads > 0.0,
         )?;
         value(
             element,
-            Field::SeriesResistance,
+            TransientField::SeriesResistance,
             capacitor.series_resistance,
             capacitor.series_resistance.is_finite() && capacitor.series_resistance >= 0.0,
         )?;
@@ -1722,19 +1808,19 @@ fn validate(
         known(element, supply.node)?;
         value(
             element,
-            Field::Voltage,
+            TransientField::Voltage,
             supply.volts,
             supply.volts.is_finite(),
         )?;
         value(
             element,
-            Field::Resistance,
+            TransientField::Resistance,
             supply.resistance,
             supply.resistance.is_finite() && supply.resistance > 0.0,
         )?;
         value(
             element,
-            Field::Inductance,
+            TransientField::Inductance,
             supply.inductance,
             supply.inductance.is_finite() && supply.inductance >= 0.0,
         )?;
@@ -1755,8 +1841,8 @@ fn validate(
             });
         }
         for (point, &(at, amps)) in waveform.points.iter().enumerate() {
-            value(element, Field::Time, at, at.is_finite())?;
-            value(element, Field::Current, amps, amps.is_finite())?;
+            value(element, TransientField::Time, at, at.is_finite())?;
+            value(element, TransientField::Current, amps, amps.is_finite())?;
             if point > 0 && at < waveform.points[point - 1].0 {
                 return Err(TransientError::UnsortedWaveform {
                     waveform: index,
@@ -1781,21 +1867,25 @@ fn validate(
 /// capped at [`MAX_STEPS`].
 fn step_count(options: &TransientOptions) -> Result<usize, TransientError> {
     let ratio = options.stop / options.step;
-    let limit = MAX_STEPS as f64;
-    if !ratio.is_finite() || ratio > limit {
+    let aligned = grid_index(ratio).unwrap_or(ratio);
+    if !aligned.is_finite() || aligned > MAX_STEPS as f64 {
         return Err(TransientError::TooManySteps {
             steps: ratio,
             max_steps: MAX_STEPS,
         });
     }
-    // `3e-9 / 1e-9` falls an rounding error short of 3, so a quotient that
-    // close to an integer counts as that integer: a stop time meant as a
-    // whole number of steps gets its last step.
+    Ok(aligned.floor() as usize)
+}
+
+/// A quotient close enough to a whole number of steps to use that grid point.
+/// For example, `3e-9 / 1e-9` falls one rounding error short of 3.
+fn grid_index(ratio: f64) -> Option<f64> {
     let nearest = ratio.round();
-    let steps = if (nearest - ratio).abs() <= 4.0 * f64::EPSILON * ratio.max(1.0) {
-        nearest
-    } else {
-        ratio.floor()
-    };
-    Ok(steps as usize)
+    ((nearest - ratio).abs() <= 4.0 * f64::EPSILON * ratio.max(1.0)).then_some(nearest)
+}
+
+fn aligned_time(time: f64, step: f64) -> f64 {
+    grid_index(time / step)
+        .filter(|&index| index <= MAX_STEPS as f64)
+        .map_or(time, |index| index * step)
 }

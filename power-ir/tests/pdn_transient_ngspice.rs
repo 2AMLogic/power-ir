@@ -277,7 +277,7 @@ fn assert_matches_ngspice(
     let mut worst = 0.0_f64;
     for (node, volts) in probes.iter().zip(&reference) {
         let ends: Vec<f64> = result
-            .waveform(*node)
+            .waveform_by_index(node.index())
             .expect("the node was named")
             .iter()
             .step_by(per_step)
