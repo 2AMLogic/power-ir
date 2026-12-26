@@ -25,7 +25,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 mod currents;
 pub mod geometry;
 mod report;
+mod signoff;
 mod solve;
+
+pub(crate) use signoff::SignoffCurrents;
 
 pub use currents::{Balance, Currents, CurrentsError, PadCurrent};
 pub use report::{IrDropReport, NodeDrop, ReportError};

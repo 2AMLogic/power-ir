@@ -12,6 +12,8 @@ keywords = ["eda", "power-analysis", "ir-drop", "electromigration", "pdn"]
 categories = ["science", "command-line-utilities"]
 
 [dependencies]
+num-rational = "0.4"
+num-traits = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 serde_path_to_error = "0.1"

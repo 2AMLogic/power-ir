@@ -7,6 +7,8 @@ use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
 use std::fmt;
 
+use num_rational::BigRational;
+use num_traits::ToPrimitive;
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 
@@ -35,13 +37,21 @@ pub enum Basis {
 
 impl Basis {
     pub(super) fn limit_amperes(self, limit: f64, geometry: f64) -> f64 {
-        let total = limit * geometry;
         match self {
-            // Convert the total in mA, preserving exact limits at the boundary.
-            // Prescale only if the intermediate total overflows.
-            Self::Width if total.is_infinite() => limit * (geometry / 1000.0),
-            Self::Width => total / 1000.0,
-            _ => total,
+            Self::Width => {
+                // Both inputs are binary64 values. Round the physical
+                // quantity once, after the exact mA-to-A conversion.
+                let amps_per_um = limit / 1000.0;
+                if amps_per_um.mul_add(1000.0, -limit) == 0.0 {
+                    return amps_per_um * geometry;
+                }
+                let rate = BigRational::from_float(limit).expect("validated rate");
+                let width = BigRational::from_float(geometry).expect("validated width");
+                (rate * width / BigRational::from_integer(1000.into()))
+                    .to_f64()
+                    .expect("a rational converts to a number or infinity")
+            }
+            _ => limit * geometry,
         }
     }
 }

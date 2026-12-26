@@ -178,6 +178,18 @@ impl FreeNodeSystem {
         })
     }
 
+    /// Solve a correction equation on the same free-node matrix. The caller
+    /// supplies the scaled nodal KCL residuals.
+    pub(super) fn correction(&mut self, residual: &[f64]) -> Result<Vec<f64>, SolveError> {
+        for (entry, &node) in self.rhs.iter_mut().zip(&self.free_nodes) {
+            *entry = residual[node];
+        }
+        let options = SolveOptions::default();
+        Ok(self
+            .solve(options.tolerance, options.max_iterations)?
+            .solution)
+    }
+
     /// Solves the system with Jacobi-preconditioned conjugate gradient from a
     /// zero initial guess. Returns the unknowns in row order with the true
     /// residual norm and the right-hand-side norm.

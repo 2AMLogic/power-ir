@@ -133,12 +133,16 @@ fn cross_section_direction_and_one_step_over_the_limit() {
 fn width_limits_hold_at_equality_and_one_step_above() {
     let mut data = input();
     data["taps"] = json!([]);
-    let rule = &mut data["check"]["layers"]["M1"];
-    for statistic in ["dc", "rms", "peak"] {
-        rule[statistic] = json!(3.125);
-    }
     data["check"]["max_violations"] = json!(3);
-    for (width, limit) in [(35.0, 0.109375_f64), (145.0, 0.453125_f64)] {
+    for (rate, width, limit) in [
+        (125.0, 0.1048, 0.0131_f64),
+        (125.0, 0.1532, 0.01915),
+        (3.125, 35.0, 0.109375),
+        (3.125, 145.0, 0.453125),
+    ] {
+        for statistic in ["dc", "rms", "peak"] {
+            data["check"]["layers"]["M1"][statistic] = json!(rate);
+        }
         data["branches"][0]["em"]["geometry"]["cross_um"] = json!(width);
         for (current, code) in [(limit, 0), (limit.next_up(), 1)] {
             data["pads"] = json!([{"node":0, "volts":current}, {"node":1, "volts":0.0}]);
@@ -237,6 +241,105 @@ fn sole_feed_sums_taps_across_parallel_branches_and_respects_a_second_pad() {
         "node": 2, "volts": 1.0, "resistance_ohm": 2.0
     }));
     assert_eq!(report(&data, 0)["total_violations"], 0);
+}
+
+#[test]
+fn parallel_and_diamond_paths_resolve_adjacent_loads() {
+    let mut data = input();
+    data["check"]["layers"] = json!({"V1":{
+        "basis":"a_per_cut", "dc":0.03125,
+        "reference_k":300.0, "activation_ev":0.6, "exponent":2.0
+    }});
+    // Two identical paths, first with a single resistor each and then
+    // with an intermediate node on each arm. Reverse one arm as well.
+    for (nodes, edges) in [
+        (2, vec![(0, 1), (1, 0)]),
+        (4, vec![(0, 2), (2, 1), (1, 3), (3, 0)]),
+    ] {
+        data["nodes"] = json!((0..nodes).map(|i| i.to_string()).collect::<Vec<_>>());
+        data["branches"] = edges
+            .iter()
+            .map(|&(from, to)| {
+                json!({
+                    "from":from, "to":to, "resistance_ohm":1.0,
+                    "em":{"layer":"V1", "geometry":{"n_cuts":4}}
+                })
+            })
+            .collect();
+        data["check"]["max_violations"] = json!(edges.len());
+        for (load, code) in [
+            (0.25_f64.next_down(), 0),
+            (0.25, 0),
+            (0.25_f64.next_up(), 1),
+        ] {
+            data["taps"][0]["current_a"] = json!(load);
+            let result = report(&data, code);
+            assert_eq!(result["worst_em_ratio"], load / 0.25);
+            assert_eq!(result["total_violations"], edges.len() * code as usize);
+            for hit in result["hotspots"].as_array().unwrap() {
+                assert_eq!(hit["current_a"], load / 2.0);
+                assert_eq!(hit["current_limit_a"], 0.125);
+            }
+        }
+    }
+}
+
+#[test]
+fn unequal_parallel_paths_round_midpoint_currents_to_even() {
+    // A 3Ω and a 5Ω branch take 5/8 and 3/8 of the tap respectively.
+    // Raising the tap by one ULP raises the 5Ω current by exactly 1.5
+    // ULPs. Its nearest-even value is two steps above 0.09375 A.
+    let mut data = input();
+    let branch = data["branches"][0].clone();
+    data["branches"] = json!([branch, branch]);
+    data["branches"][0]["resistance_ohm"] = json!(3);
+    data["branches"][1]["resistance_ohm"] = json!(5);
+    data["branches"][1]["em"]["geometry"]["cross_um"] = json!(0.75);
+    data["taps"][0]["current_a"] = json!(0.25_f64.next_up());
+    let result = report(&data, 1);
+    assert_eq!(result["total_violations"], 1);
+    assert_eq!(result["hotspots"][0]["branch_index"], 1);
+    assert_eq!(
+        result["hotspots"][0]["current_a"],
+        0.09375_f64.next_up().next_up()
+    );
+}
+
+#[test]
+fn cross_linked_mesh_with_a_thevenin_feed_resolves_each_branch() {
+    // For taps of i at D and 2i at C, drops at B, C, D are i, 4i, 2i
+    // volts respectively. Every resistor, including the Thevenin feed,
+    // carries i. The large common voltage stresses voltage subtraction.
+    let source = 2.0_f64.powi(40);
+    let mut data = input();
+    data["nodes"] = json!(["A", "B", "C", "D"]);
+    data["pads"] = json!([
+        {"node":0, "volts":source},
+        {"node":1, "volts":source, "resistance_ohm":1.0}
+    ]);
+    data["branches"] = [(0, 1, 1), (0, 3, 2), (1, 3, 1), (1, 2, 3), (3, 2, 2)]
+        .iter()
+        .map(|&(from, to, ohms)| {
+            json!({
+                "from":from, "to":to, "resistance_ohm":ohms,
+                "em":{"layer":"M1", "geometry":{"cross_um":1.0}}
+            })
+        })
+        .collect();
+    data["check"]["max_violations"] = json!(5);
+    for (amps, code) in [
+        (0.125_f64.next_down(), 0),
+        (0.125, 0),
+        (0.125_f64.next_up(), 1),
+    ] {
+        data["taps"] = json!([{"node":3, "current_a":amps}, {"node":2, "current_a":2.0 * amps}]);
+        let result = report(&data, code);
+        assert_eq!(result["total_violations"], 5 * code);
+        assert_eq!(result["worst_em_ratio"], amps / 0.125);
+        for hit in result["hotspots"].as_array().unwrap() {
+            assert_eq!(hit["current_a"], amps);
+        }
+    }
 }
 
 #[test]

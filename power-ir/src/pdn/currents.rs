@@ -253,7 +253,8 @@ impl Model {
     /// Improves branch currents whose magnitude is fixed by current conservation.
     /// A branch that is the sole connection to a pad-free region carries that
     /// region's net tap current, independent of the solved voltages.
-    pub(crate) fn recover_bridge_currents(&self, currents: &mut [f64]) {
+    pub(super) fn recover_bridge_currents(&self, currents: &mut [f64]) -> Vec<bool> {
+        let mut bridges = vec![false; currents.len()];
         // One extra node joins all supply pads. A bridge in this augmented
         // graph cuts off a pad-free region on the far side from the root.
         let root = self.nodes.len();
@@ -319,6 +320,7 @@ impl Model {
                 }
                 if child.low > visit[parent.node] && child.incoming_edge < self.branches.len() {
                     let edge = child.incoming_edge;
+                    bridges[edge] = true;
                     let amps = child.load.as_deref().map_or(0.0, ExactSum::rounded);
                     currents[edge] = if self.branches[edge].b.index() == child.node {
                         amps
@@ -334,6 +336,7 @@ impl Model {
                 }
             }
         }
+        bridges
     }
 
     /// Recovers the currents of `solution`, a DC solve of this model.
