@@ -73,6 +73,14 @@ impl Csr {
             .map(|row| self.row(row).map(|(col, value)| value * x[col]).sum())
             .collect()
     }
+
+    fn residual(&self, rhs: &[f64], x: &[f64]) -> Vec<f64> {
+        let mut residual = self.matvec(x);
+        for (value, &source) in residual.iter_mut().zip(rhs) {
+            *value = source - *value;
+        }
+        residual
+    }
 }
 
 fn dot(a: &[f64], b: &[f64]) -> f64 {
@@ -226,15 +234,6 @@ pub(crate) fn conjugate_gradient(
     let threshold = tolerance * rhs_norm;
     let breakdown = |iteration| SolveError::NumericalBreakdown { iteration };
 
-    let true_residual = |x: &[f64]| {
-        matrix
-            .matvec(x)
-            .iter()
-            .zip(rhs)
-            .map(|(product, source)| source - product)
-            .collect::<Vec<f64>>()
-    };
-
     let mut x = vec![0.0; n];
     let mut r = rhs.to_vec();
     let mut z = vec![0.0; n];
@@ -248,7 +247,7 @@ pub(crate) fn conjugate_gradient(
     loop {
         let at_limit = iterations == max_iterations;
         if at_limit || (is_finite(&r) && norm2(&r) <= threshold) {
-            let true_r = true_residual(&x);
+            let true_r = matrix.residual(rhs, &x);
             let true_norm = norm2(&true_r);
             if !is_finite(&true_r) || !true_norm.is_finite() {
                 return Err(breakdown(iterations));
@@ -301,6 +300,62 @@ pub(crate) fn conjugate_gradient(
             return Err(breakdown(iterations + 1));
         }
         iterations += 1;
+    }
+}
+
+/// Transient corrections may decay through hundreds of orders of magnitude.
+/// In Jacobi CG the first inner product is sum(b_i² / diagonal_i). Choose
+/// current units that put its largest term near one. Scaling by a power of
+/// two is exact throughout the normal range and leaves the matrix unchanged.
+pub(super) fn solve_correction(
+    matrix: &Csr,
+    rhs: &[f64],
+    diagonal: &[f64],
+    options: &SolveOptions,
+) -> Result<Converged, SolveError> {
+    let largest = rhs
+        .iter()
+        .zip(diagonal)
+        .map(|(b, d)| b.abs() / d.sqrt())
+        .fold(0.0_f64, f64::max);
+    let exponent = largest.clamp(f64::MIN_POSITIVE, f64::MAX).to_bits() >> 52;
+    let scale = f64::from_bits(exponent << 52);
+    let scaled_rhs: Vec<_> = rhs.iter().map(|b| b / scale).collect();
+    let result = conjugate_gradient(
+        matrix,
+        &scaled_rhs,
+        diagonal,
+        options.tolerance,
+        options.max_iterations,
+    );
+    match result {
+        Ok(mut solved) => {
+            for x in &mut solved.solution {
+                *x *= scale;
+            }
+            // A subnormal voltage correction rounds on return to volts.
+            // Charge accounting uses the residual of that rounded correction.
+            solved.residual_norm = norm2(&matrix.residual(rhs, &solved.solution));
+            solved.rhs_norm = norm2(rhs);
+            if !solved.residual_norm.is_finite() || !solved.rhs_norm.is_finite() {
+                return Err(SolveError::NumericalBreakdown {
+                    iteration: solved.iterations,
+                });
+            }
+            Ok(solved)
+        }
+        Err(SolveError::NotConverged {
+            iterations,
+            residual_norm,
+            tolerance,
+            ..
+        }) => Err(SolveError::NotConverged {
+            iterations,
+            residual_norm: residual_norm * scale,
+            rhs_norm: norm2(rhs),
+            tolerance,
+        }),
+        Err(error) => Err(error),
     }
 }
 

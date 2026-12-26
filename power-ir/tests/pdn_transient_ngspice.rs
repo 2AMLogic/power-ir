@@ -130,30 +130,45 @@ fn deck(model: &Model, dynamics: &Dynamics, step: f64, steps: usize) -> String {
     lines
 }
 
-/// The rows of a `wrdata` file, which prints the time before every vector:
-/// `(time, [voltage of each node])`.
-fn rows(output: &str, nodes: usize) -> Result<Vec<(f64, Vec<f64>)>, &'static str> {
-    let mut rows = Vec::new();
+/// Read one row per grid point, with a (time, voltage) pair per node.
+fn grid_voltages(
+    output: &str,
+    nodes: usize,
+    step: f64,
+    steps: usize,
+) -> Result<Vec<Vec<f64>>, &'static str> {
+    let mut by_node = vec![Vec::new(); nodes];
+    let mut count = 0;
     for line in output.lines().filter(|line| !line.trim().is_empty()) {
-        let fields = line.split_whitespace().collect::<Vec<_>>();
-        if fields.len() != 2 * nodes {
+        let fields = line.split_whitespace();
+        if fields.clone().count() != 2 * nodes {
             return Err("has a row with the wrong number of columns");
         }
-        let mut parsed = Vec::with_capacity(fields.len());
-        for field in &fields {
-            let value: f64 = field.parse().map_err(|_| "prints an unreadable number")?;
-            if !value.is_finite() {
-                return Err("prints a non-finite number");
-            }
-            parsed.push(value);
+        let values: Vec<f64> = fields
+            .map(|field| {
+                let value: f64 = field.parse().map_err(|_| "prints an unreadable number")?;
+                value
+                    .is_finite()
+                    .then_some(value)
+                    .ok_or("prints a non-finite number")
+            })
+            .collect::<Result<_, _>>()?;
+        let time = values[0];
+        if (time - count as f64 * step).abs() > 1e-6 * step {
+            return Err("has a timestamp different from the expected grid point");
         }
-        let volts = (0..nodes).map(|k| parsed[2 * k + 1]).collect();
-        rows.push((parsed[0], volts));
+        for (volts, &[vector_time, voltage]) in by_node.iter_mut().zip(values.as_chunks::<2>().0) {
+            if vector_time != time {
+                return Err("has different vector times in the same row");
+            }
+            volts.push(voltage);
+        }
+        count += 1;
     }
-    if rows.is_empty() {
-        return Err("has no rows");
+    if count != steps + 1 {
+        return Err("has the wrong number of time rows");
     }
-    Ok(rows)
+    Ok(by_node)
 }
 
 /// Where to look for `ngspice`: each entry of `search_path`, `PATH` itself
@@ -229,22 +244,9 @@ fn ngspice_transient(
     }
     let written = fs::read_to_string(scratch.dir.join("out.txt"))
         .map_err(|error| format!("{case}: ngspice wrote no data: {error}"));
-    let table = written.and_then(|written| {
-        rows(&written, model.node_count())
+    Some(written.and_then(|written| {
+        grid_voltages(&written, model.node_count(), step, steps)
             .map_err(|message| format!("{case}: ngspice output {message}:\n{stdout}\n{stderr}"))
-    });
-    Some(table.map(|rows| {
-        let mut by_node = vec![Vec::new(); model.node_count()];
-        for (time, volts) in rows {
-            let index = (time / step).round();
-            if (time - index * step).abs() > 1e-6 * step || index < 0.0 || index > steps as f64 {
-                panic!("{case}: ngspice reports time {time}, which is not on the grid");
-            }
-            for (node, &voltage) in volts.iter().enumerate() {
-                by_node[node].push(voltage);
-            }
-        }
-        by_node
     }))
 }
 
@@ -269,22 +271,19 @@ fn assert_matches_ngspice(
         .transient(dynamics, options, probes)
         .expect("the run solves");
     assert!(result.charge.conserves_charge());
-    let per_step = if options.method == Method::TrBdf2 {
-        2
-    } else {
-        1
-    };
     let mut worst = 0.0_f64;
-    for (node, volts) in probes.iter().zip(&reference) {
-        let ends: Vec<f64> = result
+    for node in probes {
+        let mut samples = result
             .waveform_by_index(node.index())
             .expect("the node was named")
-            .iter()
-            .step_by(per_step)
-            .map(|sample| sample.voltage)
-            .collect();
-        assert_eq!(ends.len(), volts.len(), "{case}: node {}", node.index());
-        for (k, (&solver, &ngspice)) in ends.iter().zip(volts).enumerate() {
+            .iter();
+        for (k, &ngspice) in reference[node.index()].iter().enumerate() {
+            let end = k as f64 * options.step;
+            let sample = samples
+                .find(|s| s.time >= end)
+                .expect("missing solver step end");
+            assert_eq!(sample.time, end, "{case}: node {} step {k}", node.index());
+            let solver = sample.voltage;
             worst = worst.max((solver - ngspice).abs());
             assert!(
                 (solver - ngspice).abs() <= tolerance(options.method),
@@ -474,15 +473,41 @@ fn comparison_fails_on_an_unreadable_table() {
 
 #[test]
 fn wrdata_rows_pair_every_vector_with_its_time() {
-    let parsed = rows("0 1 0 1\n1e-10 2 1e-10 3\n", 2).expect("two rows");
-    assert_eq!(parsed.len(), 2);
-    assert_eq!((parsed[0].0, parsed[0].1.clone()), (0.0, vec![1.0, 1.0]));
-    assert_eq!((parsed[1].0, parsed[1].1.clone()), (1e-10, vec![2.0, 3.0]));
-    assert_eq!(rows("", 1), Err("has no rows"));
+    let parse = |output| grid_voltages(output, 2, 1e-10, 1);
     assert_eq!(
-        rows("0 1\n", 2),
+        parse("0 1 0 1\n1e-10 2 1e-10 3\n"),
+        Ok(vec![vec![1.0, 2.0], vec![1.0, 3.0]])
+    );
+    assert_eq!(
+        parse("0 1 1e-10 1"),
+        Err("has different vector times in the same row")
+    );
+    assert_eq!(parse(""), Err("has the wrong number of time rows"));
+    assert_eq!(
+        parse("0 1\n"),
         Err("has a row with the wrong number of columns")
     );
-    assert_eq!(rows("0 x\n", 1), Err("prints an unreadable number"));
-    assert_eq!(rows("0 inf\n", 1), Err("prints a non-finite number"));
+    assert_eq!(parse("0 x 0 3"), Err("prints an unreadable number"));
+    assert_eq!(parse("0 1 0 inf"), Err("prints a non-finite number"));
+}
+
+#[test]
+fn reference_voltages_require_a_complete_ordered_timeline() {
+    let parse = |output| grid_voltages(output, 1, 1e-10, 2);
+    for wrong in [
+        "0 1\n0 0.975\n0 0.95",           // all timestamps replaced with zero
+        "0 1\n2e-10 0.975\n1e-10 0.95",   // out of order
+        "0 1\n1.5e-10 0.975\n2e-10 0.95", // off grid
+    ] {
+        assert_eq!(
+            parse(wrong),
+            Err("has a timestamp different from the expected grid point")
+        );
+    }
+    for wrong in [
+        "0 1\n1e-10 0.975",
+        "0 1\n1e-10 0.975\n2e-10 0.95\n3e-10 0.95",
+    ] {
+        assert_eq!(parse(wrong), Err("has the wrong number of time rows"));
+    }
 }

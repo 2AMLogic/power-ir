@@ -683,6 +683,163 @@ fn decimal_grid_jump_matches_the_computed_grid_time() {
 }
 
 #[test]
+fn inductive_rail_tracks_both_sides_of_a_current_ramp() {
+    let mut model = Model::new();
+    let rail = model.add_node("rail");
+    let (r, l, peak) = (0.1, 1e-9, 0.1);
+    for step in [1e-10, 1e-12] {
+        let stop = 2e-9;
+        let corner = 1e-9;
+        let mut dynamics = Dynamics::new();
+        dynamics.add_supply(rail, 1.0, r, l);
+        dynamics.add_waveform(rail, [(0.0, 0.0), (corner, peak), (stop, peak)]);
+        for method in METHODS {
+            let result = model
+                .transient(&dynamics, &options(method, step, stop), &[rail])
+                .unwrap();
+            let waveform = result.waveform_by_index(rail.index()).unwrap();
+            for s in waveform {
+                let expected = if s.time == 0.0 {
+                    1.0
+                } else if s.time <= (corner / step).round() * step {
+                    1.0 - r * peak * s.time / corner - l * peak / corner
+                } else {
+                    1.0 - r * peak
+                };
+                assert!(
+                    (s.voltage - expected).abs() < 1e-10,
+                    "{method} at {s:?}, expected {expected}"
+                );
+            }
+            assert!((result.nodes[0].min_voltage - 0.890).abs() < 1e-10);
+            assert!((result.nodes[0].max_voltage - 1.0).abs() < 1e-10);
+        }
+    }
+}
+
+#[test]
+fn parallel_inductors_follow_the_total_load_slope_across_a_resistive_rail() {
+    // Two paths from 1 V to the junction have equal L/R. The first carries
+    // 3/4 of the load, so their parallel equivalent is 0.1125 ohm and 0.75 nH.
+    let mut model = Model::new();
+    let source = model.add_node("first supply");
+    let junction = model.add_node("second supply");
+    let tail = model.add_node("tail");
+    model
+        .add_segment(source, junction, 0.05)
+        .add_segment(junction, tail, 0.2);
+    let mut dynamics = Dynamics::new();
+    dynamics
+        .add_supply(source, 1.0, 0.1, 1e-9)
+        .add_supply(junction, 1.0, 0.45, 3e-9);
+    let step = 1e-10;
+    let start = 1.3 * step;
+    let stop_ramp = (3.0 + GAMMA) * step;
+    for (node, peak) in [(junction, 0.025), (tail, 0.075)] {
+        dynamics.add_waveform(node, [(0.0, 0.0), (start, 0.0), (stop_ramp, peak)]);
+    }
+    for method in METHODS {
+        let result = model
+            .transient(
+                &dynamics,
+                &options(method, step, 8.0 * step),
+                &[source, junction, tail],
+            )
+            .unwrap();
+        assert!(result.charge.conserves_charge());
+        for trace in result.waveforms {
+            for sample in trace.samples {
+                let t = sample.time;
+                let current = 0.1 * ((t - start) / (stop_ramp - start)).clamp(0.0, 1.0);
+                let slope = if t > start && t <= stop_ramp {
+                    0.1 / (stop_ramp - start)
+                } else {
+                    0.0
+                };
+                let at_junction = 1.0 - 0.1125 * current - 0.75e-9 * slope;
+                let expected = if trace.index == source.index() {
+                    at_junction + 0.05 * 0.75 * current
+                } else if trace.index == tail.index() {
+                    at_junction - 0.2 * 0.75 * current
+                } else {
+                    at_junction
+                };
+                assert!(
+                    (sample.voltage - expected).abs() < 1e-10,
+                    "{method}, {}: {sample:?} expected {expected}",
+                    trace.name
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn an_inductive_load_jump_retains_its_step_voltage_impulse() {
+    let mut model = Model::new();
+    let node = model.add_node("inductive load");
+    let mut dynamics = Dynamics::new();
+    dynamics
+        .add_supply(node, 1.0, 0.1, 1e-9)
+        .add_waveform(node, [(0.0, 0.0), (0.0, 1.0)]);
+    let step = 1e-9;
+    for method in METHODS {
+        let trace = samples(&model, &dynamics, &options(method, step, 3.0 * step), node);
+        // Backward Euler across the jump gives L delta-I / h = 1 V.
+        assert!((trace[1].1 - (1.0 - 0.1 - 1.0)).abs() < 1e-14);
+        for &(_, v) in &trace[2..] {
+            assert!((v - 0.9).abs() < 1e-14);
+        }
+    }
+}
+
+#[test]
+fn decaying_correction_reaches_the_next_pulse() {
+    let mut model = Model::new();
+    let rail = model.add_node("rail");
+    model.add_thevenin_pad(rail, 0.0, 0.1);
+    let step = 1e-10;
+    let mut dynamics = Dynamics::new();
+    dynamics.add_capacitor(rail, 1e-9, 0.0);
+    dynamics.add_waveform(rail, [(0.0, -0.1), (0.0, 0.0), (80e-9, 0.0), (80e-9, -0.1)]);
+    for method in METHODS {
+        let trace = samples(&model, &dynamics, &options(method, step, 100e-9), rail);
+        assert!((trace[0].1 - 0.01).abs() < 1e-14);
+        // The jump uses one backward-Euler step at h = RC. Each subsequent
+        // step multiplies that 5 mV by the method's amplification factor.
+        let at_step = |n| trace.iter().find(|s| s.0 == f64::from(n) * step).unwrap().1;
+        let decay = amplification(method, Complex::new(1.0, 0.0)).re;
+        let expected = 0.005 * decay.powi(599);
+        assert!((at_step(600) / expected - 1.0).abs() < 1e-12);
+        assert!(at_step(800).abs() < 1e-200);
+        assert!((at_step(801) - 0.005).abs() < 1e-14);
+        assert!((at_step(1000) - 0.01).abs() < 1e-14);
+    }
+}
+
+#[test]
+fn stage_ending_at_an_intermediate_jump_uses_the_left_limit() {
+    let mut model = Model::new();
+    let rail = model.add_node("rail");
+    model.add_thevenin_pad(rail, 1.0, 0.1);
+    let step = 1e-9;
+    let middle = GAMMA * step;
+    for at in [middle, middle.next_up()] {
+        let mut dynamics = Dynamics::new();
+        dynamics.add_capacitor(rail, 1e-9, 0.0);
+        dynamics.add_waveform(rail, [(0.0, 0.0), (at, 0.0), (at, 1.0)]);
+        let trace = samples(
+            &model,
+            &dynamics,
+            &options(Method::TrBdf2, step, step),
+            rail,
+        );
+        assert_eq!(trace[1], (middle, 1.0));
+        assert!(trace[2].1 < 1.0);
+    }
+}
+
+#[test]
 fn jump_on_the_grid_acts_from_the_step_that_starts_at_it() {
     // A step at 3 h leaves the run at the operating point up to and at 3 h,
     // then follows the RC response shifted to that time. The step that
@@ -1261,33 +1418,39 @@ fn operating_point_failures_are_reported_with_their_cause() {
 fn waveform_evaluation_is_right_continuous() {
     let mut model = Model::new();
     let node = model.add_node("n");
+    let empty = Waveform {
+        node,
+        points: vec![],
+    };
+    assert_eq!(empty.at(1.0), None);
+    assert_eq!(empty.before(1.0), None);
     let waveform = Waveform {
         node,
         points: vec![(0.0, 0.0), (1.0, 1.0), (1.0, 3.0), (3.0, 1.0)],
     };
-    assert_eq!(waveform.at(-1.0), 0.0);
-    assert_eq!(waveform.at(0.0), 0.0);
-    assert_eq!(waveform.at(0.5), 0.5);
-    assert_eq!(waveform.at(1.0), 3.0);
-    assert_eq!(waveform.at(2.0), 2.0);
-    assert_eq!(waveform.at(3.0), 1.0);
-    assert_eq!(waveform.at(10.0), 1.0);
-    assert_eq!(waveform.before(1.0), 1.0);
-    assert_eq!(waveform.before(0.5), 0.5);
-    assert_eq!(waveform.before(2.0), 2.0);
-    assert_eq!(waveform.before(3.0), 1.0);
+    assert_eq!(waveform.at(-1.0), Some(0.0));
+    assert_eq!(waveform.at(0.0), Some(0.0));
+    assert_eq!(waveform.at(0.5), Some(0.5));
+    assert_eq!(waveform.at(1.0), Some(3.0));
+    assert_eq!(waveform.at(2.0), Some(2.0));
+    assert_eq!(waveform.at(3.0), Some(1.0));
+    assert_eq!(waveform.at(10.0), Some(1.0));
+    assert_eq!(waveform.before(1.0), Some(1.0));
+    assert_eq!(waveform.before(0.5), Some(0.5));
+    assert_eq!(waveform.before(2.0), Some(2.0));
+    assert_eq!(waveform.before(3.0), Some(1.0));
     let triple = Waveform {
         node,
         points: vec![(0.0, 0.0), (4.0, 4.0), (4.0, 5.0), (4.0, 6.0), (8.0, 0.0)],
     };
-    assert_eq!(triple.at(4.0), 6.0);
-    assert_eq!(triple.before(4.0), 4.0);
+    assert_eq!(triple.at(4.0), Some(6.0));
+    assert_eq!(triple.before(4.0), Some(4.0));
     let jump = Waveform {
         node,
         points: vec![(0.0, 0.0), (0.0, 2.0)],
     };
-    assert_eq!(jump.at(0.0), 2.0);
-    assert_eq!(jump.before(0.0), 0.0);
+    assert_eq!(jump.at(0.0), Some(2.0));
+    assert_eq!(jump.before(0.0), Some(0.0));
 }
 
 #[test]

@@ -90,6 +90,15 @@
 //! included, is taken with backward Euler instead; this keeps the order of
 //! the method, which would otherwise drop to one at every jump.
 //!
+//! **Inductive rails.** In a resistively connected component fed only through
+//! inductances, with no capacitance, the supply currents sum to the load.
+//! Once the stage has found the currents and resistive voltage differences,
+//! differentiating Kirchhoff's current law gives its common voltage through
+//! `sum((Vs - R i - v_node) / L) = dI_load/dt`. Each sample uses the slope
+//! approaching it from the left. The initial sample is the DC operating
+//! point. A step spanning a load jump retains the companion model's voltage
+//! impulse over that step.
+//!
 //! **Droop reference.** A node's droop is its operating-point voltage minus
 //! its lowest voltage, the quantity the transient adds to the IR drop. A
 //! drop against a nominal supply is `V_nominal - min_voltage`.
@@ -108,7 +117,10 @@
 //! to the current imbalance at that state. Since `k0 + k1 + k2 = 0`, the
 //! derivative uses differences from the latest state. This cancels constant
 //! capacitor and inductor histories before assembly, keeping the tolerance
-//! sensitive to small currents even with large companion conductances.
+//! sensitive to small currents even with large companion conductances. The
+//! correction solve scales currents by a power of two before forming inner
+//! products. The reported residual is evaluated in amperes after rounding
+//! the correction to representable volts, including in the subnormal range.
 //!
 //! # Checks
 //!
@@ -177,7 +189,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use super::currents::{resistive_roundoff, Sum};
-use super::solve::{conjugate_gradient, stamp, Converged, Csr};
+use super::solve::{solve_correction, stamp, Converged, Csr};
 use super::{BranchKind, DcSolution, Model, NodeId, Pad, SolveError, SolveOptions};
 
 /// Largest number of steps one run may take.
@@ -265,44 +277,78 @@ pub struct Waveform {
 }
 
 impl Waveform {
-    /// The current at `time`, taking the later value at a jump.
-    pub fn at(&self, time: f64) -> f64 {
+    /// The current at `time`, taking the later value at a jump, or `None` for an empty waveform.
+    pub fn at(&self, time: f64) -> Option<f64> {
         self.evaluate(time, false, std::convert::identity)
     }
 
     /// The current at `time` as the stage that ends there sees it: the
     /// earlier value when a jump falls exactly on `time`, otherwise
-    /// [`Waveform::at`].
-    pub fn before(&self, time: f64) -> f64 {
+    /// [`Waveform::at`]. An empty waveform returns `None`.
+    pub fn before(&self, time: f64) -> Option<f64> {
         self.evaluate(time, true, std::convert::identity)
     }
 
-    fn evaluate(&self, time: f64, left_limit: bool, point_time: impl Fn(f64) -> f64) -> f64 {
+    fn evaluate(
+        &self,
+        time: f64,
+        left_limit: bool,
+        point_time: impl Fn(f64) -> f64,
+    ) -> Option<f64> {
         let reached = self.points.partition_point(|&(at, _)| {
             let at = point_time(at);
             at < time || (!left_limit && at == time)
         });
         if reached == 0 {
-            return self.points[0].1;
+            return self.points.first().map(|&(_, amps)| amps);
         }
         let (before, previous) = self.points[reached - 1];
         let Some(&(at, current)) = self.points.get(reached) else {
-            return previous;
+            return Some(previous);
         };
         let (before, at) = (point_time(before), point_time(at));
         if before == time {
-            return previous;
+            return Some(previous);
         }
         if at == time {
-            return current;
+            return Some(current);
         }
         let fraction = (time - before) / (at - before);
         let change = current - previous;
-        if change.is_finite() {
+        Some(if change.is_finite() {
             previous + change * fraction
         } else {
             previous * (1.0 - fraction) + current * fraction
+        })
+    }
+
+    /// L dI/dt on the segment approaching the sample from the left. A jump
+    /// in `[start, end)` instead requires the companion's voltage impulse.
+    fn inductive_drop(&self, start: f64, end: f64, step: f64, inductance: f64) -> Option<f64> {
+        let time = |at| aligned_time(at, step);
+        let next = self.points.partition_point(|&(at, _)| time(at) < end);
+        let prior = &self.points[..next];
+        let first = prior.partition_point(|&(at, _)| time(at) < start);
+        if prior[first..]
+            .windows(2)
+            .any(|p| time(p[0].0) == time(p[1].0) && p[0].1 != p[1].1)
+        {
+            return None;
         }
+        let (Some(&(ta, a)), Some(&(tb, b))) = (prior.last(), self.points.get(next)) else {
+            return Some(0.0);
+        };
+        if a == b {
+            return Some(0.0);
+        }
+        let dt = time(tb) - time(ta);
+        let slope = (b - a) / dt;
+        Some(if slope.is_finite() && slope != 0.0 {
+            inductance * slope
+        } else {
+            let gain = inductance / dt;
+            b * gain - a * gain
+        })
     }
 
     fn jump_at(&self, time: f64, step: f64) -> bool {
@@ -903,6 +949,106 @@ impl Layout {
     }
 }
 
+/// A resistive component supplied exclusively through inductors. KCL fixes
+/// their total current to the load. Differentiating that constraint fixes
+/// the common voltage of the component, including at a change of load slope.
+#[derive(Default)]
+struct InductiveIsland {
+    nodes: Vec<usize>,
+    supplies: Vec<usize>,
+    loads: Vec<usize>,
+    /// Smallest inductance and sum of L_min / L_j, used to normalize
+    /// inverse-inductance weights without first forming 1 / L_j.
+    min_inductance: f64,
+    weight_sum: f64,
+}
+
+impl InductiveIsland {
+    fn find(model: &Model, dynamics: &Dynamics) -> Vec<Self> {
+        if dynamics.waveforms.is_empty() || dynamics.supplies.iter().all(|s| s.inductance == 0.0) {
+            return Vec::new();
+        }
+        let anchors = model
+            .pads()
+            .iter()
+            .map(Pad::node)
+            .chain(dynamics.capacitors.iter().map(|c| c.node))
+            .chain(
+                dynamics
+                    .supplies
+                    .iter()
+                    .filter(|s| s.inductance == 0.0)
+                    .map(|s| s.node),
+            );
+        let mut membership = vec![None; model.node_count()];
+        let mut islands = Vec::new();
+        for nodes in model.components_without(anchors) {
+            for &node in &nodes {
+                membership[node] = Some(islands.len());
+            }
+            islands.push(Self {
+                nodes,
+                ..Self::default()
+            });
+        }
+        for (k, supply) in dynamics.supplies.iter().enumerate() {
+            if let Some(island) = membership[supply.node.index()] {
+                islands[island].supplies.push(k);
+            }
+        }
+        for (k, load) in dynamics.waveforms.iter().enumerate() {
+            if let Some(island) = membership[load.node.index()] {
+                islands[island].loads.push(k);
+            }
+        }
+        islands.retain(|island| !island.loads.is_empty());
+        for island in &mut islands {
+            // The operating-point solve required a supply in this component.
+            let inductances = island
+                .supplies
+                .iter()
+                .map(|&k| dynamics.supplies[k].inductance);
+            island.min_inductance = inductances.clone().fold(f64::INFINITY, f64::min);
+            island.weight_sum = inductances.map(|l| island.min_inductance / l).sum();
+        }
+        islands
+    }
+
+    fn recover_voltage(
+        &self,
+        dynamics: &Dynamics,
+        state: &mut State,
+        start: f64,
+        end: f64,
+        step: f64,
+    ) {
+        // Solve sum((Vs_j - R_j i_j - v_j)/L_j) = I' for the reference
+        // node's voltage. The resistive drops v_j - v_ref are already known.
+        let reference = state.volts[self.nodes[0]];
+        let mut voltage = Sum::default();
+        for &k in &self.loads {
+            let Some(drop) =
+                dynamics.waveforms[k].inductive_drop(start, end, step, self.min_inductance)
+            else {
+                return;
+            };
+            voltage.push(-drop / self.weight_sum);
+        }
+        for &k in &self.supplies {
+            let supply = &dynamics.supplies[k];
+            let weight = (self.min_inductance / supply.inductance) / self.weight_sum;
+            let drop = state.volts[supply.node.index()] - reference;
+            voltage.push(
+                weight * (supply.volts - supply.resistance * state.supply_currents[k] - drop),
+            );
+        }
+        let voltage = voltage.total();
+        for &node in &self.nodes {
+            state.volts[node] = (state.volts[node] - reference) + voltage;
+        }
+    }
+}
+
 /// Unsorted matrix rows for the voltage corrections.
 #[derive(Clone)]
 struct MatrixBuilder {
@@ -1062,13 +1208,7 @@ impl Stage {
         for (rhs, leaving) in self.rhs.iter_mut().zip(&self.leaving) {
             *rhs = -leaving.total();
         }
-        let converged = conjugate_gradient(
-            &self.matrix,
-            &self.rhs,
-            &self.diagonal,
-            solve.tolerance,
-            solve.max_iterations,
-        )?;
+        let converged = solve_correction(&self.matrix, &self.rhs, &self.diagonal, solve)?;
         let correction = |row: Option<usize>| row.map_or(0.0, |row| converged.solution[row]);
         let volts = a
             .volts
@@ -1206,11 +1346,15 @@ impl<'a> Run<'a> {
     }
 
     /// The stage loads, evaluated with the run's grid alignment.
-    fn waveform_currents(&self, time: f64, step: f64, step_end: bool) -> Vec<f64> {
+    fn waveform_currents(&self, time: f64, step: f64) -> Vec<f64> {
         self.dynamics
             .waveforms
             .iter()
-            .map(|waveform| waveform.evaluate(time, step_end, |at| aligned_time(at, step)))
+            .map(|waveform| {
+                waveform
+                    .evaluate(time, true, |at| aligned_time(at, step))
+                    .expect("validated nonempty waveform")
+            })
             .collect()
     }
 
@@ -1632,53 +1776,61 @@ impl Model {
             None
         };
         let step = options.step;
+        let inductive_islands = InductiveIsland::find(self, dynamics);
         for n in 0..steps {
-            let failed = |source| TransientError::StepFailed { step: n, source };
             let (t0, t1) = (n as f64 * step, (n as f64 + 1.0) * step);
-            let end_currents = run.waveform_currents(t1, step, true);
-            let restart = dynamics.waveforms.iter().any(|w| w.jump_at(t0, step));
-            let next = match tr_bdf2.as_mut().filter(|_| !restart) {
-                None => {
-                    let (next, converged) = euler
-                        .advance(&run, &state, None, &end_currents, &options.solve)
-                        .map_err(failed)?;
-                    run.record(&converged);
-                    run.account(&next, t1, converged.residual_norm, &end_currents, 2.0)?;
-                    run.accumulate(step);
-                    next
+            let stages = tr_bdf2
+                .as_mut()
+                .filter(|_| !dynamics.waveforms.iter().any(|w| w.jump_at(t0, step)));
+            if stages.is_some() {
+                run.accumulate(WEIGHT_START * step);
+            }
+            let mut advance = |stage: &mut Stage,
+                               latest: &State,
+                               earlier: Option<&State>,
+                               time,
+                               coefficients,
+                               weight|
+             -> Result<State, TransientError> {
+                let currents = run.waveform_currents(time, step);
+                let (mut next, converged) = stage
+                    .advance(&run, latest, earlier, &currents, &options.solve)
+                    .map_err(|source| TransientError::StepFailed { step: n, source })?;
+                for island in &inductive_islands {
+                    island.recover_voltage(dynamics, &mut next, t0, time, step);
                 }
-                Some((trapezoid, bdf2)) => {
-                    let intermediate = (n as f64 + GAMMA) * step;
-                    let mid_currents = run.waveform_currents(intermediate, step, false);
-                    run.accumulate(WEIGHT_START * step);
-                    let (mid, converged) = trapezoid
-                        .advance(&run, &state, None, &mid_currents, &options.solve)
-                        .map_err(failed)?;
-                    run.record(&converged);
-                    run.account(
-                        &mid,
-                        intermediate,
-                        converged.residual_norm,
-                        &mid_currents,
-                        4.0 / GAMMA,
-                    )?;
-                    run.accumulate(WEIGHT_START * step);
-                    let (next, converged) = bdf2
-                        .advance(&run, &mid, Some(&state), &end_currents, &options.solve)
-                        .map_err(failed)?;
-                    run.record(&converged);
-                    run.account(
-                        &next,
-                        t1,
-                        converged.residual_norm,
-                        &end_currents,
-                        D0 - D1 + D2,
-                    )?;
-                    run.accumulate((1.0 - 2.0 * WEIGHT_START) * step);
-                    next
-                }
+                run.record(&converged);
+                run.account(
+                    &next,
+                    time,
+                    converged.residual_norm,
+                    &currents,
+                    coefficients,
+                )?;
+                run.accumulate(weight * step);
+                Ok(next)
             };
-            state = next;
+            state = if let Some((trapezoid, bdf2)) = stages {
+                let intermediate = (n as f64 + GAMMA) * step;
+                let mid = advance(
+                    trapezoid,
+                    &state,
+                    None,
+                    intermediate,
+                    4.0 / GAMMA,
+                    WEIGHT_START,
+                )?;
+                advance(
+                    bdf2,
+                    &mid,
+                    Some(&state),
+                    t1,
+                    D0 - D1 + D2,
+                    1.0 - 2.0 * WEIGHT_START,
+                )?
+            } else {
+                advance(&mut euler, &state, None, t1, 2.0, 1.0)?
+            };
         }
         run.finish(options, steps, &initial, &state)
     }
@@ -1867,14 +2019,14 @@ fn validate(
 /// capped at [`MAX_STEPS`].
 fn step_count(options: &TransientOptions) -> Result<usize, TransientError> {
     let ratio = options.stop / options.step;
-    let aligned = grid_index(ratio).unwrap_or(ratio);
-    if !aligned.is_finite() || aligned > MAX_STEPS as f64 {
+    let steps = grid_index(ratio).unwrap_or_else(|| ratio.floor());
+    if !steps.is_finite() || steps > MAX_STEPS as f64 {
         return Err(TransientError::TooManySteps {
             steps: ratio,
             max_steps: MAX_STEPS,
         });
     }
-    Ok(aligned.floor() as usize)
+    Ok(steps as usize)
 }
 
 /// A quotient close enough to a whole number of steps to use that grid point.
@@ -1888,4 +2040,31 @@ fn aligned_time(time: f64, step: f64) -> f64 {
     grid_index(time / step)
         .filter(|&index| index <= MAX_STEPS as f64)
         .map_or(time, |index| index * step)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn step_limit_applies_to_the_executed_grid() {
+        let step = 1e-9;
+        let grid = |count| {
+            step_count(&TransientOptions {
+                method: Method::BackwardEuler,
+                step,
+                stop: count * step,
+                solve: SolveOptions::default(),
+                max_items: 0,
+            })
+        };
+        let limit = MAX_STEPS as f64;
+        for count in [limit, limit.next_up(), limit + 0.5] {
+            assert_eq!(grid(count), Ok(MAX_STEPS), "{count}");
+        }
+        assert!(matches!(
+            grid(limit + 1.0),
+            Err(TransientError::TooManySteps { .. })
+        ));
+    }
 }
