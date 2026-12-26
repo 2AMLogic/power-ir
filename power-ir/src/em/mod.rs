@@ -3,8 +3,8 @@
 //! [`Check::analyze`] takes signed DC currents from [`Model::currents`].
 //! For the sole feed to a pad-free region it uses the net tap current,
 //! which avoids losing precision in the difference of solved node voltages.
-//! In a mesh it refines currents whose numerical uncertainty reaches the
-//! DC limit. It evaluates each layer limit against the corresponding current
+//! Mesh currents that can affect the verdict, maximum or hotspot list are
+//! refined to binary64 precision. Each layer limit is checked against the current
 //! magnitude, using optional RMS and peak measurements only when provided.
 //! A violation is one branch and statistic over its limit. IR drop is informational.
 
@@ -213,13 +213,13 @@ impl Check {
         }
         let mut rules = BTreeMap::new();
         for (name, rule) in &self.layers {
-            let factor = rule
-                .factor(self.operating_k)
-                .map_err(|reason| CheckError::Layer {
-                    layer: name.clone(),
-                    reason,
-                })?;
-            rules.insert(name, (rule, factor));
+            let limits =
+                rule.operating_limits(self.operating_k)
+                    .map_err(|reason| CheckError::Layer {
+                        layer: name.clone(),
+                        reason,
+                    })?;
+            rules.insert(name, limits);
         }
         let mut currents = SignoffCurrents::new(model, solution).map_err(CheckError::Currents)?;
         let ir = model
@@ -239,26 +239,29 @@ impl Check {
                 index,
                 reason: format!("layer {:?}: {reason}", spec.layer),
             };
-            let &(rule, factor) = rules.get(&spec.layer).ok_or_else(|| error("no rule"))?;
+            let rule = rules.get(&spec.layer).ok_or_else(|| error("no rule"))?;
             let kind = branches[index].kind;
-            let geometry = spec.multiplier(kind, rule.basis).map_err(error)?;
-            let limit_a = |limit| {
-                rules::positive(
-                    rule.basis.limit_amperes(limit, geometry) * factor,
-                    "current limit out of range",
-                )
-                .map_err(error)
+            let dimension = spec.dimension(kind, rule.basis).map_err(error)?;
+            let limit_a = |rate: &rules::AmpereRate| {
+                rules::positive(rate.amperes(dimension), "current limit out of range")
+                    .map_err(error)
             };
-            let dc_limit = limit_a(rule.dc)?;
-            let dc = currents
-                .magnitude(index, dc_limit)
-                .map_err(CheckError::Currents)?;
-            report
-                .check_current(index, spec, Statistic::Dc, dc, dc_limit)
-                .map_err(error)?;
+            let dc_limit = limit_a(&rule.dc)?;
+            // Even a passing branch can set the maximum. Skip refinement
+            // only if the upper bound proves the entire report is unchanged.
+            let upper = currents.upper_bound(index);
+            let below_max = report
+                .worst_em_ratio
+                .is_some_and(|max| upper / dc_limit <= max);
+            if !(upper <= dc_limit && below_max) {
+                let dc = currents.magnitude(index).map_err(CheckError::Currents)?;
+                report
+                    .check_current(index, spec, Statistic::Dc, dc, dc_limit)
+                    .map_err(error)?;
+            }
             for (statistic, current, limit) in [
-                (Statistic::Rms, spec.rms_a, rule.rms),
-                (Statistic::Peak, spec.peak_a, rule.peak),
+                (Statistic::Rms, spec.rms_a, &rule.rms),
+                (Statistic::Peak, spec.peak_a, &rule.peak),
             ] {
                 if let (Some(amps), Some(limit)) = (current, limit) {
                     report

@@ -169,6 +169,40 @@ fn width_limits_hold_at_equality_and_one_step_above() {
 }
 
 #[test]
+fn equivalent_density_and_width_limits_agree_at_adjacent_currents() {
+    let mut data = input();
+    data["taps"] = json!([]);
+    data["check"]["max_violations"] = json!(3);
+    for (width, density, width_rate, limit) in [
+        (0.1, 0.75, 562.5, 0.05625_f64),
+        (0.177, 1.25, 937.5, 0.1659375),
+    ] {
+        data["branches"][0]["em"]["geometry"]["cross_um"] = json!(width);
+        for (current, code) in [(limit, 0), (limit.next_up(), 1)] {
+            data["pads"] = json!([{"node":0, "volts":current}, {"node":1, "volts":0}]);
+            data["branches"][0]["em"]["rms_a"] = json!(current);
+            data["branches"][0]["em"]["peak_a"] = json!(current);
+            for (basis, rate) in [
+                (json!({"a_per_um2":{"thickness_um":0.75}}), density),
+                (json!("ma_per_um"), width_rate),
+            ] {
+                let rule = &mut data["check"]["layers"]["M1"];
+                rule["basis"] = basis;
+                for statistic in ["dc", "rms", "peak"] {
+                    rule[statistic] = json!(rate);
+                }
+                let result = report(&data, code);
+                assert_eq!(result["worst_em_ratio"], current / limit);
+                assert_eq!(result["total_violations"], 3 * code);
+                for hit in result["hotspots"].as_array().unwrap() {
+                    assert_eq!(hit["current_limit_a"], limit);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn via_with_one_supply_path_carries_the_tap_current_at_the_limit() {
     let mut data = input();
     data["nodes"] = json!(["source", "wire_end", "load"]);
@@ -280,6 +314,78 @@ fn parallel_and_diamond_paths_resolve_adjacent_loads() {
                 assert_eq!(hit["current_a"], load / 2.0);
                 assert_eq!(hit["current_limit_a"], 0.125);
             }
+        }
+    }
+}
+
+fn via(from: usize, to: usize, ohms: f64, layer: &str) -> Value {
+    json!({"from":from, "to":to, "resistance_ohm":ohms,
+           "em":{"layer":layer, "geometry":{"n_cuts":1}}})
+}
+
+#[test]
+fn capped_diamond_ranks_unique_and_tied_worst_branches() {
+    let mut data = input();
+    data["nodes"] = json!(["pad", "load", "left", "right"]);
+    data["branches"] = json!([
+        via(0, 2, 1.0, "V1"),
+        via(2, 1, 1.0, "V1"),
+        via(1, 3, 1.0, "V1"),
+        via(3, 0, 1.0, "V1")
+    ]);
+    data["check"]["layers"] = json!({"V1":{
+        "basis":"a_per_cut", "dc":0.0625,
+        "reference_k":300, "activation_ev":0.6, "exponent":2
+    }});
+    // All four vias carry exactly 1/8 A. First break the tie by branch
+    // index, then give branch 0 a tighter rule on a later-sorting layer.
+    for (layer, limit) in [("V1", 0.0625_f64), ("V2", 0.0625_f64.next_down())] {
+        data["branches"][0]["em"]["layer"] = json!(layer);
+        let mut rule = data["check"]["layers"]["V1"].clone();
+        rule["dc"] = json!(limit);
+        data["check"]["layers"][layer] = rule;
+        for cap in [1, 0] {
+            data["check"]["max_violations"] = json!(cap);
+            let result = report(&data, 1);
+            assert_eq!(result["worst_em_ratio"], 0.125 / limit);
+            assert_eq!(result["total_violations"], 4);
+            assert_eq!(result["hotspots"].as_array().unwrap().len(), cap);
+            if cap == 1 {
+                assert_eq!(result["hotspots"][0]["branch_index"], 0);
+                assert_eq!(result["hotspots"][0]["current_a"], 0.125);
+            }
+        }
+    }
+}
+
+#[test]
+fn midpoint_via_sharing_a_pad_with_an_independent_feeder() {
+    let mut data = input();
+    data["nodes"] = json!((0..66).map(|i| i.to_string()).collect::<Vec<_>>());
+    let mut branches = vec![via(0, 1, 3.0, "V1"), via(0, 1, 5.0, "V2")];
+    let mut taps = vec![json!({"node":1, "current_a":0.1})];
+    let mut previous = 0;
+    for node in 2..66 {
+        branches.push(via(previous, node, 1.0, "V1"));
+        taps.push(json!({"node":node, "current_a":1.0 / 8192.0}));
+        previous = node;
+    }
+    data["branches"] = json!(branches);
+    data["taps"] = json!(taps);
+    let rule = json!({"basis":"a_per_cut", "dc":1.0,
+                      "reference_k":300, "activation_ev":0.6, "exponent":2});
+    data["check"]["layers"] = json!({"V1":rule, "V2":rule});
+    // Three eighths of the parsed load is exactly halfway between two
+    // representable currents. The even one is just above 0.0375 A.
+    let amps = 0.0375_f64.next_up();
+    for (limit, code) in [(0.04, 0), (amps, 0), (0.0375, 1)] {
+        data["check"]["layers"]["V2"]["dc"] = json!(limit);
+        let result = report(&data, code);
+        assert_eq!(result["worst_em_ratio"], amps / limit);
+        assert_eq!(result["total_violations"], code);
+        if code == 1 {
+            assert_eq!(result["hotspots"][0]["branch_index"], 1);
+            assert_eq!(result["hotspots"][0]["current_a"], amps);
         }
     }
 }

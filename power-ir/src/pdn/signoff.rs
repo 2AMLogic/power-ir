@@ -1,9 +1,14 @@
-//! DC current recovery for comparisons at the resolution of a binary64 limit.
+//! DC current recovery for EM limits and hotspot ranking.
+
+mod block;
+
+use std::collections::BTreeMap;
 
 use num_rational::BigRational;
-use num_traits::{Signed, ToPrimitive, Zero};
+use num_traits::{ToPrimitive, Zero};
 
-use super::{solve::FreeNodeSystem, CurrentsError, DcSolution, Model, Pad, SolveError};
+use super::{CurrentsError, DcSolution, Model, Pad, SolveError};
+use block::{Block, Row};
 
 fn exact(value: f64) -> BigRational {
     BigRational::from_float(value).expect("validated finite PDN value")
@@ -21,7 +26,7 @@ pub(crate) struct SignoffCurrents<'a> {
     amps: Vec<f64>,
     bridges: Vec<bool>,
     uncertainty: f64,
-    refined: Option<Refinement>,
+    refined: Option<Mesh>,
 }
 
 impl<'a> SignoffCurrents<'a> {
@@ -30,7 +35,7 @@ impl<'a> SignoffCurrents<'a> {
         let mut amps = currents.branches;
         let bridges = model.recover_bridge_currents(&mut amps);
         // The L1 norm of the KCL residual bounds the current correction on
-        // any one resistor (see Refinement). Include the residual of these
+        // any one resistor (see block). Include the residual of these
         // voltages even when the caller supplied an old solution.
         let measured = currents.node_residuals.iter().map(|r| r.abs()).sum::<f64>();
         let terms = model.branches().len() + model.pads().len() + model.current_taps().len();
@@ -46,15 +51,20 @@ impl<'a> SignoffCurrents<'a> {
         })
     }
 
-    pub(crate) fn magnitude(&mut self, index: usize, limit: f64) -> Result<f64, CurrentsError> {
-        let amps = self.amps[index].abs();
-        if self.bridges[index] || (amps.is_finite() && (amps - limit).abs() > self.uncertainty) {
-            return Ok(amps);
+    /// Conservative upper bound on the binary64 magnitude. This can exclude
+    /// branches that cannot contribute to any reported value.
+    pub(crate) fn upper_bound(&self, index: usize) -> f64 {
+        (self.amps[index].abs() + self.uncertainty).next_up()
+    }
+
+    pub(crate) fn magnitude(&mut self, index: usize) -> Result<f64, CurrentsError> {
+        if self.bridges[index] {
+            return Ok(self.amps[index].abs());
         }
         let refined = match &mut self.refined {
             Some(refined) => refined,
             slot => slot.insert(
-                Refinement::new(self.model, self.solution)
+                Mesh::new(self.model, self.solution)
                     .map_err(|source| CurrentsError::InvalidModel { source })?,
             ),
         };
@@ -74,31 +84,26 @@ impl Resistor {
     }
 }
 
-/// Higher-precision iterative refinement of the original nodal solution.
-/// In the error network all voltage sources are grounded. A unit current
-/// injection at a free node drives at most one ampere through any resistor:
-/// cut the nodes at a potential between its endpoints, and all currents
-/// crossing the cut flow in the same direction. By superposition the sum of
-/// absolute nodal residuals bounds the error in *each* branch current.
-struct Refinement {
+// Eliminating ideal-pad voltages separates the nodal equations into
+// independent blocks. Discover each block on the first branch that needs it.
+struct Mesh {
     resistors: Vec<Resistor>,
     free: Vec<bool>,
+    incident: Vec<Vec<usize>>,
     injection: Vec<BigRational>,
     voltage: Vec<BigRational>,
-    residual: Vec<BigRational>,
-    bound: BigRational,
-    system: FreeNodeSystem,
-    corrections: usize,
+    block_of: Vec<Option<usize>>,
+    blocks: Vec<Block>,
 }
 
-impl Refinement {
+impl Mesh {
     fn new(model: &Model, solution: &DcSolution) -> Result<Self, SolveError> {
         let islands = model.unpowered_islands();
         if !islands.is_empty() {
             return Err(SolveError::Unpowered { islands });
         }
         let mut voltage: Vec<_> = solution.voltages().map(|(_, v)| exact(v)).collect();
-        let mut fixed = vec![None; voltage.len()];
+        let mut free = vec![true; voltage.len()];
         let mut resistors: Vec<_> = model
             .branches()
             .iter()
@@ -110,7 +115,7 @@ impl Refinement {
             .collect();
         for &pad in model.pads() {
             match pad {
-                Pad::Ideal { node, volts } => fixed[node.index()] = Some(volts),
+                Pad::Ideal { node, .. } => free[node.index()] = false,
                 Pad::Thevenin {
                     node,
                     volts,
@@ -123,125 +128,119 @@ impl Refinement {
                         conductance: exact(resistance).recip(),
                     });
                     voltage.push(exact(volts));
+                    free.push(false);
                 }
             }
         }
-        let mut free: Vec<_> = fixed.iter().map(Option::is_none).collect();
-        free.resize(voltage.len(), false);
         let mut injection = vec![BigRational::zero(); voltage.len()];
         for tap in model.current_taps() {
             if free[tap.node.index()] {
                 injection[tap.node.index()] -= exact(tap.current);
             }
         }
-        let system = FreeNodeSystem::assemble(model, &fixed)?;
-        let mut result = Self {
-            resistors,
-            free,
-            injection,
-            voltage,
-            residual: Vec::new(),
-            bound: BigRational::zero(),
-            system,
-            corrections: 0,
-        };
-        result.update_residual();
-        Ok(result)
-    }
-
-    // G v on free nodes, with zero rows at fixed potentials.
-    fn product(&self, voltage: &[BigRational]) -> Vec<BigRational> {
-        let mut out = vec![BigRational::zero(); voltage.len()];
-        for edge in &self.resistors {
-            let amps = edge.current(voltage);
-            if self.free[edge.a] {
-                out[edge.a] += &amps;
-            }
-            if self.free[edge.b] {
-                out[edge.b] -= amps;
+        let mut incident = vec![Vec::new(); voltage.len()];
+        for (index, edge) in resistors.iter().enumerate() {
+            for node in [edge.a, edge.b] {
+                if free[node] {
+                    incident[node].push(index);
+                }
             }
         }
-        out
-    }
-
-    fn update_residual(&mut self) {
-        self.residual = self
-            .injection
-            .iter()
-            .zip(self.product(&self.voltage))
-            .map(|(i, gv)| i - gv)
-            .collect();
-        // n ||r||∞ bounds ||r||₁ without accumulating one rational with
-        // a denominator spanning every resistance in the grid.
-        let peak = self
-            .residual
-            .iter()
-            .map(Signed::abs)
-            .max()
-            .unwrap_or_default();
-        self.bound = peak * BigRational::from_integer(self.system.free_nodes.len().into());
+        Ok(Self {
+            resistors,
+            free,
+            incident,
+            injection,
+            block_of: vec![None; voltage.len()],
+            voltage,
+            blocks: Vec::new(),
+        })
     }
 
     fn branch_current(&mut self, index: usize) -> f64 {
-        loop {
-            let edge = &self.resistors[index];
-            let center = edge.current(&self.voltage);
-            if self.bound.is_zero() || (!self.free[edge.a] && !self.free[edge.b]) {
-                return rounded(&center);
-            }
-            let low = rounded(&(&center - &self.bound));
-            if low == rounded(&(&center + &self.bound)) {
-                return low;
-            }
-            // Residuals are formed from the original elements, including
-            // exact divisions by resistance. Round only the correction RHS
-            // fed to the sparse solver, then accumulate its update exactly.
-            if self.corrections < 3 {
-                self.corrections += 1;
-                // A binary scale keeps each updated voltage dyadic.
-                let scale = exact(rounded(&self.bound).clamp(f64::from_bits(1), f64::MAX));
-                let rhs: Vec<_> = self
-                    .residual
-                    .iter()
-                    .map(|r| rounded(&(r / &scale)))
-                    .collect();
-                if let Ok(update) = self.system.correction(&rhs) {
-                    for (&node, dv) in self.system.free_nodes.iter().zip(update) {
-                        self.voltage[node] += exact(dv) * &scale;
-                    }
-                    self.update_residual();
-                    continue;
-                }
-            }
-            // An interval can permanently straddle a binary64 rounding
-            // midpoint. Finish the SPD correction in rational arithmetic.
-            self.finish_exact();
-        }
+        let edge = &self.resistors[index];
+        let Some(node) = [edge.a, edge.b].into_iter().find(|&node| self.free[node]) else {
+            return rounded(&edge.current(&self.voltage));
+        };
+        let block = match self.block_of[node] {
+            Some(block) => block,
+            None => self.collect_block(node),
+        };
+        self.blocks[block].current(&self.resistors[index], &mut self.voltage)
     }
 
-    fn finish_exact(&mut self) {
-        let mut direction = self.residual.clone();
-        let mut norm = dot(&self.residual, &self.residual);
-        while !norm.is_zero() {
-            let product = self.product(&direction);
-            let step = &norm / dot(&direction, &product);
-            for (v, d) in self.voltage.iter_mut().zip(&direction) {
-                *v += &step * d;
+    fn collect_block(&mut self, start: usize) -> usize {
+        let block = self.blocks.len();
+        let mut rows = BTreeMap::new();
+        let mut pending = vec![start];
+        self.block_of[start] = Some(block);
+        while let Some(node) = pending.pop() {
+            let mut row = Row {
+                diagonal: BigRational::zero(),
+                neighbors: BTreeMap::new(),
+                rhs: self.injection[node].clone(),
+            };
+            for &index in &self.incident[node] {
+                let edge = &self.resistors[index];
+                let other = if edge.a == node { edge.b } else { edge.a };
+                row.diagonal += &edge.conductance;
+                if self.free[other] {
+                    *row.neighbors.entry(other).or_default() += &edge.conductance;
+                    if self.block_of[other].is_none() {
+                        self.block_of[other] = Some(block);
+                        pending.push(other);
+                    }
+                } else {
+                    row.rhs += &edge.conductance * &self.voltage[other];
+                }
             }
-            for (r, gd) in self.residual.iter_mut().zip(product) {
-                *r -= &step * gd;
-            }
-            let next = dot(&self.residual, &self.residual);
-            let beta = &next / norm;
-            for (d, r) in direction.iter_mut().zip(&self.residual) {
-                *d = r + &beta * &*d;
-            }
-            norm = next;
+            rows.insert(node, row);
         }
-        self.bound = BigRational::zero();
+        self.blocks.push(Block::new(rows, &self.voltage));
+        block
     }
 }
 
-fn dot(a: &[BigRational], b: &[BigRational]) -> BigRational {
-    a.iter().zip(b).map(|(a, b)| a * b).sum()
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pdn::SolveOptions;
+
+    #[test]
+    fn a_midpoint_current_refines_only_its_free_node_block() {
+        let mut model = Model::new();
+        let pad = model.add_node("pad");
+        let load = model.add_node("load");
+        let left = model.add_node("left");
+        let right = model.add_node("right");
+        let other = model.add_node("independent load");
+        model
+            .add_ideal_pad(pad, 1.0)
+            .add_current_sink(load, 0.1)
+            .add_current_sink(other, 0.25)
+            .add_via(pad, load, 5.0)
+            .add_via(pad, other, 1.0);
+        // Each arm is (1 || 6) + (6 || 36) = 6 ohms. Their midpoints
+        // are equipotential, so together the arms present exactly 3 ohms.
+        for mid in [left, right] {
+            model
+                .add_via(pad, mid, 1.0)
+                .add_via(pad, mid, 6.0)
+                .add_via(mid, load, 6.0)
+                .add_via(mid, load, 36.0);
+        }
+        model.add_via(left, right, 11.0);
+
+        let solution = model.solve(&SolveOptions::default()).unwrap();
+        let mut mesh = Mesh::new(&model, &solution).unwrap();
+        assert_eq!(mesh.branch_current(0), 0.0375_f64.next_up());
+        // The 5-ohm via is exactly at a rounding midpoint. The internal
+        // voltages have a factor of seven in the denominator, so dyadic
+        // correction steps alone cannot bring the block residual to zero.
+        let mid_voltage = exact(1.0) - exact(0.1) * exact(15.0) / exact(56.0);
+        assert_eq!(mesh.voltage[left.index()], mid_voltage);
+        assert_eq!(mesh.voltage[right.index()], mid_voltage);
+        assert!(mesh.block_of[other.index()].is_none());
+        assert_eq!(mesh.branch_current(1), 0.25);
+    }
 }

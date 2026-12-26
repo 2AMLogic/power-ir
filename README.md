@@ -68,10 +68,15 @@ Layer names must be unique. Every layer requires a `dc` limit. Optional
 `em` object includes the corresponding `rms_a` or `peak_a` magnitude in
 amperes. DC currents follow the solved voltages. When a branch is the only
 feed to a region without pads, the checker uses the net tap current in that
-region directly. On a meshed path, if the numerical error bound reaches the
-DC limit, the checker refines the nodal solution until it can round the
-branch current unambiguously to binary64. Width-based limits convert from
-mA to A before rounding. All limits use the fixed-lifetime Black factor
+region directly. On meshed paths, the checker resolves the branch current
+to binary64 precision whenever it can affect a violation, the maximum ratio
+or the hotspot list. If the numerical error bounds straddle a rounding
+midpoint, the exact solve is confined to the connected free nodes between
+fixed-voltage boundaries.
+
+The checker combines each layer rate, its unit conversion, the branch
+dimensions and the temperature factor before rounding the limit in amperes.
+All limits use the fixed-lifetime Black factor
 `exp(activation_ev / (exponent × k) × (1/operating_k − 1/reference_k))`,
 with temperatures in kelvin, energy in eV and Boltzmann's constant in eV/K.
 The factor is one at the reference temperature, smaller above it and larger

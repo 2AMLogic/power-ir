@@ -152,12 +152,24 @@ impl FreeNodeSystem {
             }
         }
 
-        let matrix = Csr::from_rows(rows);
         let rhs: Vec<_> = rhs_terms
             .into_iter()
             .map(|terms| reproducible_sum(&terms))
             .collect();
-        let mut diagonal = Vec::with_capacity(unknowns);
+        Self::from_rows(free_nodes, rows, rhs)
+    }
+
+    /// Builds the reduced system from matrix columns in local row order and
+    /// the corresponding model node indices.
+    pub(super) fn from_rows(
+        free_nodes: Vec<usize>,
+        rows: Vec<Vec<(usize, f64)>>,
+        rhs: Vec<f64>,
+    ) -> Result<Self, SolveError> {
+        debug_assert_eq!(rows.len(), free_nodes.len());
+        debug_assert_eq!(rhs.len(), free_nodes.len());
+        let matrix = Csr::from_rows(rows);
+        let mut diagonal = Vec::with_capacity(free_nodes.len());
         for (row, &source) in rhs.iter().enumerate() {
             let conductance = matrix
                 .row(row)
@@ -179,11 +191,10 @@ impl FreeNodeSystem {
     }
 
     /// Solve a correction equation on the same free-node matrix. The caller
-    /// supplies the scaled nodal KCL residuals.
-    pub(super) fn correction(&mut self, residual: &[f64]) -> Result<Vec<f64>, SolveError> {
-        for (entry, &node) in self.rhs.iter_mut().zip(&self.free_nodes) {
-            *entry = residual[node];
-        }
+    /// supplies the scaled nodal KCL residuals in row order.
+    pub(super) fn correction(&mut self, residual: Vec<f64>) -> Result<Vec<f64>, SolveError> {
+        debug_assert_eq!(self.free_nodes.len(), residual.len());
+        self.rhs = residual;
         let options = SolveOptions::default();
         Ok(self
             .solve(options.tolerance, options.max_iterations)?

@@ -35,25 +35,43 @@ pub enum Basis {
     Cut,
 }
 
-impl Basis {
-    pub(super) fn limit_amperes(self, limit: f64, geometry: f64) -> f64 {
-        match self {
-            Self::Width => {
-                // Both inputs are binary64 values. Round the physical
-                // quantity once, after the exact mA-to-A conversion.
-                let amps_per_um = limit / 1000.0;
-                if amps_per_um.mul_add(1000.0, -limit) == 0.0 {
-                    return amps_per_um * geometry;
-                }
-                let rate = BigRational::from_float(limit).expect("validated rate");
-                let width = BigRational::from_float(geometry).expect("validated width");
-                (rate * width / BigRational::from_integer(1000.into()))
-                    .to_f64()
-                    .expect("a rational converts to a number or infinity")
-            }
-            _ => limit * geometry,
+// Normalize the layer's rates once. A branch supplies just the width or cut
+// count. Keeping the rate exact until then gives equivalent physical units
+// the same binary64 limit, even when an intermediate product is out of range.
+pub(super) enum AmpereRate {
+    Binary(f64),
+    Rational(BigRational),
+}
+
+impl AmpereRate {
+    fn new(limit: f64, scale: &BigRational) -> Self {
+        let rate = BigRational::from_float(limit).expect("validated limit") * scale;
+        let rounded = rate.to_f64().expect("rational converts to binary64");
+        if BigRational::from_float(rounded).as_ref() == Some(&rate) {
+            Self::Binary(rounded)
+        } else {
+            Self::Rational(rate)
         }
     }
+
+    pub(super) fn amperes(&self, dimension: f64) -> f64 {
+        match self {
+            Self::Binary(rate) => rate * dimension,
+            Self::Rational(rate) => {
+                let dimension = BigRational::from_float(dimension).expect("validated dimension");
+                (rate * dimension)
+                    .to_f64()
+                    .expect("rational converts to binary64")
+            }
+        }
+    }
+}
+
+pub(super) struct OperatingLimits {
+    pub basis: Basis,
+    pub dc: AmpereRate,
+    pub rms: Option<AmpereRate>,
+    pub peak: Option<AmpereRate>,
 }
 
 /// Limits at the reference temperature. Every supplied value must be
@@ -151,8 +169,30 @@ pub(super) fn positive(value: f64, error: &'static str) -> Result<f64, &'static 
 }
 
 impl LayerRule {
+    pub(super) fn operating_limits(
+        self,
+        operating_k: f64,
+    ) -> Result<OperatingLimits, &'static str> {
+        let factor = self.factor(operating_k)?;
+        let mut scale = BigRational::from_float(factor).expect("validated temperature factor");
+        match self.basis {
+            Basis::Density { thickness_um } => {
+                scale *= BigRational::from_float(thickness_um).expect("validated thickness");
+            }
+            Basis::Width => scale /= BigRational::from_integer(1000.into()),
+            Basis::Cut => {}
+        }
+        let rate = |limit| AmpereRate::new(limit, &scale);
+        Ok(OperatingLimits {
+            basis: self.basis,
+            dc: rate(self.dc),
+            rms: self.rms.map(rate),
+            peak: self.peak.map(rate),
+        })
+    }
+
     // Compute once per layer, including validation of unused optional limits.
-    pub(super) fn factor(self, operating_k: f64) -> Result<f64, &'static str> {
+    fn factor(self, operating_k: f64) -> Result<f64, &'static str> {
         positive(self.reference_k, "invalid reference_k")?;
         positive(self.activation_ev, "invalid activation_ev")?;
         positive(self.exponent, "invalid exponent")?;
@@ -176,24 +216,51 @@ impl LayerRule {
 }
 
 impl BranchSpec {
-    // Geometry in the unit of the rule's denominator (area, width or cuts).
-    pub(super) fn multiplier(&self, kind: BranchKind, basis: Basis) -> Result<f64, &'static str> {
+    // The branch dimension applied to the layer's normalized rate.
+    pub(super) fn dimension(&self, kind: BranchKind, basis: Basis) -> Result<f64, &'static str> {
         for value in [self.rms_a, self.peak_a].into_iter().flatten() {
             if !value.is_finite() || value < 0.0 {
                 return Err("RMS and peak currents must be finite and nonnegative");
             }
         }
         match (kind, self.geometry, basis) {
-            (BranchKind::Segment, Geometry::Width(w), Basis::Density { thickness_um }) => {
-                positive(w * thickness_um, "invalid metal cross-section")
-            }
-            (BranchKind::Segment, Geometry::Width(w), Basis::Width) => {
+            (BranchKind::Segment, Geometry::Width(w), Basis::Density { .. } | Basis::Width) => {
                 positive(w, "invalid cross_um")
             }
             (BranchKind::Via, Geometry::Cuts(n), Basis::Cut) => {
                 positive(f64::from(n), "n_cuts must be positive")
             }
             _ => Err("branch kind, geometry and layer rule disagree"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn density_rate_and_dimensions_round_only_at_the_final_limit() {
+        for (rate, width, thickness_um, limit) in [
+            // Rounding any pair first moves the final limit by one ULP.
+            (0.1, 0.337, 0.1, 0.0033700000000000006),
+            // Keep a finite answer when the normalized rate or area overflows.
+            (f64::MAX, 0.25, 2.0, f64::MAX / 2.0),
+            (0.25, f64::MAX, 2.0, f64::MAX / 2.0),
+        ] {
+            let layer = LayerRule {
+                reference_k: 300.0,
+                activation_ev: 0.6,
+                exponent: 2.0,
+                basis: Basis::Density { thickness_um },
+                dc: rate,
+                rms: None,
+                peak: None,
+            };
+            assert_eq!(
+                layer.operating_limits(300.0).unwrap().dc.amperes(width),
+                limit
+            );
         }
     }
 }
