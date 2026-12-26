@@ -1,95 +1,46 @@
-//! Minimal RFC 8259 JSON reader and writer using only the Rust standard library.
+//! JSON request reader and deterministic response writer for the workbench
+//! runner.
+//!
+//! Requests are parsed with `serde_json`, whose recursion limit turns deeply
+//! nested input into an error instead of a stack overflow. Responses are written
+//! by [`JsonWriter`] using only the Rust standard library.
 
 use std::fmt::Write as _;
 
-/// Parsed RFC 8259 JSON value.
-#[derive(Debug, Clone, PartialEq)]
-pub enum JsonValue {
-    Null,
-    Bool(bool),
-    Number(f64),
-    Str(String),
-    Array(Vec<JsonValue>),
-    Object(Vec<(String, JsonValue)>),
+use serde_json::Value;
+
+/// Parses one RFC 8259 JSON value, reporting failures with a `[json]` prefix.
+pub fn parse(src: &str) -> Result<Value, String> {
+    serde_json::from_str(src).map_err(|err| format!("[json] {err}"))
 }
 
-impl JsonValue {
-    pub fn parse(src: &str) -> Result<Self, String> {
-        let mut parser = Parser {
-            bytes: src.as_bytes(),
-            pos: 0,
-            line: 1,
-            col: 1,
-        };
-        let value = parser.parse_value()?;
-        parser.skip_ws();
-        if parser.pos != parser.bytes.len() {
-            return Err(parser.err("unexpected trailing characters after JSON value"));
-        }
-        Ok(value)
-    }
+/// Required and optional field accessors over a parsed JSON object.
+pub trait Fields {
+    fn req_field<'a>(&'a self, ctx: &str, key: &str) -> Result<&'a Value, String>;
+    fn req_str<'a>(&'a self, ctx: &str, key: &str) -> Result<&'a str, String>;
+    fn opt_str<'a>(&'a self, ctx: &str, key: &str) -> Result<Option<&'a str>, String>;
+    fn req_f64(&self, ctx: &str, key: &str) -> Result<f64, String>;
+    fn opt_f64(&self, ctx: &str, key: &str) -> Result<Option<f64>, String>;
+    fn opt_usize(&self, ctx: &str, key: &str) -> Result<Option<usize>, String>;
+    fn opt_bool(&self, ctx: &str, key: &str) -> Result<Option<bool>, String>;
+    fn req_array<'a>(&'a self, ctx: &str, key: &str) -> Result<&'a [Value], String>;
+}
 
-    pub fn as_object(&self) -> Option<&[(String, JsonValue)]> {
-        match self {
-            Self::Object(entries) => Some(entries),
-            _ => None,
-        }
-    }
-
-    pub fn as_array(&self) -> Option<&[JsonValue]> {
-        match self {
-            Self::Array(items) => Some(items),
-            _ => None,
-        }
-    }
-
-    pub fn as_str(&self) -> Option<&str> {
-        match self {
-            Self::Str(s) => Some(s),
-            _ => None,
-        }
-    }
-
-    pub fn as_f64(&self) -> Option<f64> {
-        match self {
-            Self::Number(n) => Some(*n),
-            _ => None,
-        }
-    }
-
-    pub fn as_bool(&self) -> Option<bool> {
-        match self {
-            Self::Bool(b) => Some(*b),
-            _ => None,
-        }
-    }
-
-    pub fn is_null(&self) -> bool {
-        matches!(self, Self::Null)
-    }
-
-    pub fn get(&self, key: &str) -> Option<&JsonValue> {
-        let entries = self.as_object()?;
-        entries
-            .iter()
-            .rev()
-            .find_map(|(k, v)| (k == key).then_some(v))
-    }
-
-    pub fn req_field<'a>(&'a self, ctx: &str, key: &str) -> Result<&'a JsonValue, String> {
+impl Fields for Value {
+    fn req_field<'a>(&'a self, ctx: &str, key: &str) -> Result<&'a Value, String> {
         self.get(key)
             .ok_or_else(|| format!("[json] missing required field `{key}` in {ctx}"))
     }
 
-    pub fn req_str<'a>(&'a self, ctx: &str, key: &str) -> Result<&'a str, String> {
+    fn req_str<'a>(&'a self, ctx: &str, key: &str) -> Result<&'a str, String> {
         self.req_field(ctx, key)?
             .as_str()
             .ok_or_else(|| format!("[json] field `{key}` in {ctx} must be a string"))
     }
 
-    pub fn opt_str<'a>(&'a self, ctx: &str, key: &str) -> Result<Option<&'a str>, String> {
+    fn opt_str<'a>(&'a self, ctx: &str, key: &str) -> Result<Option<&'a str>, String> {
         match self.get(key) {
-            None | Some(JsonValue::Null) => Ok(None),
+            None | Some(Value::Null) => Ok(None),
             Some(v) => v
                 .as_str()
                 .map(Some)
@@ -97,15 +48,15 @@ impl JsonValue {
         }
     }
 
-    pub fn req_f64(&self, ctx: &str, key: &str) -> Result<f64, String> {
+    fn req_f64(&self, ctx: &str, key: &str) -> Result<f64, String> {
         self.req_field(ctx, key)?
             .as_f64()
             .ok_or_else(|| format!("[json] field `{key}` in {ctx} must be a number"))
     }
 
-    pub fn opt_f64(&self, ctx: &str, key: &str) -> Result<Option<f64>, String> {
+    fn opt_f64(&self, ctx: &str, key: &str) -> Result<Option<f64>, String> {
         match self.get(key) {
-            None | Some(JsonValue::Null) => Ok(None),
+            None | Some(Value::Null) => Ok(None),
             Some(v) => v
                 .as_f64()
                 .map(Some)
@@ -113,7 +64,7 @@ impl JsonValue {
         }
     }
 
-    pub fn opt_usize(&self, ctx: &str, key: &str) -> Result<Option<usize>, String> {
+    fn opt_usize(&self, ctx: &str, key: &str) -> Result<Option<usize>, String> {
         let Some(num) = self.opt_f64(ctx, key)? else {
             return Ok(None);
         };
@@ -125,9 +76,9 @@ impl JsonValue {
         Ok(Some(num as usize))
     }
 
-    pub fn opt_bool(&self, ctx: &str, key: &str) -> Result<Option<bool>, String> {
+    fn opt_bool(&self, ctx: &str, key: &str) -> Result<Option<bool>, String> {
         match self.get(key) {
-            None | Some(JsonValue::Null) => Ok(None),
+            None | Some(Value::Null) => Ok(None),
             Some(v) => v
                 .as_bool()
                 .map(Some)
@@ -135,291 +86,11 @@ impl JsonValue {
         }
     }
 
-    pub fn req_array<'a>(&'a self, ctx: &str, key: &str) -> Result<&'a [JsonValue], String> {
+    fn req_array<'a>(&'a self, ctx: &str, key: &str) -> Result<&'a [Value], String> {
         self.req_field(ctx, key)?
             .as_array()
+            .map(Vec::as_slice)
             .ok_or_else(|| format!("[json] field `{key}` in {ctx} must be an array"))
-    }
-}
-
-struct Parser<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-    line: usize,
-    col: usize,
-}
-
-impl<'a> Parser<'a> {
-    fn err(&self, msg: &str) -> String {
-        format!("[json] {msg} at line {}, column {}", self.line, self.col)
-    }
-
-    fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
-    }
-
-    fn bump(&mut self) -> Option<u8> {
-        let b = self.bytes.get(self.pos).copied()?;
-        self.pos += 1;
-        if b == b'\n' {
-            self.line += 1;
-            self.col = 1;
-        } else {
-            self.col += 1;
-        }
-        Some(b)
-    }
-
-    fn skip_ws(&mut self) {
-        while matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
-            self.bump();
-        }
-    }
-
-    fn parse_value(&mut self) -> Result<JsonValue, String> {
-        self.skip_ws();
-        match self.peek() {
-            Some(b'"') => self.parse_string().map(JsonValue::Str),
-            Some(b'{') => self.parse_object(),
-            Some(b'[') => self.parse_array(),
-            Some(b't') => {
-                self.expect_literal(b"true")?;
-                Ok(JsonValue::Bool(true))
-            }
-            Some(b'f') => {
-                self.expect_literal(b"false")?;
-                Ok(JsonValue::Bool(false))
-            }
-            Some(b'n') => {
-                self.expect_literal(b"null")?;
-                Ok(JsonValue::Null)
-            }
-            Some(b'-' | b'0'..=b'9') => self.parse_number().map(JsonValue::Number),
-            Some(c) => Err(self.err(&format!("unexpected character {:?}", char::from(c)))),
-            None => Err(self.err("unexpected end of JSON input")),
-        }
-    }
-
-    fn expect_literal(&mut self, lit: &[u8]) -> Result<(), String> {
-        for &expected in lit {
-            if self.peek() != Some(expected) {
-                return Err(self.err("invalid JSON literal"));
-            }
-            self.bump();
-        }
-        Ok(())
-    }
-
-    fn parse_hex4(&mut self) -> Result<u16, String> {
-        let mut val: u16 = 0;
-        for _ in 0..4 {
-            let Some(b) = self.bump() else {
-                return Err(self.err("unterminated \\uXXXX escape"));
-            };
-            let digit = match b {
-                b'0'..=b'9' => u16::from(b - b'0'),
-                b'a'..=b'f' => u16::from(b - b'a' + 10),
-                b'A'..=b'F' => u16::from(b - b'A' + 10),
-                _ => return Err(self.err("invalid hex digit in \\uXXXX escape")),
-            };
-            val = (val << 4) | digit;
-        }
-        Ok(val)
-    }
-
-    fn parse_string(&mut self) -> Result<String, String> {
-        self.bump(); // opening '"'
-        let mut out = String::new();
-        loop {
-            let Some(b) = self.bump() else {
-                return Err(self.err("unterminated string literal"));
-            };
-            match b {
-                b'"' => return Ok(out),
-                b'\\' => {
-                    let Some(esc) = self.bump() else {
-                        return Err(self.err("unterminated escape sequence"));
-                    };
-                    match esc {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'b' => out.push('\u{0008}'),
-                        b'f' => out.push('\u{000c}'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
-                        b'u' => {
-                            let hi = self.parse_hex4()?;
-                            if (0xD800..=0xDBFF).contains(&hi) {
-                                if self.bump() != Some(b'\\') || self.bump() != Some(b'u') {
-                                    return Err(
-                                        self.err("unpaired UTF-16 high surrogate in \\u escape")
-                                    );
-                                }
-                                let lo = self.parse_hex4()?;
-                                if !(0xDC00..=0xDFFF).contains(&lo) {
-                                    return Err(
-                                        self.err("invalid UTF-16 low surrogate in \\u escape")
-                                    );
-                                }
-                                let code = 0x10000
-                                    + ((u32::from(hi - 0xD800)) << 10)
-                                    + u32::from(lo - 0xDC00);
-                                let ch = char::from_u32(code)
-                                    .ok_or_else(|| self.err("invalid Unicode scalar"))?;
-                                out.push(ch);
-                            } else if (0xDC00..=0xDFFF).contains(&hi) {
-                                return Err(self.err("unpaired UTF-16 low surrogate in \\u escape"));
-                            } else {
-                                let ch = char::from_u32(u32::from(hi))
-                                    .ok_or_else(|| self.err("invalid Unicode scalar"))?;
-                                out.push(ch);
-                            }
-                        }
-                        _ => return Err(self.err("unsupported string escape sequence")),
-                    }
-                }
-                0x00..=0x1F => {
-                    return Err(self.err("unescaped control character in string literal"));
-                }
-                _ => {
-                    // Decode UTF-8 sequence starting at `b`.
-                    let start = self.pos - 1;
-                    let width = utf8_char_width(b)
-                        .ok_or_else(|| self.err("invalid UTF-8 byte in string literal"))?;
-                    for _ in 1..width {
-                        if self.bump().is_none() {
-                            return Err(self.err("truncated UTF-8 sequence in string literal"));
-                        }
-                    }
-                    let slice = &self.bytes[start..start + width];
-                    let s = std::str::from_utf8(slice)
-                        .map_err(|_| self.err("invalid UTF-8 sequence in string literal"))?;
-                    out.push_str(s);
-                }
-            }
-        }
-    }
-
-    fn parse_number(&mut self) -> Result<f64, String> {
-        let start = self.pos;
-        if self.peek() == Some(b'-') {
-            self.bump();
-        }
-        match self.peek() {
-            Some(b'0') => {
-                self.bump();
-                if matches!(self.peek(), Some(b'0'..=b'9')) {
-                    return Err(self.err("leading zeros are not allowed in JSON numbers"));
-                }
-            }
-            Some(b'1'..=b'9') => {
-                while matches!(self.peek(), Some(b'0'..=b'9')) {
-                    self.bump();
-                }
-            }
-            _ => return Err(self.err("expected digit in JSON number")),
-        }
-        if self.peek() == Some(b'.') {
-            self.bump();
-            if !matches!(self.peek(), Some(b'0'..=b'9')) {
-                return Err(self.err("expected fractional digit after decimal point"));
-            }
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.bump();
-            }
-        }
-        if matches!(self.peek(), Some(b'e' | b'E')) {
-            self.bump();
-            if matches!(self.peek(), Some(b'+' | b'-')) {
-                self.bump();
-            }
-            if !matches!(self.peek(), Some(b'0'..=b'9')) {
-                return Err(self.err("expected exponent digit"));
-            }
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.bump();
-            }
-        }
-        let raw = std::str::from_utf8(&self.bytes[start..self.pos])
-            .map_err(|_| self.err("invalid number bytes"))?;
-        let val: f64 = raw
-            .parse()
-            .map_err(|_| self.err(&format!("invalid number {raw:?}")))?;
-        if !val.is_finite() {
-            return Err(self.err(&format!("JSON number {raw:?} overflows finite f64")));
-        }
-        Ok(val)
-    }
-
-    fn parse_array(&mut self) -> Result<JsonValue, String> {
-        self.bump(); // '['
-        self.skip_ws();
-        let mut items = Vec::new();
-        if self.peek() == Some(b']') {
-            self.bump();
-            return Ok(JsonValue::Array(items));
-        }
-        loop {
-            items.push(self.parse_value()?);
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => {
-                    self.bump();
-                }
-                Some(b']') => {
-                    self.bump();
-                    return Ok(JsonValue::Array(items));
-                }
-                _ => return Err(self.err("expected ',' or ']' in array")),
-            }
-        }
-    }
-
-    fn parse_object(&mut self) -> Result<JsonValue, String> {
-        self.bump(); // '{'
-        self.skip_ws();
-        let mut entries = Vec::new();
-        if self.peek() == Some(b'}') {
-            self.bump();
-            return Ok(JsonValue::Object(entries));
-        }
-        loop {
-            self.skip_ws();
-            if self.peek() != Some(b'"') {
-                return Err(self.err("expected quoted property name in object"));
-            }
-            let key = self.parse_string()?;
-            self.skip_ws();
-            if self.peek() != Some(b':') {
-                return Err(self.err("expected ':' after property name"));
-            }
-            self.bump();
-            let val = self.parse_value()?;
-            entries.push((key, val));
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => {
-                    self.bump();
-                }
-                Some(b'}') => {
-                    self.bump();
-                    return Ok(JsonValue::Object(entries));
-                }
-                _ => return Err(self.err("expected ',' or '}' in object")),
-            }
-        }
-    }
-}
-
-fn utf8_char_width(first: u8) -> Option<usize> {
-    match first {
-        0x00..=0x7F => Some(1),
-        0xC2..=0xDF => Some(2),
-        0xE0..=0xEF => Some(3),
-        0xF0..=0xF4 => Some(4),
-        _ => None,
     }
 }
 
@@ -607,7 +278,7 @@ mod tests {
         w.end_obj();
 
         let text = w.finish();
-        let parsed = JsonValue::parse(&text).expect("valid JSON");
+        let parsed = parse(&text).expect("valid JSON");
         assert_eq!(
             parsed.req_str("root", "name").unwrap(),
             "core/alu/\"u0\"\nline2"
@@ -625,12 +296,26 @@ mod tests {
 
     #[test]
     fn decodes_utf16_surrogate_pairs_and_rejects_malformed_numbers() {
-        let v = JsonValue::parse("{\"omega\":\"\\u03a9\",\"pair\":\"\\uD83D\\uDD25\"}").unwrap();
+        let v = parse("{\"omega\":\"\\u03a9\",\"pair\":\"\\uD83D\\uDD25\"}").unwrap();
         assert_eq!(v.req_str("root", "omega").unwrap(), "Ω");
         assert_eq!(v.req_str("root", "pair").unwrap(), "🔥");
 
-        assert!(JsonValue::parse("{\"bad\":01}").is_err());
-        assert!(JsonValue::parse("{\"bad\":1.}").is_err());
-        assert!(JsonValue::parse("{\"bad\":1} trailing").is_err());
+        for bad in [
+            "{\"bad\":01}",
+            "{\"bad\":1.}",
+            "{\"bad\":1} trailing",
+            "{\"bad\":1e999}",
+        ] {
+            let err = parse(bad).unwrap_err();
+            assert!(err.starts_with("[json] "), "{bad:?} -> {err}");
+        }
+    }
+
+    #[test]
+    fn deeply_nested_input_is_a_json_error_not_a_stack_overflow() {
+        for deep in ["[".repeat(200_000), "{\"a\":".repeat(200_000)] {
+            let err = parse(&deep).expect_err("recursion limit exceeded");
+            assert!(err.starts_with("[json] "), "{err}");
+        }
     }
 }

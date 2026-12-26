@@ -50,6 +50,7 @@ name = "power-ir-wasm"
 version = "0.0.0"
 dependencies = [
  "power-ir",
+ "serde_json",
 ]
 
 [[package]]
