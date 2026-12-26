@@ -1,7 +1,8 @@
 //! Analytical checks and end-to-end tests for `power-ir check`.
 
 use std::io::Write;
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use power_ir::em::{Basis, BranchSpec, Check, Geometry, Statistic, Status};
 use power_ir::pdn::{Model, SolveOptions};
@@ -26,7 +27,7 @@ fn input() -> Value {
     })
 }
 
-fn run(input: &str) -> Output {
+fn start(input: &str) -> Child {
     let mut child = Command::new(env!("CARGO_BIN_EXE_power-ir"))
         .arg("check")
         .stdin(Stdio::piped())
@@ -40,11 +41,18 @@ fn run(input: &str) -> Output {
         .unwrap()
         .write_all(input.as_bytes())
         .unwrap();
-    child.wait_with_output().unwrap()
+    child
+}
+
+fn run(input: &str) -> Output {
+    start(input).wait_with_output().unwrap()
 }
 
 fn report(input: &Value, code: i32) -> Value {
-    let output = run(&input.to_string());
+    read_report(run(&input.to_string()), code)
+}
+
+fn read_report(output: Output, code: i32) -> Value {
     assert_eq!(output.status.code(), Some(code), "{output:?}");
     assert!(output.stderr.is_empty());
     serde_json::from_slice(&output.stdout).unwrap()
@@ -359,6 +367,60 @@ fn capped_diamond_ranks_unique_and_tied_worst_branches() {
 }
 
 #[test]
+fn a_passing_grid_reports_the_same_maximum_with_an_idle_branch_first() {
+    let mut data = input();
+    let side = 16;
+    data["nodes"] = json!((0..side * side).map(|i| i.to_string()).collect::<Vec<_>>());
+    let mut pads = Vec::new();
+    let mut taps = Vec::new();
+    let mut horizontal = Vec::new();
+    let mut vertical = Vec::new();
+    for row in 0..side {
+        let left = row * side;
+        pads.push(json!({"node":left, "volts":1.0}));
+        taps.push(json!({"node":left + side - 1, "current_a":0.001}));
+        for col in 1..side {
+            let node = left + col;
+            horizontal.push(via(node - 1, node, 0.1, "V1"));
+            if row + 1 < side {
+                vertical.push(via(node, node + side, 1.0, "V1"));
+            }
+        }
+    }
+    data["pads"] = json!(pads);
+    data["taps"] = json!(taps);
+    data["check"]["layers"] = json!({"V1":{
+        "basis":"a_per_cut", "dc":0.01,
+        "reference_k":300, "activation_ev":0.6, "exponent":2
+    }});
+    let first_idle = horizontal.len();
+    horizontal.extend(vertical);
+    data["branches"] = json!(horizontal);
+
+    let grid_report = |data: &Value| {
+        let mut child = start(&data.to_string());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("checking the passing grid exceeded 10 seconds");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        read_report(child.wait_with_output().unwrap(), 0)
+    };
+
+    // Each row carries the same load. Vertical branches connect nodes at
+    // the same voltage and cannot determine the maximum.
+    let result = grid_report(&data);
+    assert_eq!(result["worst_em_ratio"], 0.1);
+    assert_eq!(result["total_violations"], 0);
+    data["branches"].as_array_mut().unwrap()[..=first_idle].rotate_right(1);
+    assert_eq!(grid_report(&data), result);
+}
+
+#[test]
 fn midpoint_via_sharing_a_pad_with_an_independent_feeder() {
     let mut data = input();
     data["nodes"] = json!((0..66).map(|i| i.to_string()).collect::<Vec<_>>());
@@ -505,6 +567,50 @@ fn blacks_law_scales_all_limits_at_fixed_lifetime() {
             }
         } else {
             assert_eq!(result.status, Status::Pass);
+        }
+    }
+}
+
+#[test]
+fn adjacent_currents_straddle_the_derated_limit_for_all_bases() {
+    let mut data = input();
+    data["taps"] = json!([]);
+    // The two pads differ by the applied DC current in volts across 1 ohm.
+    // Each basis gives a 0.125 A limit at the reference temperature.
+    for (basis, geometry, reference_limit) in [
+        (json!("a_per_cut"), json!({"n_cuts":2}), 0.0625),
+        (json!("ma_per_um"), json!({"cross_um":1.0}), 125.0),
+        (
+            json!({"a_per_um2":{"thickness_um":0.5}}),
+            json!({"cross_um":1.0}),
+            0.25,
+        ),
+    ] {
+        data["check"]["max_violations"] = json!(3);
+        // Evaluate Black's law with the exact SI constants, then round the
+        // result to binary64. The last pair differs by only one temperature ULP.
+        for (reference, operating, limit) in [
+            (350.0, 355.0, 0.11122643541947536_f64),
+            (300.0, 330.0, 0.05189298288893668),
+            (300.0, 270.0, 0.36606325852414323),
+            (389.0, 389.0_f64.next_up(), 0.12499999999999986),
+        ] {
+            data["check"]["operating_k"] = json!(operating);
+            data["check"]["layers"] = json!({"L":{
+                "basis":basis, "dc":reference_limit, "rms":reference_limit, "peak":reference_limit,
+                "reference_k":reference, "activation_ev":0.5, "exponent":2.0
+            }});
+            for (current, exit, violations) in [(limit, 0, 0), (limit.next_up(), 1, 3)] {
+                data["pads"] = json!([{"node":0,"volts":0.0}, {"node":1,"volts":current}]);
+                data["branches"][0]["em"] =
+                    json!({"layer":"L", "geometry":geometry, "rms_a":current, "peak_a":current});
+                let result = report(&data, exit);
+                assert_eq!(result["total_violations"], violations);
+                assert_eq!(result["worst_em_ratio"], current / limit);
+                for hit in result["hotspots"].as_array().unwrap() {
+                    assert_eq!(hit["current_limit_a"], limit);
+                }
+            }
         }
     }
 }

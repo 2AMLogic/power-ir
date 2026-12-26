@@ -165,6 +165,15 @@ pub enum CheckError {
     Branch { index: usize, reason: String },
 }
 
+impl CheckError {
+    fn branch(index: usize, spec: &BranchSpec, reason: &str) -> Self {
+        Self::Branch {
+            index,
+            reason: format!("layer {:?}: {reason}", spec.layer),
+        }
+    }
+}
+
 impl fmt::Display for CheckError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -234,11 +243,10 @@ impl Check {
             truncated: false,
             hotspots: Vec::new(),
         };
+        let mut dc_limits = Vec::with_capacity(specs.len());
+        let mut max_lower_ratio = 0.0_f64;
         for (index, spec) in specs.iter().enumerate() {
-            let error = |reason: &str| CheckError::Branch {
-                index,
-                reason: format!("layer {:?}: {reason}", spec.layer),
-            };
+            let error = |reason: &str| CheckError::branch(index, spec, reason);
             let rule = rules.get(&spec.layer).ok_or_else(|| error("no rule"))?;
             let kind = branches[index].kind;
             let dimension = spec.dimension(kind, rule.basis).map_err(error)?;
@@ -247,18 +255,9 @@ impl Check {
                     .map_err(error)
             };
             let dc_limit = limit_a(&rule.dc)?;
-            // Even a passing branch can set the maximum. Skip refinement
-            // only if the upper bound proves the entire report is unchanged.
-            let upper = currents.upper_bound(index);
-            let below_max = report
-                .worst_em_ratio
-                .is_some_and(|max| upper / dc_limit <= max);
-            if !(upper <= dc_limit && below_max) {
-                let dc = currents.magnitude(index).map_err(CheckError::Currents)?;
-                report
-                    .check_current(index, spec, Statistic::Dc, dc, dc_limit)
-                    .map_err(error)?;
-            }
+            let (lower, upper) = currents.bounds(index);
+            max_lower_ratio = max_lower_ratio.max(lower / dc_limit);
+            dc_limits.push((dc_limit, upper));
             for (statistic, current, limit) in [
                 (Statistic::Rms, spec.rms_a, &rule.rms),
                 (Statistic::Peak, spec.peak_a, &rule.peak),
@@ -269,6 +268,21 @@ impl Check {
                         .map_err(error)?;
                 }
             }
+        }
+        // Use bounds from every branch before refining any DC current. A
+        // passing branch strictly below the design-wide lower bound cannot set
+        // the maximum. Ties can be skipped once the report has that ratio.
+        for (index, (spec, (limit, upper))) in specs.iter().zip(dc_limits).enumerate() {
+            let upper_ratio = upper / limit;
+            let cannot_set_max = upper_ratio < max_lower_ratio
+                || report.worst_em_ratio.is_some_and(|max| upper_ratio <= max);
+            if upper <= limit && cannot_set_max {
+                continue;
+            }
+            let dc = currents.magnitude(index).map_err(CheckError::Currents)?;
+            report
+                .check_current(index, spec, Statistic::Dc, dc, limit)
+                .map_err(|reason| CheckError::branch(index, spec, reason))?;
         }
         report.hotspots.sort_unstable_by(Hotspot::rank);
         report.hotspots.truncate(self.max_violations);

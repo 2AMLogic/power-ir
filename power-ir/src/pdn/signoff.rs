@@ -51,10 +51,20 @@ impl<'a> SignoffCurrents<'a> {
         })
     }
 
-    /// Conservative upper bound on the binary64 magnitude. This can exclude
+    /// Conservative bounds on the binary64 magnitude. These can exclude
     /// branches that cannot contribute to any reported value.
-    pub(crate) fn upper_bound(&self, index: usize) -> f64 {
-        (self.amps[index].abs() + self.uncertainty).next_up()
+    pub(crate) fn bounds(&self, index: usize) -> (f64, f64) {
+        let amps = self.amps[index].abs();
+        if self.bridges[index] {
+            return (amps, amps);
+        }
+        if !amps.is_finite() || !self.uncertainty.is_finite() {
+            return (0.0, f64::INFINITY);
+        }
+        (
+            (amps - self.uncertainty).next_down().max(0.0),
+            (amps + self.uncertainty).next_up(),
+        )
     }
 
     pub(crate) fn magnitude(&mut self, index: usize) -> Result<f64, CurrentsError> {

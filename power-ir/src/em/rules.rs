@@ -8,14 +8,43 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use num_rational::BigRational;
-use num_traits::ToPrimitive;
+use num_traits::{One, Signed, ToPrimitive, Zero};
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 
 use crate::pdn::BranchKind;
 
-// Boltzmann constant in eV/K, using the exact SI definitions of k and e.
-const K_EV_PER_K: f64 = 1.380_649e-23 / 1.602_176_634e-19;
+// Evaluate exp(x) in fixed point to carry extra precision through the
+// conversion to branch amperes. Halving ten times reduces |x| < 750 to
+// below one for the Taylor series, with extra fraction bits for the squarings.
+fn temperature_exp(exponent: BigRational) -> BigRational {
+    const FRACTION_BITS: usize = 128;
+    const HALVINGS: usize = 10;
+    let unit = BigRational::one().to_integer() << FRACTION_BITS;
+    let argument = (exponent.abs() * (&unit >> HALVINGS)).to_integer();
+    if argument.is_zero() {
+        // The linear term preserves the direction of even a tiny derating.
+        return BigRational::one() + exponent;
+    }
+
+    let mut term = unit.clone();
+    let mut sum = term.clone();
+    for n in 1_u32.. {
+        term = ((term * &argument) >> FRACTION_BITS) / n;
+        if term.is_zero() {
+            break;
+        }
+        sum += &term;
+    }
+    for _ in 0..HALVINGS {
+        sum = (&sum * &sum) >> FRACTION_BITS;
+    }
+    if exponent.is_negative() {
+        BigRational::new(unit, sum)
+    } else {
+        BigRational::new(sum, unit)
+    }
+}
 
 /// Unit shared by all three current limits of a layer.
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -173,8 +202,7 @@ impl LayerRule {
         self,
         operating_k: f64,
     ) -> Result<OperatingLimits, &'static str> {
-        let factor = self.factor(operating_k)?;
-        let mut scale = BigRational::from_float(factor).expect("validated temperature factor");
+        let mut scale = self.factor(operating_k)?;
         match self.basis {
             Basis::Density { thickness_um } => {
                 scale *= BigRational::from_float(thickness_um).expect("validated thickness");
@@ -192,7 +220,7 @@ impl LayerRule {
     }
 
     // Compute once per layer, including validation of unused optional limits.
-    fn factor(self, operating_k: f64) -> Result<f64, &'static str> {
+    fn factor(self, operating_k: f64) -> Result<BigRational, &'static str> {
         positive(self.reference_k, "invalid reference_k")?;
         positive(self.activation_ev, "invalid activation_ev")?;
         positive(self.exponent, "invalid exponent")?;
@@ -207,11 +235,27 @@ impl LayerRule {
             positive(thickness_um, "invalid thickness_um")?;
         }
         if operating_k == self.reference_k {
-            return Ok(1.0);
+            return Ok(BigRational::one());
         }
-        let exponent = self.activation_ev / (self.exponent * K_EV_PER_K)
-            * (operating_k.recip() - self.reference_k.recip());
-        positive(exponent.exp(), "temperature factor out of range")
+
+        let exact = |value| BigRational::from_float(value).expect("validated temperature or rule");
+        let reference = exact(self.reference_k);
+        let operating = exact(operating_k);
+        // Boltzmann's constant in eV/K, 1.380649e-23 / 1.602176634e-19.
+        let k = BigRational::new(1_380_649.into(), 16_021_766_340_i64.into());
+        let exponent = exact(self.activation_ev) * (&reference - &operating)
+            / (exact(self.exponent) * k * reference * operating);
+        let out_of_range = "temperature factor out of range";
+        // Beyond this magnitude exp(x) overflows binary64 or rounds to zero.
+        if exponent.abs() >= BigRational::from_integer(750.into()) {
+            return Err(out_of_range);
+        }
+        let factor = temperature_exp(exponent);
+        positive(
+            factor.to_f64().expect("rational converts to binary64"),
+            out_of_range,
+        )?;
+        Ok(factor)
     }
 }
 
