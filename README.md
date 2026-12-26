@@ -5,8 +5,10 @@ Clean-room MIT Rust static/dynamic power analyzer, resistive/transient PDN IR-dr
 **Status: early implementation.** The Rust library includes a resistive DC PDN
 solver with island detection, Liberty power-table parsing and interpolation,
 gate-level power calculation, bounded power reports and PDN current-tap export,
-and JSON IR-drop reports with an `ngspice` differential test. The CI licence gate
-is pending.
+and JSON IR-drop reports. It also builds PDN models from strap and via geometry
+and solves transient rail droop with decoupling capacitance and package RL.
+The workspace tests include a clean-room licence and provenance gate, plus
+differential checks against `ngspice` and OpenROAD `report_power`.
 
 ## Why build this
 

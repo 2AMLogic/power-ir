@@ -10,8 +10,19 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-26
+
+- **Issue #41** (closed): Replace the hand-written JSON parser in power-ir-wasm with serde_json (deeply nested input aborts the runner)
+- **PR #53**: fix: parse workbench requests with serde_json to bound nesting depth
+- **Issue #38** (closed): Add a transient rail-droop solver with decoupling capacitance and package RL to the PDN model
+- **PR #52**: feat: add transient rail-droop solver with decap and package RL
+- **Issue #39** (closed): Build a PDN model from strap and via geometry, with instance locations mapped to nodes
+- **PR #49**: feat: build PDN models from strap and via geometry
+
 ### 2026-12-25
 
+- **Issue #40** (closed): Compare gate-level power with OpenSTA report_power as a black-box oracle
+- **PR #48**: test: compare gate-level power with OpenROAD report_power
 - **PR #46**: test: flag paraphrased copyleft grants and source-copy verbs in the licence gate
 - **Issue #18** (closed): Licence gate misses paraphrased copyleft grants and non-verbatim source-copy verbs
 - **PR #43**: refactor: share one PDN dense reference and network fixtures across the tests
