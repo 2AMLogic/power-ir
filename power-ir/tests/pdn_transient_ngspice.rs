@@ -348,9 +348,9 @@ fn one_node() -> (Model, Dynamics, Vec<NodeId>, TransientOptions) {
 /// directory holding `deck.cir`, in a directory whose name holds a colon so
 /// that it can only be reached through a `PATH` entry resolved against the
 /// caller.
+#[cfg(unix)]
 fn simulator(output: &str, name: &str) -> Scratch {
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::symlink;
 
     // Not the temporary directory, which may be mounted `noexec`.
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
@@ -359,20 +359,15 @@ fn simulator(output: &str, name: &str) -> Scratch {
     ));
     fs::create_dir_all(&dir).expect("create simulator directory");
     let scratch = Scratch { dir };
-    fs::write(
-        scratch.dir.join("ngspice"),
-        format!("#!/bin/sh\n[ -f deck.cir ] || exit 1\nprintf '{output}' > out.txt\n"),
-    )
-    .expect("write simulator fixture");
-    #[cfg(unix)]
-    fs::set_permissions(
-        scratch.dir.join("ngspice"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .expect("make simulator fixture executable");
+    fs::write(scratch.dir.join("samples.txt"), output).expect("write simulator samples");
+    // Parallel subprocesses can inherit a writable descriptor until exec.
+    // Link an existing executable so the fixture can never be busy for writing.
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ngspice-stand-in.sh");
+    symlink(script, scratch.dir.join("ngspice")).expect("link simulator fixture");
     scratch
 }
 
+#[cfg(unix)]
 fn caller_of(scratch: &Scratch) -> std::path::PathBuf {
     std::env::current_dir()
         .expect("caller directory")
@@ -387,7 +382,7 @@ fn relative_path_finds_simulator_from_caller_directory() {
     let (model, dynamics, _, _) = one_node();
     // `wrdata` prints the time before each vector it is asked for: two
     // columns for one node.
-    let _scratch = simulator("0.0 1.0\\n1e-10 0.95\\n", "launch");
+    let _scratch = simulator("0.0 1.0\n1e-10 0.95\n", "launch");
     let caller = caller_of(&_scratch);
     for relative in [".", "", "missing:."] {
         let lookup = Lookup {
@@ -416,7 +411,7 @@ fn relative_path_finds_simulator_from_caller_directory() {
 #[test]
 fn comparison_skips_without_a_simulator() {
     let (model, dynamics, nodes, options) = one_node();
-    let scratch = simulator("0.0 1.0\\n1e-10 0.0\\n", "skip");
+    let scratch = simulator("0.0 1.0\n1e-10 0.0\n", "skip");
     assert_matches_ngspice(
         "skip",
         &model,
@@ -436,7 +431,7 @@ fn comparison_skips_without_a_simulator() {
 #[should_panic(expected = "solver 0.975 V, ngspice 0.25 V")]
 fn comparison_fails_on_a_mismatch() {
     let (model, dynamics, nodes, options) = one_node();
-    let scratch = simulator("0.0 1.0\\n1e-10 0.25\\n", "wrong");
+    let scratch = simulator("0.0 1.0\n1e-10 0.25\n", "wrong");
     assert_matches_ngspice(
         "wrong",
         &model,
@@ -456,7 +451,7 @@ fn comparison_fails_on_a_mismatch() {
 #[should_panic(expected = "has a row with the wrong number of columns")]
 fn comparison_fails_on_an_unreadable_table() {
     let (model, dynamics, nodes, options) = one_node();
-    let scratch = simulator("garbage\\n", "garbage");
+    let scratch = simulator("garbage\n", "garbage");
     assert_matches_ngspice(
         "garbage",
         &model,

@@ -962,6 +962,10 @@ fn lists_are_ranked_and_bounded() {
             .transient(&dynamics, &empty, &[])
             .expect("the run solves");
         assert!(result.nodes.is_empty() && result.branches.is_empty());
+        assert_eq!(
+            (result.nodes.capacity(), result.branches.capacity()),
+            (0, 0)
+        );
         assert!(result.nodes_truncated && result.branches_truncated);
     }
 
@@ -1478,9 +1482,11 @@ fn a_model_without_nodes_or_dynamics_runs() {
 fn solver_statistics_include_the_dc_operating_point() {
     let mut model = Model::new();
     let rail = model.add_node("rail");
+    // The DC solution rounds to 1 V. The single sub-ulp correction
+    // resolves the load current without changing the reported voltage.
     model
-        .add_thevenin_pad(rail, 1.0, 0.1)
-        .add_current_sink(rail, 1e-3);
+        .add_thevenin_pad(rail, 1.0, 1.0)
+        .add_current_sink(rail, 2.0_f64.powi(-54));
     for method in METHODS {
         let options = options(method, 1e-9, 0.5e-9);
         let dc = model.solve(&options.solve).unwrap();
@@ -1488,7 +1494,7 @@ fn solver_statistics_include_the_dc_operating_point() {
         assert_eq!(result.steps, 0);
         assert_eq!(result.solver.max_rhs_norm, dc.rhs_norm());
         assert_eq!(result.solver.max_residual_norm, dc.residual_norm());
-        assert_eq!(result.solver.total_iterations, dc.iterations());
+        assert_eq!(result.solver.total_iterations, dc.iterations() + 1);
         assert_eq!(result.solver.max_iterations, dc.iterations());
     }
 }
@@ -1724,4 +1730,133 @@ fn intermediate_stage_jumps_align_however_the_time_is_written() {
         .find(|s| s.0 == (2.0 + GAMMA) * h)
         .expect("intermediate sample");
     assert_eq!(at_jump.1, 1.0);
+}
+
+#[test]
+fn an_unrelated_breakpoint_preserves_the_canonical_stage_time() {
+    let h = 1e-10;
+    let mut model = Model::new();
+    let rail = model.add_node("rail");
+    let other = model.add_node("other");
+    model
+        .add_thevenin_pad(rail, 1.0, 0.1)
+        .add_ideal_pad(other, 1.0);
+    for method in METHODS {
+        let mut stages = vec![3.0 * h];
+        if method == Method::TrBdf2 {
+            stages.push((2.0 + GAMMA) * h);
+        }
+        for time in stages {
+            let mut dynamics = Dynamics::new();
+            dynamics
+                .add_capacitor(rail, 1e-9, 0.0)
+                .add_waveform(rail, [(0.0, 0.0), (time, 0.0), (time, 1.0)]);
+            let options = options(method, h, 5.0 * h);
+            let expected = samples(&model, &dynamics, &options, rail);
+            assert!(expected.contains(&(time, 1.0)));
+            // Include neighbors on both sides of the event-alignment threshold.
+            for ulps in 1..=8 {
+                let mut with_other = dynamics.clone();
+                let nearby = f64::from_bits(time.to_bits() - ulps);
+                with_other.add_waveform(other, [(0.0, 0.0), (nearby, 0.0)]);
+                assert_eq!(samples(&model, &with_other, &options, rail), expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn either_sign_of_zero_restarts_tr_bdf2_at_a_load_jump() {
+    let h = 1e-10;
+    let (model, mut dynamics, rail) = rc_step(0.1, 1e-9, 1.0, 0.0);
+    let options = options(Method::TrBdf2, h, 2.0 * h);
+    let expected = samples(&model, &dynamics, &options, rail);
+    assert_eq!(expected[1].0, h);
+    for point in &mut dynamics.waveforms[0].points {
+        point.0 = -0.0;
+    }
+    assert_eq!(samples(&model, &dynamics, &options, rail), expected);
+}
+
+#[test]
+fn an_inductive_supply_stays_at_rest_under_either_constant_load_representation() {
+    let (r, l, amps, h) = (1e-12, 1e-9, 0.1, 1e-12);
+    for method in METHODS {
+        for capacitance in [0.0, 1e-15] {
+            for waveform in [false, true] {
+                let mut model = Model::new();
+                let rail = model.add_node("rail");
+                let mut dynamics = Dynamics::new();
+                dynamics.add_supply(rail, 1.0, r, l);
+                if waveform {
+                    dynamics.add_waveform(rail, [(0.0, amps)]);
+                } else {
+                    model.add_current_sink(rail, amps);
+                }
+                if capacitance > 0.0 {
+                    dynamics.add_capacitor(rail, capacitance, 0.0);
+                }
+                let options = options(method, h, 5.0 * h);
+                let result = model.transient(&dynamics, &options, &[rail]).unwrap();
+                for sample in &result.waveforms[0].samples {
+                    assert!(
+                        (sample.voltage - (1.0 - r * amps)).abs() <= 4.0 * f64::EPSILON,
+                        "{method}, C={capacitance}, waveform={waveform}: {sample:?}"
+                    );
+                }
+                assert!((result.charge.pad_charge / result.final_time - amps).abs() < 1e-14);
+            }
+        }
+    }
+}
+
+#[test]
+fn dc_refinements_count_as_individual_solves() {
+    let mut model = Model::new();
+    let rail = model.add_node("rail");
+    model
+        .add_thevenin_pad(rail, 1.0, 0.3)
+        .add_current_sink(rail, 1.0);
+    let mut options = options(Method::BackwardEuler, 1e-10, 0.5e-10);
+    options.solve.max_iterations = 1;
+    let result = model.transient(&Dynamics::new(), &options, &[]).unwrap();
+    assert_eq!(result.steps, 0);
+    assert_eq!(result.solver.max_iterations, 1);
+    assert!(result.solver.total_iterations > result.solver.max_iterations);
+}
+
+#[test]
+fn steady_rail_current_survives_a_sub_ulp_segment_drop() {
+    // A 0.125 A load causes a 2^-56 V drop along this segment. The
+    // rounded terminal voltages coincide, but the segment carries the load.
+    let mut model = Model::new();
+    let bump = model.add_node("bump");
+    let rail = model.add_node("rail");
+    let amps = 0.125;
+    let segment = 2.0_f64.powi(-53);
+    let resistance = 2.0_f64.powi(-42);
+    model
+        .add_segment(bump, rail, segment)
+        .add_current_sink(rail, amps);
+    let mut dynamics = Dynamics::new();
+    dynamics
+        .add_supply(bump, 1.0, resistance, 1e-12)
+        .add_capacitor(rail, 1e-9, 0.0);
+    for method in METHODS {
+        let result = model
+            .transient(&dynamics, &options(method, 1e-9, 5e-9), &[rail])
+            .unwrap();
+        for sample in &result.waveforms[0].samples {
+            assert!((sample.voltage - (1.0 - (resistance + segment) * amps)).abs() <= f64::EPSILON);
+        }
+        let branch = &result.branches[0];
+        for current in [
+            branch.min_current,
+            branch.max_current,
+            branch.average_current,
+            branch.rms_current,
+        ] {
+            assert!((current - amps).abs() < 1e-14, "{method}: {branch:?}");
+        }
+    }
 }
