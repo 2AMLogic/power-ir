@@ -195,7 +195,8 @@ pub enum ErrorKind {
     ZeroLength,
     /// Strap endpoints differ in both coordinates.
     Diagonal,
-    /// Strap length or attachment distance out of range.
+    /// Strap length exceeds `i64::MAX`, or a search with limit `u64::MAX`
+    /// found that even the nearest attachment distance exceeds `u64::MAX`.
     CoordinateOverflow,
     /// Positive-length collinear overlap with the named strap.
     Overlap(String),
@@ -398,10 +399,12 @@ impl<'a> Layout<'a> {
             })
         };
         let (distance, at, strap) = metal.nearest(position, limit).ok_or_else(miss)?;
-        let distance = u64::try_from(distance).map_err(|_| error(ErrorKind::CoordinateOverflow))?;
-        if distance > limit {
+        // A bounded square may omit closer straps. At u64::MAX it covers the
+        // whole layer, so a failed conversion proves the nearest distance overflows.
+        if limit < u64::MAX && distance > u128::from(limit) {
             return Err(miss());
         }
+        let distance = u64::try_from(distance).map_err(|_| error(ErrorKind::CoordinateOverflow))?;
         // If several straps contain this position, it is already an
         // endpoint or a same-layer crossing on every one of them.
         self.cuts.entry(strap).or_default().insert(at);

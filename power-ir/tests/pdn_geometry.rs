@@ -569,6 +569,36 @@ fn missing_and_empty_point_layers_are_distinct_errors() {
 }
 
 #[test]
+fn farther_strap_inside_search_square_does_not_turn_a_miss_into_overflow() {
+    let mut g = Geometry::default();
+    g.layers.insert("M1".into(), 1.0);
+    g.straps.insert(
+        "near".into(),
+        strap("M1", (1, i64::MIN), (1, i64::MIN + 1), 1),
+    );
+    g.straps
+        .insert("far".into(), strap("M1", (0, 0), (1, 0), 1));
+    g.taps
+        .insert("load".into(), location("M1", (i64::MIN, i64::MIN)));
+
+    let limit = 1_u64 << 63;
+    rejected(
+        &g,
+        limit,
+        Element::Tap,
+        "load",
+        ErrorKind::PointTooFar {
+            layer: "M1".into(),
+            limit,
+        },
+    );
+
+    let grid = g.build(limit + 1).unwrap();
+    assert_eq!(grid.taps["load"].at, (1, i64::MIN));
+    assert_eq!(grid.taps["load"].distance, limit + 1);
+}
+
+#[test]
 fn extreme_coordinates_do_not_wrap_or_hide_a_nearer_candidate() {
     let mut g = Geometry::default();
     g.layers.insert("M1".into(), 1.0);
