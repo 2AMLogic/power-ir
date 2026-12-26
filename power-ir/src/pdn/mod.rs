@@ -17,15 +17,23 @@
 //!
 //! [`Model::ir_drop_report`] summarizes a solution against a nominal supply
 //! voltage as an [`IrDropReport`], whose JSON lists the worst-drop nodes.
+//!
+//! [`Model::transient`] steps the same network in time with decoupling
+//! capacitance, package resistance and inductance, and piecewise-linear load
+//! currents described by a [`transient::Dynamics`]; see [`transient`] for its
+//! methods and conventions.
 
 use std::collections::VecDeque;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use serde::{Deserialize, Serialize};
+
 mod currents;
 pub mod geometry;
 mod report;
 mod solve;
+pub mod transient;
 
 pub use currents::{Balance, Currents, CurrentsError, PadCurrent};
 pub use report::{IrDropReport, NodeDrop, ReportError};
@@ -144,7 +152,7 @@ pub struct Node {
 }
 
 /// Which kind of resistive element a [`Branch`] is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BranchKind {
     /// A rail segment on one metal layer.
     Segment,
@@ -693,6 +701,22 @@ impl Model {
 
     /// Groups the nodes with no resistive path to any supply pad.
     fn unpowered_islands(&self) -> Vec<Island> {
+        self.components_without(self.pads.iter().map(Pad::node))
+            .into_iter()
+            .map(|members| Island {
+                nodes: members
+                    .into_iter()
+                    .map(|index| NodeLabel {
+                        id: self.node_ids[index],
+                        name: self.nodes[index].name.clone(),
+                    })
+                    .collect(),
+            })
+            .collect()
+    }
+
+    /// Resistively connected components with no path to any of the given nodes.
+    fn components_without(&self, anchors: impl IntoIterator<Item = NodeId>) -> Vec<Vec<usize>> {
         let mut adjacency: Vec<Vec<usize>> = vec![Vec::new(); self.nodes.len()];
         for branch in &self.branches {
             let (a, b) = (branch.a.index(), branch.b.index());
@@ -701,8 +725,8 @@ impl Model {
         }
         let mut reached = vec![false; self.nodes.len()];
         let mut queue: VecDeque<usize> = VecDeque::new();
-        for pad in &self.pads {
-            let node = pad.node().index();
+        for anchor in anchors {
+            let node = anchor.index();
             if !reached[node] {
                 reached[node] = true;
                 queue.push_back(node);
@@ -735,15 +759,7 @@ impl Model {
                 }
             }
             members.sort_unstable();
-            islands.push(Island {
-                nodes: members
-                    .into_iter()
-                    .map(|index| NodeLabel {
-                        id: self.node_ids[index],
-                        name: self.nodes[index].name.clone(),
-                    })
-                    .collect(),
-            });
+            islands.push(members);
         }
         islands
     }

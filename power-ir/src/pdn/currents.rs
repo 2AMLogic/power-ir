@@ -24,7 +24,7 @@ const ROUNDING: f64 = 16.0 * f64::EPSILON;
 /// Rounding allowance for the two voltage terms in a resistive current.
 /// Scale before adding or dividing large terms. For small resistances,
 /// scaling the divisor also preserves voltages too small to scale directly.
-fn resistive_roundoff(a: f64, b: f64, resistance: f64) -> f64 {
+pub(super) fn resistive_roundoff(a: f64, b: f64, resistance: f64) -> f64 {
     if resistance < 1.0 {
         let scaled_resistance = resistance / ROUNDING;
         a.abs() / scaled_resistance + b.abs() / scaled_resistance
@@ -37,14 +37,35 @@ fn resistive_roundoff(a: f64, b: f64, resistance: f64) -> f64 {
 /// accumulator (Neumaier, 1974). The error of the finished sum stays near
 /// `2^-53` times the summed magnitudes, whatever the number and the order of
 /// the terms.
-#[derive(Debug, Clone, Copy, Default)]
-struct Sum {
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct Sum {
     value: f64,
     lost: f64,
 }
 
+impl From<f64> for Sum {
+    fn from(value: f64) -> Self {
+        Self { value, lost: 0.0 }
+    }
+}
+
 impl Sum {
-    fn push(&mut self, term: f64) {
+    /// Apply a correction and renormalize both terms. This preserves even a
+    /// sub-ulp voltage drop when the absolute rail voltage rounds back to 1 V.
+    pub(super) fn shifted(mut self, correction: f64) -> Self {
+        self.push(correction);
+        let mut normalized = Self::from(self.value);
+        normalized.push(self.lost);
+        normalized
+    }
+
+    /// Difference of two compensated values, subtracting their leading terms
+    /// before rounding either voltage to a single number.
+    pub(super) fn difference(self, other: Self) -> f64 {
+        (self.value - other.value) + (self.lost - other.lost)
+    }
+
+    pub(crate) fn push(&mut self, term: f64) {
         let next = self.value + term;
         self.lost += if self.value.abs() >= term.abs() {
             (self.value - next) + term
@@ -54,7 +75,7 @@ impl Sum {
         self.value = next;
     }
 
-    fn total(self) -> f64 {
+    pub(crate) fn total(self) -> f64 {
         self.value + self.lost
     }
 }
