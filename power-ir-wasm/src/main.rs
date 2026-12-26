@@ -1,5 +1,5 @@
-//! Zero-dependency WASI WebAssembly runner for `power-ir` gate-level power and
-//! resistive PDN IR-drop analysis.
+//! WASI WebAssembly runner for `power-ir` gate-level power and resistive PDN
+//! IR-drop analysis.
 //!
 //! Reads an RFC 8259 JSON request from standard input, runs Liberty power-table
 //! parsing (`power_ir::liberty`), gate-level leakage/internal/switching power
@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Read};
 use std::process::ExitCode;
 
-use json::{JsonValue, JsonWriter};
+use json::{parse as parse_json, Fields, JsonWriter};
 use power_ir::liberty::{Boundary, Library};
 use power_ir::pdn::{
     BranchKind, Currents, DcSolution, Island, Model, NodeId, PadCurrent, SolveError, SolveOptions,
@@ -27,6 +27,7 @@ use power_ir::power::{
     analyze, current_taps, Activity, Connection, Instance, Net, Netlist, PinRole, Report, Summary,
     TapMapping,
 };
+use serde_json::Value;
 
 const SCHEMA: &str = "power-ir/workbench-response/1";
 const DEFAULT_TOP_K: usize = 12;
@@ -154,7 +155,7 @@ struct ExtraTapSpec {
 }
 
 fn parse_request(raw: &str) -> Result<Request, String> {
-    let root = JsonValue::parse(raw)?;
+    let root = parse_json(raw)?;
     if root.as_object().is_none() {
         return Err("[json] top-level request must be a JSON object".to_owned());
     }
@@ -231,7 +232,7 @@ fn parse_request(raw: &str) -> Result<Request, String> {
     })
 }
 
-fn parse_netlist_spec(v: &JsonValue) -> Result<NetlistSpec, String> {
+fn parse_netlist_spec(v: &Value) -> Result<NetlistSpec, String> {
     if v.as_object().is_none() {
         return Err("[netlist] `netlist` must be a JSON object".to_owned());
     }
@@ -261,7 +262,7 @@ fn parse_netlist_spec(v: &JsonValue) -> Result<NetlistSpec, String> {
             40e-12
         };
         let activity = match item.get("activity") {
-            None | Some(JsonValue::Null) => None,
+            None | Some(Value::Null) => None,
             Some(act_val) => Some(parse_activity_spec(act_val, &format!("{ctx}.activity"))?),
         };
         nets.push(NetSpec {
@@ -317,7 +318,7 @@ fn parse_netlist_spec(v: &JsonValue) -> Result<NetlistSpec, String> {
     })
 }
 
-fn parse_activity_spec(v: &JsonValue, ctx: &str) -> Result<ActivitySpec, String> {
+fn parse_activity_spec(v: &Value, ctx: &str) -> Result<ActivitySpec, String> {
     if v.as_object().is_none() {
         return Err(format!("[netlist] {ctx} must be an object"));
     }
@@ -379,7 +380,7 @@ fn parse_activity_spec(v: &JsonValue, ctx: &str) -> Result<ActivitySpec, String>
     }
 }
 
-fn parse_pdn_spec(v: &JsonValue) -> Result<PdnSpec, String> {
+fn parse_pdn_spec(v: &Value) -> Result<PdnSpec, String> {
     if v.as_object().is_none() {
         return Err("[pdn] `pdn` must be a JSON object".to_owned());
     }
@@ -1487,7 +1488,7 @@ mod tests {
     fn solves_gate_power_taps_and_pdn_ir_drop_with_conservation() {
         let req = sample_request(true, 1.0, 0.90);
         let out = run_workbench_json(&req).expect("solve succeeds");
-        let parsed = JsonValue::parse(&out).expect("output is valid RFC 8259 JSON");
+        let parsed = parse_json(&out).expect("output is valid RFC 8259 JSON");
 
         assert_eq!(parsed.req_str("root", "status").unwrap(), "CLEAN");
         let pdn = parsed.req_field("root", "pdn").unwrap();
@@ -1508,7 +1509,7 @@ mod tests {
         // Pushing toggle_scale high increases current and crosses IR-drop hotspot threshold.
         let hot_req = sample_request(true, 120.0, 1.10);
         let hot_out = run_workbench_json(&hot_req).expect("hot solve succeeds");
-        let hot_parsed = JsonValue::parse(&hot_out).expect("valid JSON");
+        let hot_parsed = parse_json(&hot_out).expect("valid JSON");
         assert_eq!(hot_parsed.req_str("root", "status").unwrap(), "HOTSPOT");
     }
 
@@ -1516,7 +1517,7 @@ mod tests {
     fn surfaces_unpowered_island_diagnostic_with_gate_power_intact() {
         let req = sample_request(false, 1.0, 0.90);
         let out = run_workbench_json(&req).expect("unpowered island returns structured diagnostic");
-        let parsed = JsonValue::parse(&out).expect("valid JSON");
+        let parsed = parse_json(&out).expect("valid JSON");
 
         assert_eq!(
             parsed.req_str("root", "status").unwrap(),
@@ -1534,6 +1535,13 @@ mod tests {
         assert!(diag.req_f64("diag", "unserved_tap_ma").unwrap() > 0.0);
         let msg = diag.req_str("diag", "message").unwrap();
         assert!(msg.contains("m4_1"), "{msg}");
+    }
+
+    #[test]
+    fn deeply_nested_input_returns_a_json_error_instead_of_aborting() {
+        let err =
+            run_workbench_json(&"[".repeat(200_000)).expect_err("deeply nested input is rejected");
+        assert!(err.starts_with("[json] "), "{err}");
     }
 
     fn chain_request(stages: usize, top_k: usize) -> String {
@@ -1584,42 +1592,87 @@ mod tests {
         w.finish()
     }
 
-    fn parse_response(request: &str) -> JsonValue {
+    /// Runs a request and returns the raw response alongside its parsed value.
+    fn run_response(request: &str) -> (String, Value) {
         let out = run_workbench_json(request).expect("request succeeds");
-        JsonValue::parse(&out).expect("output is valid RFC 8259 JSON")
+        let parsed = parse_json(&out).expect("output is valid RFC 8259 JSON");
+        (out, parsed)
     }
 
-    fn pdn_field<'a>(root: &'a JsonValue, key: &str) -> &'a JsonValue {
+    fn parse_response(request: &str) -> Value {
+        run_response(request).1
+    }
+
+    fn pdn_field<'a>(root: &'a Value, key: &str) -> &'a Value {
         root.req_field("root", "pdn")
             .unwrap()
             .req_field("pdn", key)
             .unwrap()
     }
 
-    fn object_keys(value: &JsonValue) -> Vec<String> {
-        value
-            .as_object()
-            .unwrap()
-            .iter()
-            .map(|(name, _)| name.clone())
-            .collect()
+    /// Keys, in emission order, of the object whose opening brace ends the
+    /// first occurrence of `needle` in the raw response.
+    fn raw_object_keys(raw: &str, needle: &str) -> Vec<String> {
+        let open = raw
+            .find(needle)
+            .unwrap_or_else(|| panic!("missing {needle}"))
+            + needle.len()
+            - 1;
+        let (mut depth, mut in_str, mut escaped, mut start) = (0usize, false, false, 0);
+        let mut keys = Vec::new();
+        for (i, b) in raw.bytes().enumerate().skip(open) {
+            if in_str {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_str = false;
+                    if depth == 1 && raw.as_bytes().get(i + 1) == Some(&b':') {
+                        keys.push(raw[start..i].to_owned());
+                    }
+                }
+            } else {
+                match b {
+                    b'"' => {
+                        in_str = true;
+                        start = i + 1;
+                    }
+                    b'{' | b'[' => depth += 1,
+                    b'}' | b']' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        keys
     }
 
     #[test]
     fn pdn_object_keeps_one_schema_for_solved_and_unpowered_outcomes() {
-        let solved = parse_response(&sample_request(true, 1.0, 0.90));
-        let unpowered = parse_response(&sample_request(false, 1.0, 0.90));
+        let (solved_raw, solved) = run_response(&sample_request(true, 1.0, 0.90));
+        let (unpowered_raw, unpowered) = run_response(&sample_request(false, 1.0, 0.90));
         let solved_pdn = solved.req_field("root", "pdn").unwrap();
         let unpowered_pdn = unpowered.req_field("root", "pdn").unwrap();
 
-        assert_eq!(object_keys(solved_pdn), object_keys(unpowered_pdn));
-        for list in ["nodes", "branches", "pads"] {
-            let solved_item = &solved_pdn.req_array("pdn", list).unwrap()[0];
-            let unpowered_item = &unpowered_pdn.req_array("pdn", list).unwrap()[0];
+        // `serde_json::Value` sorts object keys, so emission order is compared
+        // on the raw responses rather than on the parsed values.
+        for needle in [
+            "\"pdn\":{",
+            "\"nodes\":[{",
+            "\"branches\":[{",
+            "\"pads\":[{",
+        ] {
+            let solved_keys = raw_object_keys(&solved_raw, needle);
+            assert!(!solved_keys.is_empty(), "{needle}: no keys scanned");
             assert_eq!(
-                object_keys(solved_item),
-                object_keys(unpowered_item),
-                "{list}[0]"
+                solved_keys,
+                raw_object_keys(&unpowered_raw, needle),
+                "{needle}"
             );
         }
 
@@ -1662,7 +1715,7 @@ mod tests {
         let power = parsed.req_field("root", "power").unwrap();
         let summary = power.req_field("power", "report_summary").unwrap();
 
-        let names = |value: &JsonValue, ctx: &str, list: &str, item: &str| -> Vec<String> {
+        let names = |value: &Value, ctx: &str, list: &str, item: &str| -> Vec<String> {
             value
                 .req_array(ctx, list)
                 .unwrap()

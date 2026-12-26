@@ -6,6 +6,11 @@
 //! (Hestenes and Stiefel, 1952). When the recurrence residual meets the
 //! tolerance or the iteration budget expires, the solver recomputes the true
 //! residual `i - G v` and uses it to decide convergence.
+//!
+//! [`stamp`] and [`solve_correction`] are the pieces the transient solve in
+//! [`super::transient`] reuses for its companion-model systems, which have
+//! the same symmetric positive-definite form and a right-hand side that
+//! changes with every stage.
 
 use super::{
     by_magnitude, reproducible_sum, Branch, CurrentTap, DcSolution, Model, Pad, SolveError,
@@ -24,7 +29,7 @@ impl Csr {
     /// Builds the matrix from unsorted rows, summing entries that share a
     /// column in magnitude order. Parallel branches then give bit-identical
     /// coefficients regardless of insertion order.
-    fn from_rows(mut rows: Vec<Vec<(usize, f64)>>) -> Self {
+    pub(crate) fn from_rows(mut rows: Vec<Vec<(usize, f64)>>) -> Self {
         let mut row_ptr = Vec::with_capacity(rows.len() + 1);
         let mut col_idx = Vec::new();
         let mut values = Vec::new();
@@ -51,11 +56,11 @@ impl Csr {
         }
     }
 
-    fn rows(&self) -> usize {
+    pub(crate) fn rows(&self) -> usize {
         self.row_ptr.len() - 1
     }
 
-    fn row(&self, row: usize) -> impl Iterator<Item = (usize, f64)> + '_ {
+    pub(crate) fn row(&self, row: usize) -> impl Iterator<Item = (usize, f64)> + '_ {
         let (start, end) = (self.row_ptr[row], self.row_ptr[row + 1]);
         self.col_idx[start..end]
             .iter()
@@ -63,10 +68,32 @@ impl Csr {
             .map(|(&col, &value)| (col, value))
     }
 
-    fn matvec(&self, x: &[f64]) -> Vec<f64> {
+    pub(crate) fn matvec(&self, x: &[f64]) -> Vec<f64> {
         (0..self.rows())
             .map(|row| self.row(row).map(|(col, value)| value * x[col]).sum())
             .collect()
+    }
+
+    /// Whether each entry of `residual` is within the rounding error of
+    /// evaluating `rhs - A x` in its row. Judging rows separately keeps a
+    /// stiff row from excusing the error of a weak one.
+    fn at_rounding(&self, rhs: &[f64], x: &[f64], residual: &[f64]) -> bool {
+        (0..self.rows()).all(|row| {
+            let (terms, magnitude) = self
+                .row(row)
+                .fold((1.0, rhs[row].abs()), |(terms, sum), (col, value)| {
+                    (terms + 1.0, sum + (value * x[col]).abs())
+                });
+            residual[row].abs() <= terms * f64::EPSILON * magnitude
+        })
+    }
+
+    fn residual(&self, rhs: &[f64], x: &[f64]) -> Vec<f64> {
+        let mut residual = self.matvec(x);
+        for (value, &source) in residual.iter_mut().zip(rhs) {
+            *value = source - *value;
+        }
+        residual
     }
 }
 
@@ -152,11 +179,7 @@ impl FreeNodeSystem {
             }
         }
 
-        let rhs: Vec<_> = rhs_terms
-            .into_iter()
-            .map(|terms| reproducible_sum(&terms))
-            .collect();
-        Self::from_rows(free_nodes, rows, rhs)
+        Self::from_rows(free_nodes, rows, rhs_terms)
     }
 
     /// Builds the reduced system from matrix columns in local row order and
@@ -164,24 +187,11 @@ impl FreeNodeSystem {
     pub(super) fn from_rows(
         free_nodes: Vec<usize>,
         rows: Vec<Vec<(usize, f64)>>,
-        rhs: Vec<f64>,
+        rhs_terms: Vec<Vec<f64>>,
     ) -> Result<Self, SolveError> {
         debug_assert_eq!(rows.len(), free_nodes.len());
-        debug_assert_eq!(rhs.len(), free_nodes.len());
-        let matrix = Csr::from_rows(rows);
-        let mut diagonal = Vec::with_capacity(free_nodes.len());
-        for (row, &source) in rhs.iter().enumerate() {
-            let conductance = matrix
-                .row(row)
-                .find(|(col, _)| *col == row)
-                .map_or(0.0, |(_, value)| value);
-            if !(conductance.is_finite() && conductance > 0.0 && source.is_finite())
-                || matrix.row(row).any(|(_, value)| !value.is_finite())
-            {
-                return Err(SolveError::DegenerateSystem { row });
-            }
-            diagonal.push(conductance);
-        }
+        debug_assert_eq!(rhs_terms.len(), free_nodes.len());
+        let (matrix, rhs, diagonal) = stamp(rows, rhs_terms)?;
         Ok(Self {
             free_nodes,
             matrix,
@@ -205,95 +215,201 @@ impl FreeNodeSystem {
     /// zero initial guess. Returns the unknowns in row order with the true
     /// residual norm and the right-hand-side norm.
     fn solve(&self, tolerance: f64, max_iterations: usize) -> Result<Converged, SolveError> {
-        let n = self.matrix.rows();
-        let rhs_norm = norm2(&self.rhs);
-        let threshold = tolerance * rhs_norm;
-        let breakdown = |iteration| SolveError::NumericalBreakdown { iteration };
-
-        let true_residual = |x: &[f64]| {
-            self.matrix
-                .matvec(x)
-                .iter()
-                .zip(&self.rhs)
-                .map(|(product, source)| source - product)
-                .collect::<Vec<f64>>()
-        };
-
-        let mut x = vec![0.0; n];
-        let mut r = self.rhs.clone();
-        let mut z = vec![0.0; n];
-        let mut p = vec![0.0; n];
-        let mut iterations = 0;
-        let mut rz = 0.0;
-        // No previous search direction to combine with: at the start and after
-        // a restart from the true residual.
-        let mut fresh = true;
-
-        loop {
-            let at_limit = iterations == max_iterations;
-            if at_limit || (is_finite(&r) && norm2(&r) <= threshold) {
-                let true_r = true_residual(&x);
-                let true_norm = norm2(&true_r);
-                if !is_finite(&true_r) || !true_norm.is_finite() {
-                    return Err(breakdown(iterations));
-                }
-                if true_norm <= threshold {
-                    return Ok(Converged {
-                        solution: x,
-                        iterations,
-                        residual_norm: true_norm,
-                        rhs_norm,
-                    });
-                }
-                if at_limit {
-                    return Err(SolveError::NotConverged {
-                        iterations,
-                        residual_norm: true_norm,
-                        rhs_norm,
-                        tolerance,
-                    });
-                }
-                r = true_r;
-                fresh = true;
-            }
-
-            for i in 0..n {
-                z[i] = r[i] / self.diagonal[i];
-            }
-            let rz_new = dot(&r, &z);
-            if !(rz_new.is_finite() && rz_new >= 0.0) {
-                return Err(breakdown(iterations + 1));
-            }
-            let beta = if fresh { 0.0 } else { rz_new / rz };
-            for i in 0..n {
-                p[i] = z[i] + beta * p[i];
-            }
-            rz = rz_new;
-            fresh = false;
-
-            let ap = self.matrix.matvec(&p);
-            let pap = dot(&p, &ap);
-            if !(pap.is_finite() && pap > 0.0) {
-                return Err(breakdown(iterations + 1));
-            }
-            let alpha = rz_new / pap;
-            for i in 0..n {
-                x[i] += alpha * p[i];
-                r[i] -= alpha * ap[i];
-            }
-            if !is_finite(&x) || !is_finite(&r) {
-                return Err(breakdown(iterations + 1));
-            }
-            iterations += 1;
-        }
+        conjugate_gradient(
+            &self.matrix,
+            &self.rhs,
+            &self.diagonal,
+            tolerance,
+            max_iterations,
+            false,
+        )
     }
 }
 
-struct Converged {
-    solution: Vec<f64>,
-    iterations: usize,
-    residual_norm: f64,
-    rhs_norm: f64,
+/// Turns the assembled equations of a free-node system into its matrix, its
+/// right-hand side and the Jacobi diagonal the solver needs.
+///
+/// Entries of a row that share a column are summed, each right-hand side is
+/// the exact sum of its terms rounded once, and every row must have a finite
+/// positive diagonal and finite coefficients and source.
+pub(crate) fn stamp(
+    rows: Vec<Vec<(usize, f64)>>,
+    rhs_terms: Vec<Vec<f64>>,
+) -> Result<(Csr, Vec<f64>, Vec<f64>), SolveError> {
+    let matrix = Csr::from_rows(rows);
+    let rhs: Vec<_> = rhs_terms
+        .into_iter()
+        .map(|terms| reproducible_sum(&terms))
+        .collect();
+    let mut diagonal = Vec::with_capacity(rhs.len());
+    for (row, &source) in rhs.iter().enumerate() {
+        let conductance = matrix
+            .row(row)
+            .find(|(col, _)| *col == row)
+            .map_or(0.0, |(_, value)| value);
+        if !(conductance.is_finite() && conductance > 0.0 && source.is_finite())
+            || matrix.row(row).any(|(_, value)| !value.is_finite())
+        {
+            return Err(SolveError::DegenerateSystem { row });
+        }
+        diagonal.push(conductance);
+    }
+    Ok((matrix, rhs, diagonal))
+}
+
+/// Jacobi-preconditioned conjugate gradient from a zero initial guess over a
+/// symmetric positive-definite matrix. Returns the unknowns in row order with
+/// the true residual norm and the right-hand-side norm. With `accept_rounding`
+/// a solution whose every residual is at rounding level also converges.
+fn conjugate_gradient(
+    matrix: &Csr,
+    rhs: &[f64],
+    diagonal: &[f64],
+    tolerance: f64,
+    max_iterations: usize,
+    accept_rounding: bool,
+) -> Result<Converged, SolveError> {
+    let n = matrix.rows();
+    let rhs_norm = norm2(rhs);
+    let threshold = tolerance * rhs_norm;
+    let breakdown = |iteration| SolveError::NumericalBreakdown { iteration };
+
+    let mut x = vec![0.0; n];
+    let mut r = rhs.to_vec();
+    let mut z = vec![0.0; n];
+    let mut p = vec![0.0; n];
+    let mut iterations = 0;
+    let mut rz = 0.0;
+    // No previous search direction to combine with: at the start and after
+    // a restart from the true residual.
+    let mut fresh = true;
+
+    loop {
+        let at_limit = iterations == max_iterations;
+        if at_limit || (is_finite(&r) && norm2(&r) <= threshold) {
+            let true_r = matrix.residual(rhs, &x);
+            let true_norm = norm2(&true_r);
+            if !is_finite(&true_r) || !true_norm.is_finite() {
+                return Err(breakdown(iterations));
+            }
+            if true_norm <= threshold || (accept_rounding && matrix.at_rounding(rhs, &x, &true_r)) {
+                return Ok(Converged {
+                    solution: x,
+                    iterations,
+                    residual_norm: true_norm,
+                    rhs_norm,
+                });
+            }
+            if at_limit {
+                return Err(SolveError::NotConverged {
+                    iterations,
+                    residual_norm: true_norm,
+                    rhs_norm,
+                    tolerance,
+                });
+            }
+            r = true_r;
+            fresh = true;
+        }
+
+        for i in 0..n {
+            z[i] = r[i] / diagonal[i];
+        }
+        let rz_new = dot(&r, &z);
+        if !(rz_new.is_finite() && rz_new >= 0.0) {
+            return Err(breakdown(iterations + 1));
+        }
+        let beta = if fresh { 0.0 } else { rz_new / rz };
+        for i in 0..n {
+            p[i] = z[i] + beta * p[i];
+        }
+        rz = rz_new;
+        fresh = false;
+
+        let ap = matrix.matvec(&p);
+        let pap = dot(&p, &ap);
+        if !(pap.is_finite() && pap > 0.0) {
+            return Err(breakdown(iterations + 1));
+        }
+        let alpha = rz_new / pap;
+        for i in 0..n {
+            x[i] += alpha * p[i];
+            r[i] -= alpha * ap[i];
+        }
+        if !is_finite(&x) || !is_finite(&r) {
+            return Err(breakdown(iterations + 1));
+        }
+        iterations += 1;
+    }
+}
+
+/// Transient corrections may decay through hundreds of orders of magnitude.
+/// In Jacobi CG the first inner product is sum(b_i² / diagonal_i). Choose
+/// current units that put its largest term near one. Scaling by a power of
+/// two is exact throughout the normal range and leaves the matrix unchanged.
+pub(super) fn solve_correction(
+    matrix: &Csr,
+    rhs: &[f64],
+    diagonal: &[f64],
+    options: &SolveOptions,
+) -> Result<Converged, SolveError> {
+    let largest = rhs
+        .iter()
+        .zip(diagonal)
+        .map(|(b, d)| b.abs() / d.sqrt())
+        .fold(0.0_f64, f64::max);
+    let exponent = largest.clamp(f64::MIN_POSITIVE, f64::MAX).to_bits() >> 52;
+    let scale = f64::from_bits(exponent << 52);
+    let scaled_rhs: Vec<_> = rhs.iter().map(|b| b / scale).collect();
+    let result = conjugate_gradient(
+        matrix,
+        &scaled_rhs,
+        diagonal,
+        options.tolerance,
+        options.max_iterations,
+        true,
+    );
+    match result {
+        Ok(mut solved) => {
+            for x in &mut solved.solution {
+                *x *= scale;
+            }
+            // A subnormal voltage correction rounds on return to volts.
+            // Charge accounting uses the residual of that rounded correction.
+            solved.residual_norm = norm2(&matrix.residual(rhs, &solved.solution));
+            solved.rhs_norm = norm2(rhs);
+            if !solved.residual_norm.is_finite() || !solved.rhs_norm.is_finite() {
+                return Err(SolveError::NumericalBreakdown {
+                    iteration: solved.iterations,
+                });
+            }
+            Ok(solved)
+        }
+        Err(SolveError::NotConverged {
+            iterations,
+            residual_norm,
+            tolerance,
+            ..
+        }) => Err(SolveError::NotConverged {
+            iterations,
+            residual_norm: residual_norm * scale,
+            rhs_norm: norm2(rhs),
+            tolerance,
+        }),
+        Err(error) => Err(error),
+    }
+}
+
+/// The outcome of a converged conjugate-gradient solve.
+pub(crate) struct Converged {
+    /// The unknowns, in row order.
+    pub(crate) solution: Vec<f64>,
+    /// Iterations performed.
+    pub(crate) iterations: usize,
+    /// True residual `||b - A x||_2`.
+    pub(crate) residual_norm: f64,
+    /// `||b||_2`.
+    pub(crate) rhs_norm: f64,
 }
 
 pub(crate) fn solve(

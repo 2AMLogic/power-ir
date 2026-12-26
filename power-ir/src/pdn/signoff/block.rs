@@ -107,7 +107,7 @@ impl Block {
             .collect();
         // If the double-precision matrix cannot represent the block, the
         // positive-definite rational equations are still available.
-        FreeNodeSystem::from_rows(nodes, matrix, vec![0.0; self.rows.len()]).ok()
+        FreeNodeSystem::from_rows(nodes, matrix, vec![Vec::new(); self.rows.len()]).ok()
     }
 
     fn correct(&mut self, voltage: &mut [BigRational]) -> bool {

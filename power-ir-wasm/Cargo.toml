@@ -1,6 +1,6 @@
 [package]
 name = "power-ir-wasm"
-description = "Zero-dependency WASI WebAssembly gate-power and PDN IR-drop runner for the power-ir browser workbench."
+description = "WASI WebAssembly gate-power and PDN IR-drop runner for the power-ir browser workbench."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -14,3 +14,4 @@ path = "src/main.rs"
 
 [dependencies]
 power-ir = { path = "../power-ir" }
+serde_json = { version = "1", features = ["float_roundtrip"] }
