@@ -28,7 +28,9 @@
 //! off the grid therefore ends the run at the last grid point before it, and
 //! a stop time meant as a whole number of steps keeps its last step. A run
 //! needs at most [`MAX_STEPS`] steps. Waveform breakpoints within the same
-//! rounding allowance use their grid time during the solve. A step that
+//! rounding allowance of a whole-step or TR-BDF2 intermediate time use that
+//! time during the solve, and off-grid breakpoints that differ only by
+//! rounding share one time. A step that
 //! straddles an off-grid breakpoint carries a first-order error.
 //!
 //! # Methods
@@ -88,7 +90,9 @@
 //! one-step method stores at the start of a step belongs to the time before
 //! a jump, so a TR-BDF2 step that starts at a jump, the first step
 //! included, is taken with backward Euler instead; this keeps the order of
-//! the method, which would otherwise drop to one at every jump.
+//! the method, which would otherwise drop to one at every jump. Only a jump
+//! of the summed current of a node restarts the method, so splitting a load
+//! into several waveforms does not change the run.
 //!
 //! **Inductive rails.** In a resistively connected component fed only through
 //! inductances, with no capacitance, the supply currents sum to the load.
@@ -96,8 +100,8 @@
 //! differentiating Kirchhoff's current law gives its common voltage through
 //! `sum((Vs - R i - v_node) / L) = dI_load/dt`. Each sample uses the slope
 //! approaching it from the left. The initial sample is the DC operating
-//! point. A step spanning a load jump retains the companion model's voltage
-//! impulse over that step.
+//! point. A step spanning a jump of the component's summed load retains the
+//! companion model's voltage impulse over that step.
 //!
 //! **Droop reference.** A node's droop is its operating-point voltage minus
 //! its lowest voltage, the quantity the transient adds to the IR drop. A
@@ -119,7 +123,10 @@
 //! capacitor and inductor histories before assembly, keeping the tolerance
 //! sensitive to small currents even with large companion conductances. The
 //! correction solve scales currents by a power of two before forming inner
-//! products. The reported residual is evaluated in amperes after rounding
+//! products. A correction also converges when every row's residual is within
+//! the rounding error of evaluating that row, the attainable accuracy across a
+//! small resistance. The DC solution that starts a run is refined the same
+//! way from the current imbalance of every node. The reported residual is evaluated in amperes after rounding
 //! the correction to representable volts, including in the subnormal range.
 //!
 //! # Checks
@@ -184,6 +191,7 @@
 //! and 2.1e-6 V for TR-BDF2, with `ngspice-47`. The test skips when `ngspice`
 //! is not on `PATH`.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -279,26 +287,20 @@ pub struct Waveform {
 impl Waveform {
     /// The current at `time`, taking the later value at a jump, or `None` for an empty waveform.
     pub fn at(&self, time: f64) -> Option<f64> {
-        self.evaluate(time, false, std::convert::identity)
+        self.evaluate(time, false)
     }
 
     /// The current at `time` as the stage that ends there sees it: the
     /// earlier value when a jump falls exactly on `time`, otherwise
     /// [`Waveform::at`]. An empty waveform returns `None`.
     pub fn before(&self, time: f64) -> Option<f64> {
-        self.evaluate(time, true, std::convert::identity)
+        self.evaluate(time, true)
     }
 
-    fn evaluate(
-        &self,
-        time: f64,
-        left_limit: bool,
-        point_time: impl Fn(f64) -> f64,
-    ) -> Option<f64> {
-        let reached = self.points.partition_point(|&(at, _)| {
-            let at = point_time(at);
-            at < time || (!left_limit && at == time)
-        });
+    fn evaluate(&self, time: f64, left_limit: bool) -> Option<f64> {
+        let reached = self
+            .points
+            .partition_point(|&(at, _)| at < time || (!left_limit && at == time));
         if reached == 0 {
             return self.points.first().map(|&(_, amps)| amps);
         }
@@ -306,7 +308,6 @@ impl Waveform {
         let Some(&(at, current)) = self.points.get(reached) else {
             return Some(previous);
         };
-        let (before, at) = (point_time(before), point_time(at));
         if before == time {
             return Some(previous);
         }
@@ -322,48 +323,81 @@ impl Waveform {
         })
     }
 
-    /// L dI/dt on the segment approaching the sample from the left. A jump
-    /// in `[start, end)` instead requires the companion's voltage impulse.
-    fn inductive_drop(&self, start: f64, end: f64, step: f64, inductance: f64) -> Option<f64> {
-        let time = |at| aligned_time(at, step);
-        let next = self.points.partition_point(|&(at, _)| time(at) < end);
-        let prior = &self.points[..next];
-        let first = prior.partition_point(|&(at, _)| time(at) < start);
-        if prior[first..]
-            .windows(2)
-            .any(|p| time(p[0].0) == time(p[1].0) && p[0].1 != p[1].1)
-        {
-            return None;
-        }
-        let (Some(&(ta, a)), Some(&(tb, b))) = (prior.last(), self.points.get(next)) else {
-            return Some(0.0);
+    /// L dI/dt on the segment approaching `end` from the left.
+    fn inductive_drop(&self, end: f64, inductance: f64) -> f64 {
+        let next = self.points.partition_point(|&(at, _)| at < end);
+        let (Some(&(ta, a)), Some(&(tb, b))) = (self.points[..next].last(), self.points.get(next))
+        else {
+            return 0.0;
         };
         if a == b {
-            return Some(0.0);
+            return 0.0;
         }
-        let dt = time(tb) - time(ta);
+        let dt = tb - ta;
         let slope = (b - a) / dt;
-        Some(if slope.is_finite() && slope != 0.0 {
+        if slope.is_finite() && slope != 0.0 {
             inductance * slope
         } else {
             let gain = inductance / dt;
             b * gain - a * gain
-        })
+        }
     }
+}
 
-    fn jump_at(&self, time: f64, step: f64) -> bool {
-        let point_time = |at| aligned_time(at, step);
-        let first = self
-            .points
-            .partition_point(|&(at, _)| point_time(at) < time);
-        self.points
-            .get(first)
-            .is_some_and(|&(at, _)| point_time(at) == time)
-            && self
-                .points
-                .get(first + 1)
-                .is_some_and(|&(at, _)| point_time(at) == time)
+/// The times, in order, at which the summed current of `waveforms` jumps.
+/// Jumps of separate waveforms that cancel to within rounding are no jump, so
+/// the result does not depend on how a load is split into waveforms.
+fn net_jump_times<'a>(waveforms: impl IntoIterator<Item = &'a Waveform>) -> Vec<f64> {
+    let mut changes: Vec<(f64, f64, f64)> = waveforms
+        .into_iter()
+        .flat_map(|waveform| waveform.points.windows(2))
+        .filter(|pair| pair[0].0 == pair[1].0)
+        .map(|pair| (pair[0].0, pair[0].1, pair[1].1))
+        .collect();
+    changes.sort_by(|x, y| x.0.total_cmp(&y.0));
+    changes
+        .chunk_by(|x, y| x.0 == y.0)
+        .filter_map(|group| {
+            let (mut net, mut magnitude) = (Sum::default(), 0.0);
+            for &(_, from, to) in group {
+                net.push(to);
+                net.push(-from);
+                magnitude += from.abs() + to.abs();
+            }
+            (net.total().abs() > 4.0 * f64::EPSILON * magnitude).then_some(group[0].0)
+        })
+        .collect()
+}
+
+/// `dynamics` with every breakpoint on the run's canonical time: a stage time
+/// of the grid when within rounding of one, and one common value for off-grid
+/// times that differ only by rounding.
+fn align(dynamics: &Dynamics, options: &TransientOptions) -> Dynamics {
+    let mut aligned = dynamics.clone();
+    let intermediate = options.method.has_intermediate_stage();
+    let mut times = Vec::new();
+    for waveform in &mut aligned.waveforms {
+        for (at, _) in &mut waveform.points {
+            *at = aligned_time(*at, options.step, intermediate);
+            times.push(*at);
+        }
     }
+    times.sort_by(f64::total_cmp);
+    // `(time, representative)` pairs, ordered by time.
+    let mut merged: Vec<(f64, f64)> = Vec::with_capacity(times.len());
+    for time in times {
+        let representative = match merged.last() {
+            Some(&(_, first)) if time - first <= 4.0 * f64::EPSILON * time => first,
+            _ => time,
+        };
+        merged.push((time, representative));
+    }
+    for waveform in &mut aligned.waveforms {
+        for (at, _) in &mut waveform.points {
+            *at = merged[merged.partition_point(|&(time, _)| time < *at)].1;
+        }
+    }
+    aligned
 }
 
 /// The dynamic parts of a PDN for a transient run.
@@ -957,6 +991,8 @@ struct InductiveIsland {
     nodes: Vec<usize>,
     supplies: Vec<usize>,
     loads: Vec<usize>,
+    /// Times at which the summed load of the component jumps.
+    jumps: Vec<f64>,
     /// Smallest inductance and sum of L_min / L_j, used to normalize
     /// inverse-inductance weights without first forming 1 / L_j.
     min_inductance: f64,
@@ -1010,28 +1046,23 @@ impl InductiveIsland {
                 .map(|&k| dynamics.supplies[k].inductance);
             island.min_inductance = inductances.clone().fold(f64::INFINITY, f64::min);
             island.weight_sum = inductances.map(|l| island.min_inductance / l).sum();
+            island.jumps = net_jump_times(island.loads.iter().map(|&k| &dynamics.waveforms[k]));
         }
         islands
     }
 
-    fn recover_voltage(
-        &self,
-        dynamics: &Dynamics,
-        state: &mut State,
-        start: f64,
-        end: f64,
-        step: f64,
-    ) {
+    fn recover_voltage(&self, dynamics: &Dynamics, state: &mut State, start: f64, end: f64) {
+        // A net load jump in `[start, end)` keeps the companion's impulse.
+        let first = self.jumps.partition_point(|&at| at < start);
+        if self.jumps.get(first).is_some_and(|&at| at < end) {
+            return;
+        }
         // Solve sum((Vs_j - R_j i_j - v_j)/L_j) = I' for the reference
         // node's voltage. The resistive drops v_j - v_ref are already known.
         let reference = state.volts[self.nodes[0]];
         let mut voltage = Sum::default();
         for &k in &self.loads {
-            let Some(drop) =
-                dynamics.waveforms[k].inductive_drop(start, end, step, self.min_inductance)
-            else {
-                return;
-            };
+            let drop = dynamics.waveforms[k].inductive_drop(end, self.min_inductance);
             voltage.push(-drop / self.weight_sum);
         }
         for &k in &self.supplies {
@@ -1345,16 +1376,12 @@ impl<'a> Run<'a> {
         }
     }
 
-    /// The stage loads, evaluated with the run's grid alignment.
-    fn waveform_currents(&self, time: f64, step: f64) -> Vec<f64> {
+    /// The stage loads: a stage ending at a jump sees the earlier value.
+    fn waveform_currents(&self, time: f64) -> Vec<f64> {
         self.dynamics
             .waveforms
             .iter()
-            .map(|waveform| {
-                waveform
-                    .evaluate(time, true, |at| aligned_time(at, step))
-                    .expect("validated nonempty waveform")
-            })
+            .map(|waveform| waveform.before(time).expect("validated nonempty waveform"))
             .collect()
     }
 
@@ -1739,6 +1766,7 @@ impl Model {
     ) -> Result<TransientResult, TransientError> {
         validate(self, dynamics, options, probes)?;
         let steps = step_count(options)?;
+        let dynamics = &align(dynamics, options);
         let operating = operating_point(self, dynamics, &options.solve)?;
         let initial = operating_state(dynamics, &operating);
         let layout = Layout::new(self, dynamics);
@@ -1777,11 +1805,21 @@ impl Model {
         };
         let step = options.step;
         let inductive_islands = InductiveIsland::find(self, dynamics);
+        // TR-BDF2 restarts where the net current of some node jumps.
+        let mut loads: BTreeMap<usize, Vec<&Waveform>> = BTreeMap::new();
+        for waveform in &dynamics.waveforms {
+            loads
+                .entry(waveform.node.index())
+                .or_default()
+                .push(waveform);
+        }
+        let mut restarts: Vec<f64> = loads.into_values().flat_map(net_jump_times).collect();
+        restarts.sort_by(f64::total_cmp);
         for n in 0..steps {
             let (t0, t1) = (n as f64 * step, (n as f64 + 1.0) * step);
             let stages = tr_bdf2
                 .as_mut()
-                .filter(|_| !dynamics.waveforms.iter().any(|w| w.jump_at(t0, step)));
+                .filter(|_| restarts.binary_search_by(|at| at.total_cmp(&t0)).is_err());
             if stages.is_some() {
                 run.accumulate(WEIGHT_START * step);
             }
@@ -1792,12 +1830,12 @@ impl Model {
                                coefficients,
                                weight|
              -> Result<State, TransientError> {
-                let currents = run.waveform_currents(time, step);
+                let currents = run.waveform_currents(time);
                 let (mut next, converged) = stage
                     .advance(&run, latest, earlier, &currents, &options.solve)
                     .map_err(|source| TransientError::StepFailed { step: n, source })?;
                 for island in &inductive_islands {
-                    island.recover_voltage(dynamics, &mut next, t0, time, step);
+                    island.recover_voltage(dynamics, &mut next, t0, time);
                 }
                 run.record(&converged);
                 run.account(
@@ -1873,7 +1911,64 @@ fn operating_point(
     }
     augmented
         .solve(solve)
+        .and_then(|operating| refine(&augmented, operating, solve))
         .map_err(|source| TransientError::OperatingPoint { source })
+}
+
+/// Largest number of corrections [`refine`] applies.
+const REFINEMENTS: usize = 4;
+
+/// Refines a DC solution from the current imbalance of every node. The DC
+/// tolerance is relative to the whole right-hand side, which stiff pads can
+/// make large enough to hide the error of a weakly connected node; the
+/// transient would report that error as droop.
+fn refine(
+    model: &Model,
+    mut operating: DcSolution,
+    solve: &SolveOptions,
+) -> Result<DcSolution, SolveError> {
+    let layout = Layout::new(model, &Dynamics::default());
+    let rows = base_equations(model, &layout).rows;
+    let (matrix, _, diagonal) = stamp(rows, vec![Vec::new(); layout.unknowns])?;
+    for _ in 0..REFINEMENTS {
+        let volts = |node: NodeId| operating.voltages[node.index()].1;
+        let mut leaving = vec![Sum::default(); layout.unknowns];
+        for branch in model.branches() {
+            let amps = (volts(branch.a) - volts(branch.b)) / branch.resistance;
+            add_current(&mut leaving, layout.row_of[branch.a.index()], amps);
+            add_current(&mut leaving, layout.row_of[branch.b.index()], -amps);
+        }
+        for pad in model.pads() {
+            if let Pad::Thevenin {
+                node,
+                volts: source,
+                resistance,
+            } = *pad
+            {
+                let amps = (volts(node) - source) / resistance;
+                add_current(&mut leaving, layout.row_of[node.index()], amps);
+            }
+        }
+        for tap in model.current_taps() {
+            add_current(&mut leaving, layout.row_of[tap.node.index()], tap.current);
+        }
+        let rhs: Vec<f64> = leaving.into_iter().map(|sum| -sum.total()).collect();
+        let converged = solve_correction(&matrix, &rhs, &diagonal, solve)?;
+        let mut changed = false;
+        for ((_, volts), &row) in operating.voltages.iter_mut().zip(&layout.row_of) {
+            if let Some(row) = row {
+                let next = *volts + converged.solution[row];
+                changed |= next != *volts;
+                *volts = next;
+            }
+        }
+        if !changed {
+            break;
+        }
+        operating.iterations += converged.iterations;
+        operating.residual_norm = converged.residual_norm;
+    }
+    Ok(operating)
 }
 
 /// The state at the operating point: capacitances charged to their node and
@@ -2036,10 +2131,20 @@ fn grid_index(ratio: f64) -> Option<f64> {
     ((nearest - ratio).abs() <= 4.0 * f64::EPSILON * ratio.max(1.0)).then_some(nearest)
 }
 
-fn aligned_time(time: f64, step: f64) -> f64 {
-    grid_index(time / step)
-        .filter(|&index| index <= MAX_STEPS as f64)
-        .map_or(time, |index| index * step)
+/// `time` as the run computes the stage time it is within rounding of: a
+/// whole step `n * step` or, with `intermediate`, `(n + gamma) * step`.
+fn aligned_time(time: f64, step: f64, intermediate: bool) -> f64 {
+    let ratio = time / step;
+    let in_run = |index: f64| (0.0..=MAX_STEPS as f64).contains(&index);
+    if let Some(index) = grid_index(ratio).filter(|&n| in_run(n)) {
+        return index * step;
+    }
+    let n = (ratio - GAMMA).round();
+    let close = (n + GAMMA - ratio).abs() <= 4.0 * f64::EPSILON * ratio.max(1.0);
+    if intermediate && close && in_run(n) {
+        return (n + GAMMA) * step;
+    }
+    time
 }
 
 #[cfg(test)]

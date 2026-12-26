@@ -7,7 +7,7 @@
 //! tolerance or the iteration budget expires, the solver recomputes the true
 //! residual `i - G v` and uses it to decide convergence.
 //!
-//! [`stamp`] and [`conjugate_gradient`] are the pieces the transient solve in
+//! [`stamp`] and [`solve_correction`] are the pieces the transient solve in
 //! [`super::transient`] reuses for its companion-model systems, which have
 //! the same symmetric positive-definite form and a right-hand side that
 //! changes with every stage.
@@ -72,6 +72,20 @@ impl Csr {
         (0..self.rows())
             .map(|row| self.row(row).map(|(col, value)| value * x[col]).sum())
             .collect()
+    }
+
+    /// Whether each entry of `residual` is within the rounding error of
+    /// evaluating `rhs - A x` in its row. Judging rows separately keeps a
+    /// stiff row from excusing the error of a weak one.
+    fn at_rounding(&self, rhs: &[f64], x: &[f64], residual: &[f64]) -> bool {
+        (0..self.rows()).all(|row| {
+            let (terms, magnitude) = self
+                .row(row)
+                .fold((1.0, rhs[row].abs()), |(terms, sum), (col, value)| {
+                    (terms + 1.0, sum + (value * x[col]).abs())
+                });
+            residual[row].abs() <= terms * f64::EPSILON * magnitude
+        })
     }
 
     fn residual(&self, rhs: &[f64], x: &[f64]) -> Vec<f64> {
@@ -184,6 +198,7 @@ impl FreeNodeSystem {
             &self.diagonal,
             tolerance,
             max_iterations,
+            false,
         )
     }
 }
@@ -221,13 +236,15 @@ pub(crate) fn stamp(
 
 /// Jacobi-preconditioned conjugate gradient from a zero initial guess over a
 /// symmetric positive-definite matrix. Returns the unknowns in row order with
-/// the true residual norm and the right-hand-side norm.
-pub(crate) fn conjugate_gradient(
+/// the true residual norm and the right-hand-side norm. With `accept_rounding`
+/// a solution whose every residual is at rounding level also converges.
+fn conjugate_gradient(
     matrix: &Csr,
     rhs: &[f64],
     diagonal: &[f64],
     tolerance: f64,
     max_iterations: usize,
+    accept_rounding: bool,
 ) -> Result<Converged, SolveError> {
     let n = matrix.rows();
     let rhs_norm = norm2(rhs);
@@ -252,7 +269,7 @@ pub(crate) fn conjugate_gradient(
             if !is_finite(&true_r) || !true_norm.is_finite() {
                 return Err(breakdown(iterations));
             }
-            if true_norm <= threshold {
+            if true_norm <= threshold || (accept_rounding && matrix.at_rounding(rhs, &x, &true_r)) {
                 return Ok(Converged {
                     solution: x,
                     iterations,
@@ -327,6 +344,7 @@ pub(super) fn solve_correction(
         diagonal,
         options.tolerance,
         options.max_iterations,
+        true,
     );
     match result {
         Ok(mut solved) => {

@@ -1608,3 +1608,120 @@ fn assert_error(actual: Result<TransientResult, TransientError>, expected: Trans
         "got {actual:?}, expected {expected:?}"
     );
 }
+
+#[test]
+fn stiff_pads_do_not_leave_droop_on_an_unloaded_weak_node() {
+    let mut model = Model::new();
+    let a = model.add_node("a");
+    let b = model.add_node("b");
+    let w = model.add_node("w");
+    model
+        .add_thevenin_pad(a, 1.0, 1e-6)
+        .add_thevenin_pad(b, 1.0, 1e-6)
+        .add_segment(a, b, 1e-6)
+        .add_thevenin_pad(w, 1.0, 2e6)
+        .add_segment(a, w, 6e6);
+    let mut with_capacitor = Dynamics::new();
+    with_capacitor.add_capacitor(w, 1e-15, 0.0);
+    for dynamics in [Dynamics::new(), with_capacitor] {
+        for method in METHODS {
+            let trace = samples(&model, &dynamics, &options(method, 1e-10, 1e-8), w);
+            for (time, volts) in trace {
+                assert!((volts - 1.0).abs() < 1e-12, "{method} {time}: {volts}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_milliohm_segment_on_an_inductive_rail_matches_the_folded_supply() {
+    let ramp = [(0.0, 0.0), (1e-9, 0.1)];
+    let mut model = Model::new();
+    let bump = model.add_node("bump");
+    let load = model.add_node("load");
+    model.add_segment(bump, load, 1e-3);
+    let mut dynamics = Dynamics::new();
+    dynamics
+        .add_supply(bump, 1.0, 0.1, 1e-9)
+        .add_waveform(load, ramp);
+    let mut folded = Model::new();
+    let only = folded.add_node("load");
+    let mut folded_dynamics = Dynamics::new();
+    folded_dynamics
+        .add_supply(only, 1.0, 0.101, 1e-9)
+        .add_waveform(only, ramp);
+    for method in METHODS {
+        let options = options(method, 1e-10, 3e-9);
+        let trace = samples(&model, &dynamics, &options, load);
+        let expected = samples(&folded, &folded_dynamics, &options, only);
+        assert_eq!(trace.len(), expected.len());
+        for (&(time, volts), &(_, reference)) in trace.iter().zip(&expected) {
+            assert!((volts - reference).abs() < 1e-9, "{method} {time}: {volts}");
+        }
+        let minimum = trace.iter().map(|s| s.1).fold(f64::INFINITY, f64::min);
+        assert!((minimum - 0.8899).abs() < 1e-9, "{method}: {minimum}");
+    }
+}
+
+#[test]
+fn splitting_a_load_between_taps_does_not_change_the_rail() {
+    let mut model = Model::new();
+    let rail = model.add_node("rail");
+    let a = 1e-9 / 3.0;
+    let b = a + 1e-9;
+    let rail_with = |waveforms: &[Vec<(f64, f64)>]| {
+        let mut dynamics = Dynamics::new();
+        dynamics.add_supply(rail, 1.0, 0.1, 1e-9);
+        for points in waveforms {
+            dynamics.add_waveform(rail, points.clone());
+        }
+        dynamics
+    };
+    let single = rail_with(&[vec![(0.0, 0.1), (a, 0.1), (b, 0.2)]]);
+    // The second switch time also written one rounding error later.
+    for switched_on in [a, a.next_up()] {
+        let split = rail_with(&[
+            vec![(0.0, 0.1), (a, 0.1), (a, 0.0)],
+            vec![(0.0, 0.0), (switched_on, 0.0), (switched_on, 0.1), (b, 0.2)],
+        ]);
+        // 1 ps leaves `a` off the grid; `a / 4` puts it on the grid.
+        for step in [1e-12, a / 4.0] {
+            for method in METHODS {
+                let options = options(method, step, 2e-9);
+                let expected = samples(&model, &single, &options, rail);
+                let trace = samples(&model, &split, &options, rail);
+                assert_eq!(trace.len(), expected.len());
+                for (&(time, volts), &(_, reference)) in trace.iter().zip(&expected) {
+                    assert!(
+                        (volts - reference).abs() < 1e-12,
+                        "{method} {step} {time}: {volts} vs {reference}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn intermediate_stage_jumps_align_however_the_time_is_written() {
+    let h = 1e-10;
+    let trace_with_jump_at = |at: f64| {
+        let (model, mut dynamics, rail) = rc_step(0.1, 1e-9, 0.0, 0.0);
+        dynamics.waveforms.clear();
+        dynamics.add_waveform(rail, [(0.0, 0.0), (at, 0.0), (at, 1.0)]);
+        samples(
+            &model,
+            &dynamics,
+            &options(Method::TrBdf2, h, 4.0 * h),
+            rail,
+        )
+    };
+    let expected = trace_with_jump_at((2.0 + GAMMA) * h);
+    let trace = trace_with_jump_at(2.0 * h + GAMMA * h);
+    assert_eq!(trace, expected);
+    let at_jump = trace
+        .iter()
+        .find(|s| s.0 == (2.0 + GAMMA) * h)
+        .expect("intermediate sample");
+    assert_eq!(at_jump.1, 1.0);
+}
