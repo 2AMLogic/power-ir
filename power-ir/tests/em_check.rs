@@ -1,0 +1,334 @@
+//! Analytical checks and end-to-end tests for `power-ir check`.
+
+use std::io::Write;
+use std::process::{Command, Output, Stdio};
+
+use power_ir::em::{Basis, BranchSpec, Check, Geometry, Statistic, Status};
+use power_ir::pdn::{Model, SolveOptions};
+use serde_json::{json, Value};
+
+fn input() -> Value {
+    json!({
+        "nodes": ["source", "load"],
+        "pads": [{"node": 0, "volts": 1.0}],
+        "taps": [{"node": 1, "current_a": 0.25}],
+        "branches": [{
+            "from": 0, "to": 1, "resistance_ohm": 1.0,
+            "em": {"layer": "M1", "geometry": {"cross_um": 2.0}}
+        }],
+        "check": {
+            "supply_volts": 1.25, "operating_k": 300.0, "max_violations": 2,
+            "layers": {
+                "M1": {"basis": "ma_per_um", "dc": 125.0,
+                       "reference_k": 300.0, "activation_ev": 0.6, "exponent": 2.0}
+            }
+        }
+    })
+}
+
+fn run(input: &str) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_power-ir"))
+        .arg("check")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+fn report(input: &Value, code: i32) -> Value {
+    let output = run(&input.to_string());
+    assert_eq!(output.status.code(), Some(code), "{output:?}");
+    assert!(output.stderr.is_empty());
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn cli_reports_ir_but_only_em_controls_status() {
+    let mut model = Model::new();
+    let a = model.add_node("source");
+    let b = model.add_node("load");
+    model
+        .add_ideal_pad(a, 1.0)
+        .add_segment(a, b, 1.0)
+        .add_current_sink(b, 0.25);
+    let dc = model.solve(&SolveOptions::default()).unwrap();
+    let ir = model.ir_drop_report(&dc, 1.25, 0).unwrap();
+    let mut data = input();
+    let pass = report(&data, 0);
+    assert_eq!(pass["worst_drop"], json!(ir.worst_drop));
+    assert_eq!(pass["worst_drop"]["drop_mv"], 500.0);
+    assert_eq!(pass["status"], "pass");
+    assert_eq!(pass["worst_em_ratio"], 1.0);
+    assert_eq!(pass["total_violations"], 0);
+    assert_eq!(pass["hotspots"], json!([]));
+
+    data["check"]["layers"]["M1"]["dc"] = json!(62.5);
+    let fail = report(&data, 1);
+    assert_eq!(fail["status"], "fail");
+    assert_eq!(fail["worst_em_ratio"], 2.0);
+    assert_eq!(fail["total_violations"], 1);
+    assert_eq!(
+        fail["hotspots"],
+        json!([{
+            "branch_index": 0, "kind": "metal", "layer": "M1", "statistic": "dc",
+            "current_a": 0.25, "current_limit_a": 0.125, "margin_a": -0.125, "ratio": 2.0
+        }])
+    );
+}
+
+fn metal() -> (Model, Check, BranchSpec) {
+    // Exact binary fractions on ideal pads avoid solve tolerances at the limit.
+    let mut model = Model::new();
+    let a = model.add_node("a");
+    let b = model.add_node("b");
+    model
+        .add_ideal_pad(a, 1.0)
+        .add_ideal_pad(b, 0.75)
+        .add_segment(a, b, 1.0);
+    let mut data = input();
+    let check = serde_json::from_value(data["check"].take()).unwrap();
+    let spec = serde_json::from_value(data["branches"][0]["em"].take()).unwrap();
+    (model, check, spec)
+}
+
+#[test]
+fn cross_section_direction_and_one_step_over_the_limit() {
+    let (model, mut check, spec) = metal();
+    let mut reversed = Model::new();
+    let a = reversed.add_node("a");
+    let b = reversed.add_node("b");
+    reversed
+        .add_ideal_pad(a, 1.0)
+        .add_ideal_pad(b, 0.75)
+        .add_segment(b, a, 1.0);
+    let layer = check.layers.get_mut("M1").unwrap();
+    layer.basis = Basis::Density { thickness_um: 0.25 };
+    // 2 um * 0.25 um * 0.5 A/um^2 = 0.25 A.
+    layer.dc = 0.5;
+    let analyze = |model: &Model, check: &Check| {
+        let dc = model.solve(&SolveOptions::default()).unwrap();
+        check
+            .analyze(model, &dc, std::slice::from_ref(&spec))
+            .unwrap()
+    };
+    let exact = analyze(&model, &check);
+    assert_eq!(exact.status, Status::Pass);
+    assert_eq!(exact.worst_em_ratio, Some(1.0));
+    check.layers.get_mut("M1").unwrap().dc = 0.5_f64.next_down();
+    let over = analyze(&model, &check);
+    assert_eq!(over.status, Status::Fail);
+    assert_eq!(over.hotspots[0].ratio, 1.0_f64.next_up());
+    assert_eq!(over, analyze(&reversed, &check));
+}
+
+#[test]
+fn via_array_shares_current_equally() {
+    let mut data = input();
+    let branch = &mut data["branches"][0];
+    branch["em"] = json!({"layer":"V1", "geometry":{"n_cuts":1}});
+    data["check"]["layers"] = json!({
+        "V1": {"basis":"a_per_cut", "dc":0.03125,
+               "reference_k":300.0, "activation_ev":0.6, "exponent":2.0}
+    });
+    for (cuts, ratio) in [(1, 8.0), (4, 2.0), (8, 1.0)] {
+        data["branches"][0]["em"]["geometry"]["n_cuts"] = json!(cuts);
+        let result = report(&data, i32::from(ratio > 1.0));
+        assert_eq!(result["worst_em_ratio"], ratio);
+        if ratio > 1.0 {
+            assert_eq!(result["hotspots"][0]["kind"], "via");
+        }
+    }
+    // Eight cuts carry the load exactly at 300 K, but fail at 330 K.
+    data["check"]["operating_k"] = json!(330.0);
+    let hot = report(&data, 1);
+    assert!((hot["worst_em_ratio"].as_f64().unwrap() - 1.0 / 0.3482076809518628).abs() < 1e-13);
+}
+
+#[test]
+fn blacks_law_scales_all_limits_at_fixed_lifetime() {
+    let (model, mut check, mut spec) = metal();
+    let dc = model.solve(&SolveOptions::default()).unwrap();
+    let rule = check.layers.get_mut("M1").unwrap();
+    rule.rms = Some(250.0);
+    rule.peak = Some(500.0);
+    spec.rms_a = Some(0.5);
+    spec.peak_a = Some(1.0);
+    check.max_violations = 3;
+    // E_a = 0.6 eV and n = 2 give E_a/(n k) = 3481.3554... K.
+    // Exponents relative to 300 K are -1.05495619... and +1.28939090...
+    for (temp, scale) in [
+        (300.0, 1.0),
+        (330.0, 0.3482076809518628),
+        (270.0, 3.630574507905152),
+    ] {
+        check.operating_k = temp;
+        let result = check
+            .analyze(&model, &dc, std::slice::from_ref(&spec))
+            .unwrap();
+        assert!((result.worst_em_ratio.unwrap() - 1.0 / scale).abs() < 1e-13);
+        if temp == 330.0 {
+            assert_eq!(result.total_violations, 3);
+            for (i, statistic) in [Statistic::Dc, Statistic::Rms, Statistic::Peak]
+                .into_iter()
+                .enumerate()
+            {
+                let hit = &result.hotspots[i];
+                assert_eq!(hit.statistic, statistic);
+                assert!((hit.current_limit_a - hit.current_a * scale).abs() < 1e-14);
+            }
+        } else {
+            assert_eq!(result.status, Status::Pass);
+        }
+    }
+}
+
+#[test]
+fn only_supplied_statistics_with_matching_limits_are_checked() {
+    let mut data = input();
+    data["check"]["layers"]["M1"]["rms"] = json!(62.5);
+    data["check"]["layers"]["M1"]["peak"] = json!(31.25);
+    assert_eq!(report(&data, 0)["worst_em_ratio"], 1.0);
+    data["branches"][0]["em"]["rms_a"] = json!(0.375);
+    let rms = report(&data, 1);
+    assert_eq!(rms["total_violations"], 1);
+    assert_eq!(rms["hotspots"][0]["statistic"], "rms");
+    assert_eq!(rms["worst_em_ratio"], 3.0);
+    data["branches"][0]["em"]["peak_a"] = json!(0.5);
+    data["check"]["layers"]["M1"]
+        .as_object_mut()
+        .unwrap()
+        .remove("rms");
+    let peak = report(&data, 1);
+    assert_eq!(peak["total_violations"], 1);
+    assert_eq!(peak["hotspots"][0]["statistic"], "peak");
+    assert_eq!(peak["worst_em_ratio"], 8.0);
+}
+
+#[test]
+fn rank_all_branches_before_applying_even_a_zero_cap() {
+    let mut data = input();
+    data["pads"] = json!([{"node":0, "volts":1.0}, {"node":1, "volts":0.5}]);
+    data["taps"] = json!([]);
+    data["check"]["layers"]["M2"] = data["check"]["layers"]["M1"].clone();
+    data["branches"] = json!(vec![data["branches"][0].clone(); 20]);
+    for i in [0, 19] {
+        data["branches"][i]["em"]["layer"] = json!("M2");
+    }
+    // The last edge has double the current. All the others tie.
+    data["branches"][19]["resistance_ohm"] = json!(0.5);
+    for cap in [3, 1, 0] {
+        data["check"]["max_violations"] = json!(cap);
+        let first = run(&data.to_string());
+        assert_eq!(first.status.code(), Some(1), "{first:?}");
+        assert_eq!(first.stdout, run(&data.to_string()).stdout);
+        let result: Value = serde_json::from_slice(&first.stdout).unwrap();
+        assert_eq!(result["status"], "fail");
+        assert_eq!(result["max_violations"], cap);
+        assert_eq!(result["truncated"], true);
+        assert_eq!(result["worst_em_ratio"], 4.0);
+        assert_eq!(result["total_violations"], 20);
+        let hits = result["hotspots"].as_array().unwrap();
+        assert_eq!(hits.len(), cap);
+        for (hit, expected) in hits.iter().zip([19, 1, 2]) {
+            assert_eq!(hit["branch_index"], expected);
+        }
+    }
+    data["branches"][19]["em"]["layer"] = json!("unknown");
+    invalid(&data.to_string(), "unknown");
+}
+
+fn invalid(input: &str, element: &str) {
+    let output = run(input);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(output.stdout.is_empty());
+    let diagnostic: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert!(
+        diagnostic["error"].as_str().unwrap().contains(element),
+        "{diagnostic}"
+    );
+}
+
+#[test]
+fn cli_rejects_bad_or_uncheckable_elements() {
+    for (field, bad, element) in [
+        ("/check/operating_k", json!(0), "operating_k"),
+        ("/check/operating_k", json!(1.0), "M1"), // factor underflows
+        ("/check/layers/M1/reference_k", json!(-1), "M1"),
+        ("/check/layers/M1/exponent", json!(0), "M1"),
+        ("/check/layers/M1/dc", json!(0), "M1"),
+        (
+            "/check/layers/M1/basis",
+            json!({"a_per_um2":{"thickness_um":0}}),
+            "M1",
+        ),
+        ("/branches/0/em/geometry", json!({"cross_um":0}), "branch 0"),
+        ("/branches/0/em/geometry", json!({"n_cuts":1}), "branch 0"),
+        ("/branches/0/em/layer", json!("M9"), "M9"),
+        ("/branches/0/to", json!(42), "branch 0"),
+        ("/pads", json!([]), "supply pad"),
+    ] {
+        let mut data = input();
+        *data.pointer_mut(field).unwrap() = bad;
+        invalid(&data.to_string(), element);
+    }
+    let mut data = input();
+    data["check"]["layers"]["M1"]["basis"] = json!("a_per_cut");
+    data["branches"][0]["em"]["geometry"] = json!({"n_cuts":0});
+    invalid(&data.to_string(), "branch 0");
+    data["branches"][0]["em"]
+        .as_object_mut()
+        .unwrap()
+        .remove("geometry");
+    invalid(&data.to_string(), "branches[0]");
+    invalid(&input().to_string().replace("125.0", "1e999"), "M1");
+    invalid(&format!("{} {{}}", input()), "trailing");
+}
+
+#[test]
+fn empty_network_and_idle_wire_have_distinct_maxima() {
+    let mut data = input();
+    data["taps"] = json!([]);
+    data["pads"][0]["resistance_ohm"] = json!(1.0);
+    let idle = report(&data, 0);
+    assert_eq!(idle["worst_em_ratio"], 0.0);
+    assert_eq!(idle["truncated"], false);
+    data["nodes"] = json!([]);
+    data["pads"] = json!([]);
+    data["branches"] = json!([]);
+    let empty = report(&data, 0);
+    assert_eq!(empty["worst_em_ratio"], Value::Null);
+    assert_eq!(empty["worst_drop"], Value::Null);
+}
+
+#[test]
+fn library_rejects_partial_coverage_and_non_finite_data() {
+    let (model, mut check, mut spec) = metal();
+    let solution = model.solve(&SolveOptions::default()).unwrap();
+    let error = |check: &Check, specs: &[BranchSpec]| {
+        check
+            .analyze(&model, &solution, specs)
+            .unwrap_err()
+            .to_string()
+    };
+    assert!(error(&check, &[]).contains("branch 0"));
+    assert!(error(&check, &[spec.clone(), spec.clone()]).contains("branch 1"));
+    let width = spec.geometry;
+    for bad in [Geometry::Width(f64::NAN), Geometry::Cuts(2)] {
+        spec.geometry = bad;
+        assert!(error(&check, &[spec.clone()]).contains("branch 0"));
+    }
+    spec.geometry = width;
+    spec.rms_a = Some(f64::INFINITY);
+    assert!(error(&check, &[spec.clone()]).contains("branch 0"));
+    spec.rms_a = None;
+    check.layers.get_mut("M1").unwrap().peak = Some(f64::NAN);
+    assert!(error(&check, &[spec]).contains("M1"));
+}
