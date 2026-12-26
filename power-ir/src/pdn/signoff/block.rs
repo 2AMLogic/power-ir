@@ -12,6 +12,11 @@ use num_traits::{Signed, Zero};
 use super::{exact, rounded, Resistor};
 use crate::pdn::solve::FreeNodeSystem;
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static ALLOW_EXACT_ELIMINATION: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
 pub(super) struct Row {
     pub diagonal: BigRational,
     // G_ii V_i = rhs_i + sum(g_ij V_j), with positive mutual conductances.
@@ -24,17 +29,19 @@ pub(super) struct Block {
     system: Option<FreeNodeSystem>,
     residual: Vec<BigRational>,
     bound: BigRational,
-    corrections: usize,
+    corrections_left: usize,
 }
 
 impl Block {
     pub(super) fn new(rows: BTreeMap<usize, Row>, voltage: &[BigRational]) -> Self {
+        // A single free node needs only one division in the exact solve.
+        let corrections_left = if rows.len() > 1 { 3 } else { 0 };
         let mut block = Self {
             rows,
             system: None,
             residual: Vec::new(),
             bound: BigRational::zero(),
-            corrections: 0,
+            corrections_left,
         };
         block.update_residual(voltage);
         block
@@ -63,25 +70,30 @@ impl Block {
         self.bound = peak * BigRational::from_integer(self.rows.len().into());
     }
 
-    pub(super) fn current(&mut self, edge: &Resistor, voltage: &mut [BigRational]) -> f64 {
-        loop {
-            let center = edge.current(voltage);
-            if self.bound.is_zero() {
-                return rounded(&center);
-            }
-            let low = rounded(&(&center - &self.bound));
-            if low == rounded(&(&center + &self.bound)) {
-                return low;
-            }
-            // A single unknown costs one exact division. In larger blocks
-            // try sparse corrections first. At a rounding midpoint even an
-            // arbitrarily small nonzero interval may need an exact solve.
-            if self.rows.len() > 1 && self.corrections < 3 && self.correct(voltage) {
-                self.corrections += 1;
-            } else {
-                self.finish_exact(voltage);
-            }
+    pub(super) fn bounds(&self, edge: &Resistor, voltage: &[BigRational]) -> (f64, f64) {
+        let center = edge.current(voltage).abs();
+        if self.bound.is_zero() {
+            let magnitude = rounded(&center);
+            return (magnitude, magnitude);
         }
+        // Project the exact error interval onto nonnegative binary64
+        // magnitudes. Rounding to nearest is monotone at both endpoints.
+        (
+            rounded(&(&center - &self.bound)).max(0.0).abs(),
+            rounded(&(center + &self.bound)),
+        )
+    }
+
+    pub(super) fn try_correction(&mut self, voltage: &mut [BigRational]) -> bool {
+        if self.corrections_left == 0 {
+            return false;
+        }
+        self.corrections_left -= 1;
+        if self.correct(voltage) {
+            return true;
+        }
+        self.corrections_left = 0;
+        false
     }
 
     fn correction_system(&self) -> Option<FreeNodeSystem> {
@@ -135,7 +147,13 @@ impl Block {
         true
     }
 
-    fn finish_exact(&mut self, voltage: &mut [BigRational]) {
+    pub(super) fn finish_exact(&mut self, voltage: &mut [BigRational]) {
+        #[cfg(test)]
+        assert!(
+            ALLOW_EXACT_ELIMINATION.get(),
+            "unexpected exact elimination of {} free nodes",
+            self.rows.len()
+        );
         let mut rows = std::mem::take(&mut self.rows);
         // Eliminate the least-connected unknown first to limit fill. Each
         // pivot is positive because the grounded block is positive definite.
@@ -168,6 +186,7 @@ impl Block {
             voltage[node] = rhs / row.diagonal;
         }
         self.bound = BigRational::zero();
+        self.corrections_left = 0;
         self.system = None;
         self.residual.clear();
     }

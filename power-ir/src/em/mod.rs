@@ -3,8 +3,9 @@
 //! [`Check::analyze`] takes signed DC currents from [`Model::currents`].
 //! For the sole feed to a pad-free region it uses the net tap current,
 //! which avoids losing precision in the difference of solved node voltages.
-//! Mesh currents that can affect the verdict, maximum or hotspot list are
-//! refined to binary64 precision. Each layer limit is checked against the current
+//! Mesh current bounds can settle a branch's contribution to the report.
+//! Currents still needed for the verdict, maximum or hotspot list are rounded
+//! to binary64 precision. Each layer limit is checked against the current
 //! magnitude, using optional RMS and peak measurements only when provided.
 //! A violation is one branch and statistic over its limit. IR drop is informational.
 
@@ -106,6 +107,29 @@ impl Report {
     /// One line of JSON with fields in declaration order.
     pub fn to_json(&self) -> String {
         serde_json::to_string(self).expect("a signoff report serializes")
+    }
+
+    // A branch's lower ratio is also a lower bound on the report maximum.
+    // A non-finite bound is left for check_current to diagnose.
+    fn bound_worst_ratio(&mut self, lower: f64, limit: f64) {
+        let ratio = lower / limit;
+        if ratio.is_finite() {
+            self.worst_em_ratio = Some(self.worst_em_ratio.unwrap_or(0.0).max(ratio));
+        }
+    }
+
+    // Return a current that produces the same report for every value in the
+    // interval. A listed hotspot needs the rounded current itself.
+    fn dc_current_from_bounds(&self, (lower, upper): (f64, f64), limit: f64) -> Option<f64> {
+        if lower == upper {
+            return Some(lower);
+        }
+        let verdict_known = upper <= limit || (lower > limit && self.max_violations == 0);
+        let upper_ratio = upper / limit;
+        let ratio_known = upper_ratio.is_finite()
+            && (lower / limit == upper_ratio
+                || self.worst_em_ratio.is_some_and(|max| upper_ratio <= max));
+        (verdict_known && ratio_known).then_some(lower)
     }
 
     fn check_current(
@@ -243,8 +267,7 @@ impl Check {
             truncated: false,
             hotspots: Vec::new(),
         };
-        let mut dc_limits = Vec::with_capacity(specs.len());
-        let mut max_lower_ratio = 0.0_f64;
+        let mut dc_candidates = Vec::with_capacity(specs.len());
         for (index, spec) in specs.iter().enumerate() {
             let error = |reason: &str| CheckError::branch(index, spec, reason);
             let rule = rules.get(&spec.layer).ok_or_else(|| error("no rule"))?;
@@ -256,8 +279,8 @@ impl Check {
             };
             let dc_limit = limit_a(&rule.dc)?;
             let (lower, upper) = currents.bounds(index);
-            max_lower_ratio = max_lower_ratio.max(lower / dc_limit);
-            dc_limits.push((dc_limit, upper));
+            report.bound_worst_ratio(lower, dc_limit);
+            dc_candidates.push((index, dc_limit, upper));
             for (statistic, current, limit) in [
                 (Statistic::Rms, spec.rms_a, &rule.rms),
                 (Statistic::Peak, spec.peak_a, &rule.peak),
@@ -269,17 +292,34 @@ impl Check {
                 }
             }
         }
-        // Use bounds from every branch before refining any DC current. A
-        // passing branch strictly below the design-wide lower bound cannot set
-        // the maximum. Ties can be skipped once the report has that ratio.
-        for (index, (spec, (limit, upper))) in specs.iter().zip(dc_limits).enumerate() {
-            let upper_ratio = upper / limit;
-            let cannot_set_max = upper_ratio < max_lower_ratio
-                || report.worst_em_ratio.is_some_and(|max| upper_ratio <= max);
-            if upper <= limit && cannot_set_max {
-                continue;
+        // Screen with the inexpensive bounds from all branches first.
+        dc_candidates.retain(|&(_, limit, upper)| {
+            upper > limit || report.worst_em_ratio.is_none_or(|max| upper / limit > max)
+        });
+        // Refine bounds before any exact elimination. A correction made for
+        // one branch can settle others in its block. Tighter lower bounds can
+        // also rule out candidates for the maximum anywhere in the network.
+        for &(index, limit, _) in &dc_candidates {
+            let mut bounds = currents.bounds(index);
+            if report.dc_current_from_bounds(bounds, limit).is_none() {
+                bounds = currents
+                    .refine_bounds(index, |bounds| {
+                        report.dc_current_from_bounds(bounds, limit).is_some()
+                    })
+                    .map_err(CheckError::Currents)?;
             }
-            let dc = currents.magnitude(index).map_err(CheckError::Currents)?;
+            report.bound_worst_ratio(bounds.0, limit);
+        }
+        // Recheck against the tightened intervals and maximum before exact
+        // elimination, which may be needed at a rounding midpoint.
+        for (index, limit, _) in dc_candidates {
+            let spec = &specs[index];
+            let dc = match report.dc_current_from_bounds(currents.bounds(index), limit) {
+                Some(dc) => dc,
+                None => currents
+                    .exact_magnitude(index)
+                    .map_err(CheckError::Currents)?,
+            };
             report
                 .check_current(index, spec, Statistic::Dc, dc, limit)
                 .map_err(|reason| CheckError::branch(index, spec, reason))?;

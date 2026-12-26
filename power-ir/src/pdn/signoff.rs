@@ -5,7 +5,7 @@ mod block;
 use std::collections::BTreeMap;
 
 use num_rational::BigRational;
-use num_traits::{ToPrimitive, Zero};
+use num_traits::{Signed, ToPrimitive, Zero};
 
 use super::{CurrentsError, DcSolution, Model, Pad, SolveError};
 use block::{Block, Row};
@@ -58,6 +58,9 @@ impl<'a> SignoffCurrents<'a> {
         if self.bridges[index] {
             return (amps, amps);
         }
+        if let Some(bounds) = self.refined.as_ref().and_then(|mesh| mesh.bounds(index)) {
+            return bounds;
+        }
         if !amps.is_finite() || !self.uncertainty.is_finite() {
             return (0.0, f64::INFINITY);
         }
@@ -67,18 +70,35 @@ impl<'a> SignoffCurrents<'a> {
         )
     }
 
-    pub(crate) fn magnitude(&mut self, index: usize) -> Result<f64, CurrentsError> {
+    /// Try sparse corrections while the current interval leaves the report
+    /// undecided. Each correction updates the bounds for the whole block.
+    pub(crate) fn refine_bounds(
+        &mut self,
+        index: usize,
+        is_decided: impl Fn((f64, f64)) -> bool,
+    ) -> Result<(f64, f64), CurrentsError> {
+        if self.bridges[index] {
+            return Ok(self.bounds(index));
+        }
+        Ok(self.mesh()?.refine_bounds(index, is_decided))
+    }
+
+    /// Resolve a magnitude still needed after all candidates were refined.
+    pub(crate) fn exact_magnitude(&mut self, index: usize) -> Result<f64, CurrentsError> {
         if self.bridges[index] {
             return Ok(self.amps[index].abs());
         }
-        let refined = match &mut self.refined {
-            Some(refined) => refined,
+        Ok(self.mesh()?.exact_magnitude(index))
+    }
+
+    fn mesh(&mut self) -> Result<&mut Mesh, CurrentsError> {
+        Ok(match &mut self.refined {
+            Some(mesh) => mesh,
             slot => slot.insert(
                 Mesh::new(self.model, self.solution)
                     .map_err(|source| CurrentsError::InvalidModel { source })?,
             ),
-        };
-        Ok(refined.branch_current(index).abs())
+        })
     }
 }
 
@@ -167,21 +187,54 @@ impl Mesh {
         })
     }
 
-    fn branch_current(&mut self, index: usize) -> f64 {
+    fn free_endpoint(&self, index: usize) -> Option<usize> {
         let edge = &self.resistors[index];
-        let Some(node) = [edge.a, edge.b].into_iter().find(|&node| self.free[node]) else {
-            return rounded(&edge.current(&self.voltage));
+        [edge.a, edge.b].into_iter().find(|&node| self.free[node])
+    }
+
+    fn branch_block(&mut self, index: usize) -> Option<usize> {
+        let node = self.free_endpoint(index)?;
+        Some(self.block_of[node].unwrap_or_else(|| self.collect_block(node)))
+    }
+
+    fn bounds(&self, index: usize) -> Option<(f64, f64)> {
+        let edge = &self.resistors[index];
+        let Some(node) = self.free_endpoint(index) else {
+            let magnitude = rounded(&edge.current(&self.voltage).abs());
+            return Some((magnitude, magnitude));
         };
-        let block = match self.block_of[node] {
-            Some(block) => block,
-            None => self.collect_block(node),
-        };
-        self.blocks[block].current(&self.resistors[index], &mut self.voltage)
+        Some(self.blocks[self.block_of[node]?].bounds(edge, &self.voltage))
+    }
+
+    fn refine_bounds(
+        &mut self,
+        index: usize,
+        is_decided: impl Fn((f64, f64)) -> bool,
+    ) -> (f64, f64) {
+        let block = self.branch_block(index);
+        loop {
+            let bounds = self.bounds(index).expect("initialized branch bounds");
+            if is_decided(bounds)
+                || bounds.0 == bounds.1
+                || !block.is_some_and(|i| self.blocks[i].try_correction(&mut self.voltage))
+            {
+                return bounds;
+            }
+        }
+    }
+
+    fn exact_magnitude(&mut self, index: usize) -> f64 {
+        if let Some(block) = self.branch_block(index) {
+            self.blocks[block].finish_exact(&mut self.voltage);
+        }
+        rounded(&self.resistors[index].current(&self.voltage).abs())
     }
 
     fn collect_block(&mut self, start: usize) -> usize {
         let block = self.blocks.len();
         let mut rows = BTreeMap::new();
+        let mut flat = true;
+        let mut boundary_node = None;
         let mut pending = vec![start];
         self.block_of[start] = Some(block);
         while let Some(node) = pending.pop() {
@@ -190,6 +243,7 @@ impl Mesh {
                 neighbors: BTreeMap::new(),
                 rhs: self.injection[node].clone(),
             };
+            flat &= row.rhs.is_zero();
             for &index in &self.incident[node] {
                 let edge = &self.resistors[index];
                 let other = if edge.a == node { edge.b } else { edge.a };
@@ -201,10 +255,21 @@ impl Mesh {
                         pending.push(other);
                     }
                 } else {
+                    let boundary = *boundary_node.get_or_insert(other);
+                    flat &= self.voltage[other] == self.voltage[boundary];
                     row.rhs += &edge.conductance * &self.voltage[other];
                 }
             }
             rows.insert(node, row);
+        }
+        // With no free-node injection and equal boundary voltages, the
+        // constant voltage solves the block exactly, even if the DC
+        // solution held slightly unequal values from the iterative solve.
+        if flat {
+            let volts = self.voltage[boundary_node.expect("powered block")].clone();
+            for &node in rows.keys() {
+                self.voltage[node] = volts.clone();
+            }
         }
         self.blocks.push(Block::new(rows, &self.voltage));
         block
@@ -214,7 +279,87 @@ impl Mesh {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::em::{Basis, BranchSpec, Check, Geometry, LayerRule, Status};
     use crate::pdn::SolveOptions;
+
+    fn check_passing_grid(tap: Option<f64>, horizontal_ohms: f64, idle_first: bool) {
+        const SIDE: usize = 16;
+        const LIMIT: f64 = 0.01;
+        let mut model = Model::new();
+        let nodes: Vec<_> = (0..SIDE * SIDE)
+            .map(|i| model.add_node(i.to_string()))
+            .collect();
+        let mut horizontal = Vec::new();
+        let mut vertical = Vec::new();
+        for row in 0..SIDE {
+            let left = row * SIDE;
+            model.add_ideal_pad(nodes[left], 1.0);
+            if let Some(amps) = tap {
+                model.add_current_sink(nodes[left + SIDE - 1], amps);
+            }
+            for col in 1..SIDE {
+                let node = left + col;
+                horizontal.push((node - 1, node, horizontal_ohms));
+                if row + 1 < SIDE {
+                    vertical.push((node, node + SIDE, 1.0));
+                }
+            }
+        }
+        let first_idle = horizontal.len();
+        horizontal.extend(vertical);
+        if idle_first {
+            horizontal[..=first_idle].rotate_right(1);
+        }
+        for (from, to, ohms) in horizontal {
+            model.add_via(nodes[from], nodes[to], ohms);
+        }
+        let check = Check {
+            supply_volts: 1.0,
+            operating_k: 300.0,
+            max_violations: 1,
+            layers: BTreeMap::from([(
+                "V1".to_owned(),
+                LayerRule {
+                    basis: Basis::Cut,
+                    dc: LIMIT,
+                    reference_k: 300.0,
+                    activation_ev: 0.6,
+                    exponent: 2.0,
+                    rms: None,
+                    peak: None,
+                },
+            )]),
+        };
+        let specs = vec![
+            BranchSpec {
+                layer: "V1".to_owned(),
+                geometry: Geometry::Cuts(1),
+                rms_a: None,
+                peak_a: None,
+            };
+            model.branches().len()
+        ];
+        let solution = model.solve(&SolveOptions::default()).unwrap();
+        block::ALLOW_EXACT_ELIMINATION.set(false);
+        let report = check.analyze(&model, &solution, &specs).unwrap();
+        block::ALLOW_EXACT_ELIMINATION.set(true);
+        assert_eq!(report.status, Status::Pass);
+        assert_eq!(report.total_violations, 0);
+        assert_eq!(report.worst_em_ratio, Some(tap.unwrap_or(0.0) / LIMIT));
+    }
+
+    #[test]
+    fn low_drop_grid_without_elimination() {
+        // Identical taps give every horizontal edge the tap current and
+        // every vertical edge zero, including the edge at (1, 17).
+        check_passing_grid(Some(1e-6), 0.0001, false);
+        check_passing_grid(Some(1e-6), 0.0001, true);
+    }
+
+    #[test]
+    fn unloaded_grid_without_elimination() {
+        check_passing_grid(None, 0.1, false);
+    }
 
     #[test]
     fn a_midpoint_current_refines_only_its_free_node_block() {
@@ -243,7 +388,9 @@ mod tests {
 
         let solution = model.solve(&SolveOptions::default()).unwrap();
         let mut mesh = Mesh::new(&model, &solution).unwrap();
-        assert_eq!(mesh.branch_current(0), 0.0375_f64.next_up());
+        let (lower, upper) = mesh.refine_bounds(0, |_| false);
+        assert!(lower < upper);
+        assert_eq!(mesh.exact_magnitude(0), 0.0375_f64.next_up());
         // The 5-ohm via is exactly at a rounding midpoint. The internal
         // voltages have a factor of seven in the denominator, so dyadic
         // correction steps alone cannot bring the block residual to zero.
@@ -251,6 +398,6 @@ mod tests {
         assert_eq!(mesh.voltage[left.index()], mid_voltage);
         assert_eq!(mesh.voltage[right.index()], mid_voltage);
         assert!(mesh.block_of[other.index()].is_none());
-        assert_eq!(mesh.branch_current(1), 0.25);
+        assert_eq!(mesh.exact_magnitude(1), 0.25);
     }
 }
