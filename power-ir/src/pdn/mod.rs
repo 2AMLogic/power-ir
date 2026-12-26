@@ -17,15 +17,23 @@
 //!
 //! [`Model::ir_drop_report`] summarizes a solution against a nominal supply
 //! voltage as an [`IrDropReport`], whose JSON lists the worst-drop nodes.
+//!
+//! [`Model::transient`] steps the same network in time with decoupling
+//! capacitance, package resistance and inductance, and piecewise-linear load
+//! currents described by a [`transient::Dynamics`]; see [`transient`] for its
+//! methods and conventions.
 
 use std::collections::VecDeque;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use serde::{Deserialize, Serialize};
+
 mod currents;
 pub mod geometry;
 mod report;
 mod solve;
+pub mod transient;
 
 pub use currents::{Balance, Currents, CurrentsError, PadCurrent};
 pub use report::{IrDropReport, NodeDrop, ReportError};
@@ -144,7 +152,7 @@ pub struct Node {
 }
 
 /// Which kind of resistive element a [`Branch`] is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BranchKind {
     /// A rail segment on one metal layer.
     Segment,
@@ -254,13 +262,22 @@ pub enum Field {
     Voltage,
     /// A current in amperes.
     Current,
+    /// A capacitance in farads.
+    Capacitance,
+    /// A series resistance in ohms that may be zero.
+    SeriesResistance,
+    /// An inductance in henries that may be zero.
+    Inductance,
+    /// A time in seconds.
+    Time,
 }
 
 impl Field {
     fn requirement(self) -> &'static str {
         match self {
-            Field::Resistance => "finite and positive",
-            Field::Voltage | Field::Current => "finite",
+            Field::Resistance | Field::Capacitance => "finite and positive",
+            Field::Voltage | Field::Current | Field::Time => "finite",
+            Field::SeriesResistance | Field::Inductance => "finite and non-negative",
         }
     }
 }
@@ -271,6 +288,10 @@ impl fmt::Display for Field {
             Field::Resistance => "resistance",
             Field::Voltage => "voltage",
             Field::Current => "current",
+            Field::Capacitance => "capacitance",
+            Field::SeriesResistance => "series resistance",
+            Field::Inductance => "inductance",
+            Field::Time => "time",
         })
     }
 }

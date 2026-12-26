@@ -1,0 +1,1193 @@
+//! Analytical checks for the transient PDN solver.
+//!
+//! Every expected voltage is a closed form derived by hand, and every bound
+//! is evaluated from the method's own amplification factor, so the solver is
+//! never compared against its own arithmetic.
+
+mod transient_mesh;
+
+use power_ir::pdn::transient::{
+    DynamicKind, DynamicRef, Dynamics, Method, TransientError, TransientOptions, TransientResult,
+    Waveform, MAX_STEPS,
+};
+use power_ir::pdn::{Field, Model, NodeId, SolveError, SolveOptions};
+use transient_mesh::{transient_mesh, MESH_STEP, MESH_STEPS};
+
+/// Stage split of TR-BDF2 and its BDF2 coefficients, as the module documents
+/// them.
+const GAMMA: f64 = 2.0 - std::f64::consts::SQRT_2;
+const D0: f64 = (2.0 - GAMMA) / (1.0 - GAMMA);
+const D1: f64 = -1.0 / (GAMMA * (1.0 - GAMMA));
+const D2: f64 = (1.0 - GAMMA) / GAMMA;
+const METHODS: [Method; 2] = [Method::BackwardEuler, Method::TrBdf2];
+
+fn options(method: Method, step: f64, stop: f64) -> TransientOptions {
+    TransientOptions {
+        method,
+        step,
+        stop,
+        solve: SolveOptions::default(),
+        max_items: usize::MAX,
+    }
+}
+
+/// A minimal complex number, for the amplification factors at complex decay
+/// rates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Complex {
+    re: f64,
+    im: f64,
+}
+
+impl Complex {
+    fn new(re: f64, im: f64) -> Self {
+        Self { re, im }
+    }
+
+    fn abs(self) -> f64 {
+        self.re.hypot(self.im)
+    }
+
+    fn exp(self) -> Self {
+        let scale = self.re.exp();
+        Self::new(scale * self.im.cos(), scale * self.im.sin())
+    }
+
+    fn scale(self, k: f64) -> Self {
+        Self::new(self.re * k, self.im * k)
+    }
+
+    fn add(self, other: Self) -> Self {
+        Self::new(self.re + other.re, self.im + other.im)
+    }
+
+    fn sub(self, other: Self) -> Self {
+        Self::new(self.re - other.re, self.im - other.im)
+    }
+
+    fn div(self, other: Self) -> Self {
+        let denominator = other.re * other.re + other.im * other.im;
+        Self::new(
+            (self.re * other.re + self.im * other.im) / denominator,
+            (self.im * other.re - self.re * other.im) / denominator,
+        )
+    }
+}
+
+impl std::ops::Neg for Complex {
+    type Output = Self;
+
+    fn neg(self) -> Self {
+        Self::new(-self.re, -self.im)
+    }
+}
+
+/// The amplification factor `x_new / x_old` of a method for `x' = -lambda x`
+/// with `z = lambda h`.
+fn amplification(method: Method, z: Complex) -> Complex {
+    let one = Complex::new(1.0, 0.0);
+    match method {
+        Method::BackwardEuler => one.div(one.add(z)),
+        Method::TrBdf2 => {
+            let stage = one
+                .sub(z.scale(GAMMA / 2.0))
+                .div(one.add(z.scale(GAMMA / 2.0)));
+            stage
+                .scale(-D1)
+                .sub(Complex::new(D2, 0.0))
+                .div(Complex::new(D0, 0.0).add(z))
+        }
+    }
+}
+
+/// The error bound of the module documentation for a run of `euler` steps of
+/// backward Euler and `trbdf2` steps of TR-BDF2. From
+/// `|a^n - b^n| <= |a - b| (1 - m^n) / (1 - m)` with `m = max(|a|, |b|)`, a
+/// mode contributes
+/// `|c_k| [ |r_BE - e^{-z}| (1 - m_BE^euler) / (1 - m_BE) + |r_TR - e^{-z}| (1 - m_TR^trbdf2) / (1 - m_TR) ]`.
+fn bound(modes: &[Mode], step: f64, euler: f64, trbdf2: f64) -> f64 {
+    modes
+        .iter()
+        .map(|&(amplitude, rate)| {
+            let z = rate.scale(step);
+            let exact = (-z).exp();
+            let series = |m: Method, n: f64| {
+                let factor = amplification(m, z);
+                let ratio = factor.abs().max(exact.abs());
+                factor.sub(exact).abs() * (1.0 - ratio.powf(n)) / (1.0 - ratio)
+            };
+            amplitude * (series(Method::BackwardEuler, euler) + series(Method::TrBdf2, trbdf2))
+        })
+        .sum()
+}
+
+/// The bound for `steps` steps of `method` that start with a step at time
+/// zero, which TR-BDF2 takes with backward Euler.
+fn bound_from_a_step_at_zero(modes: &[Mode], method: Method, step: f64, steps: usize) -> f64 {
+    match method {
+        Method::BackwardEuler => bound(modes, step, steps as f64, 0.0),
+        Method::TrBdf2 => bound(modes, step, 1.0, (steps - 1) as f64),
+    }
+}
+
+/// The bound for `euler` backward-Euler steps followed by `trbdf2` TR-BDF2
+/// steps of `method`.
+fn bound_of(method: Method, modes: &[Mode], step: f64, euler: f64, trbdf2: f64) -> f64 {
+    match method {
+        Method::BackwardEuler => bound(modes, step, euler, 0.0),
+        Method::TrBdf2 => bound(modes, step, 1.0, trbdf2),
+    }
+}
+
+/// Runs `model` with `dynamics` and returns every sample of `node`.
+fn samples(
+    model: &Model,
+    dynamics: &Dynamics,
+    options: &TransientOptions,
+    node: NodeId,
+) -> Vec<(f64, f64)> {
+    let result = model
+        .transient(dynamics, options, &[node])
+        .expect("the run solves");
+    assert!(result.charge.conserves_charge(), "{:?}", result.charge);
+    result
+        .waveform(node)
+        .expect("the node was named")
+        .iter()
+        .map(|s| (s.time, s.voltage))
+        .collect()
+}
+
+/// Largest difference from `exact` over the samples after time zero, which
+/// is the operating point and precedes a step at time zero.
+fn worst(samples: &[(f64, f64)], exact: impl Fn(f64) -> f64) -> f64 {
+    samples
+        .iter()
+        .skip(1)
+        .map(|&(t, v)| (v - exact(t)).abs())
+        .fold(0.0, f64::max)
+}
+
+/// A 1 V pad through `r0` to one node with a capacitance `c` to ground,
+/// behind `series`, and a current step of `amps` at time zero.
+fn rc_step(r0: f64, c: f64, amps: f64, series: f64) -> (Model, Dynamics, NodeId) {
+    let mut model = Model::new();
+    let pad = model.add_node("pad");
+    let rail = model.add_node("rail");
+    model.add_ideal_pad(pad, 1.0).add_segment(pad, rail, r0);
+    let mut dynamics = Dynamics::new();
+    dynamics.add_capacitor(rail, c, series);
+    dynamics.add_waveform(rail, [(0.0, 0.0), (0.0, amps)]);
+    (model, dynamics, rail)
+}
+
+#[test]
+fn tap_step_on_one_rc_node_matches_closed_form() {
+    // v(t) = 1 - I R (1 - e^{-t / RC}) settles at the IR drop with time
+    // constant R C; the mode has amplitude I R and decay rate 1 / (R C).
+    let (r0, c, amps) = (0.1_f64, 1e-9_f64, 0.5_f64);
+    let (tau, amplitude) = (r0 * c, amps * r0);
+    let exact = |t: f64| 1.0 - amplitude * (1.0 - (-t / tau).exp());
+    let modes = [(amplitude, Complex::new(1.0 / tau, 0.0))];
+    for method in METHODS {
+        for factor in [16.0, 32.0, 64.0, 128.0] {
+            let (model, dynamics, rail) = rc_step(r0, c, amps, 0.0);
+            let step = tau / factor;
+            let steps = 16;
+            let options = options(method, step, steps as f64 * step);
+            let error = worst(&samples(&model, &dynamics, &options, rail), exact);
+            let allowed = bound_from_a_step_at_zero(&modes, method, step, steps);
+            assert!(
+                error <= allowed,
+                "{method} at h = RC/{factor}: error {error:.3e} V above bound {allowed:.3e} V"
+            );
+        }
+    }
+}
+
+#[test]
+fn series_rc_capacitor_matches_closed_form() {
+    // The capacitance discharges through R_s + R_0 with time constant
+    // (R_0 + R_s) C. Right after the step the rail drops by the tap current
+    // over the parallel resistance of R_0 and R_s, and then settles at the IR
+    // drop. The first sample is the operating point, before that drop.
+    let (r0, rs, c, amps) = (0.1_f64, 0.05_f64, 1e-9_f64, 0.5_f64);
+    let tau = (r0 + rs) * c;
+    let jump = amps * rs * r0 / (r0 + rs);
+    let rail = |t: f64| 1.0 - amps * r0 * (1.0 - (-t / tau).exp()) - jump * (-t / tau).exp();
+    let modes = [(amps * r0 - jump, Complex::new(1.0 / tau, 0.0))];
+    for method in METHODS {
+        for factor in [8.0, 16.0, 32.0] {
+            let (model, dynamics, rail_node) = rc_step(r0, c, amps, rs);
+            let step = tau / factor;
+            let steps = 12;
+            let options = options(method, step, steps as f64 * step);
+            let samples = samples(&model, &dynamics, &options, rail_node);
+            assert_eq!(samples[0].1, 1.0);
+            let error = worst(&samples, rail);
+            let allowed = bound_from_a_step_at_zero(&modes, method, step, steps);
+            assert!(
+                error <= allowed,
+                "{method} at h = RC/{factor}: error {error:.3e} V above bound {allowed:.3e} V"
+            );
+        }
+    }
+}
+
+/// A decaying mode: the amplitude of `e^(-lambda t)` in a quantity and its
+/// decay rate `lambda`, complex for an oscillating one.
+type Mode = (f64, Complex);
+/// The closed form of a voltage and the modes it is made of.
+type Response = (Box<dyn Fn(f64) -> f64>, Vec<Mode>);
+
+/// An RLC supply: a 1 V source behind `r` and `l` feeding a node with `c` to
+/// ground and a current step of `amps` at time zero. Returns the model, its
+/// dynamics, the node, the closed form of the node voltage and the modes of
+/// the response with their amplitudes.
+fn rlc(r: f64, l: f64, c: f64, amps: f64) -> (Model, Dynamics, NodeId, Response) {
+    let mut model = Model::new();
+    let rail = model.add_node("rail");
+    let mut dynamics = Dynamics::new();
+    dynamics.add_supply(rail, 1.0, r, l);
+    dynamics.add_capacitor(rail, c, 0.0);
+    dynamics.add_waveform(rail, [(0.0, 0.0), (0.0, amps)]);
+    // u = v - (V - I R) obeys L C u'' + R C u' + u = 0 with u(0) = I R and
+    // C u'(0) = -I, since the inductance carries no current at time zero.
+    let (alpha, w0) = (r / (2.0 * l), 1.0 / (l * c).sqrt());
+    let (u0, du0) = (amps * r, -amps / c);
+    let (exact, modes): (Box<dyn Fn(f64) -> f64>, Vec<Mode>) = if alpha < w0 {
+        let wd = (w0 * w0 - alpha * alpha).sqrt();
+        let (a, b) = (u0, (du0 + alpha * u0) / wd);
+        (
+            Box::new(move |t: f64| {
+                1.0 - amps * r + (-alpha * t).exp() * (a * (wd * t).cos() + b * (wd * t).sin())
+            }),
+            vec![(a.hypot(b), Complex::new(alpha, wd))],
+        )
+    } else {
+        let beta = (alpha * alpha - w0 * w0).sqrt();
+        let (r1, r2) = (-alpha + beta, -alpha - beta);
+        let a = (du0 - r2 * u0) / (r1 - r2);
+        let b = u0 - a;
+        (
+            Box::new(move |t: f64| 1.0 - amps * r + a * (r1 * t).exp() + b * (r2 * t).exp()),
+            vec![
+                (a.abs(), Complex::new(-r1, 0.0)),
+                (b.abs(), Complex::new(-r2, 0.0)),
+            ],
+        )
+    };
+    (model, dynamics, rail, (exact, modes))
+}
+
+/// Damping ratio `alpha / omega_0 = R sqrt(C / L) / 2` of 0.1 and of 1.25,
+/// with a step of half a natural period and of 0.4 natural periods.
+const RLC_CASES: [(&str, f64, f64, f64, f64, f64); 2] = [
+    ("underdamped", 2e-4, 1e-9, 1e-9, 0.1, 0.5e-9),
+    ("overdamped", 2.5e-3, 1e-9, 1e-9, 0.1, 0.4e-9),
+];
+
+#[test]
+fn rlc_supply_matches_closed_form_in_both_damping_regimes() {
+    for &(name, r, l, c, amps, coarse) in &RLC_CASES {
+        let (model, dynamics, rail, (exact, modes)) = rlc(r, l, c, amps);
+        for method in METHODS {
+            for factor in [1.0, 2.0, 4.0] {
+                let step = coarse / factor;
+                let steps = 20;
+                let options = options(method, step, steps as f64 * step);
+                let error = worst(&samples(&model, &dynamics, &options, rail), &exact);
+                let allowed = bound_from_a_step_at_zero(&modes, method, step, steps);
+                assert!(
+                    error <= allowed,
+                    "{name} {method} at step {step:.2e}: error {error:.3e} V above bound {allowed:.3e} V"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn closed_form_checks_fail_if_the_inductance_is_ignored() {
+    // With the inductance left out the supply is a Thevenin pad and the
+    // response is the RC step, which neither regime resembles within the
+    // bound that the true closed form satisfies.
+    for &(name, r, l, c, amps, coarse) in &RLC_CASES {
+        let (model, dynamics, rail, (_, modes)) = rlc(r, l, c, amps);
+        let without_l = move |t: f64| 1.0 - amps * r * (1.0 - (-t / (r * c)).exp());
+        for method in METHODS {
+            // Half the step keeps the backward-Euler bound below the swing.
+            let step = coarse / 2.0;
+            let steps = 20;
+            let options = options(method, step, steps as f64 * step);
+            let error = worst(&samples(&model, &dynamics, &options, rail), without_l);
+            let allowed = bound_from_a_step_at_zero(&modes, method, step, steps);
+            assert!(
+                error > allowed,
+                "{name} {method}: the RC closed form passed the bound of the RLC one"
+            );
+        }
+    }
+}
+
+#[test]
+fn convergence_order() {
+    // One RC node at rest driven by a sinusoidal current:
+    //   V - v(t) = I [G sin(w t) - w C cos(w t) + w C e^{-G t / C}] / (G^2 + w^2 C^2)
+    // The waveform samples the sine at 1/128 of the time constant, so every
+    // stage of every run below sees a smooth input.
+    let (r0, c, amps) = (0.1_f64, 1e-9_f64, 0.1_f64);
+    let (g, tau) = (1.0 / r0, r0 * c);
+    let period = 20.0 * tau;
+    let omega = 2.0 * std::f64::consts::PI / period;
+    let stop = 2.0 * period;
+    let exact = |t: f64| {
+        1.0 - amps
+            * (g * (omega * t).sin() - omega * c * (omega * t).cos() + omega * c * (-t / tau).exp())
+            / (g * g + omega * omega * c * c)
+    };
+    let mut model = Model::new();
+    let pad = model.add_node("pad");
+    let rail = model.add_node("rail");
+    model.add_ideal_pad(pad, 1.0).add_segment(pad, rail, r0);
+    let mut dynamics = Dynamics::new();
+    dynamics.add_capacitor(rail, c, 0.0);
+    let fine = tau / 128.0;
+    let points = (0..=5120)
+        .map(|k| {
+            let t = k as f64 * fine;
+            (t, amps * (omega * t).sin())
+        })
+        .collect::<Vec<_>>();
+    dynamics.add_waveform(rail, points);
+
+    println!("largest error at the grid points of a run to two periods");
+    println!(
+        "{:>10} {:>14} {:>14}",
+        "h / RC", "backward Euler", "TR-BDF2"
+    );
+    let mut errors = Vec::new();
+    for factor in [4.0, 8.0, 16.0, 32.0] {
+        let row: Vec<f64> = METHODS
+            .iter()
+            .map(|&method| {
+                let options = options(method, tau / factor, stop);
+                worst(&samples(&model, &dynamics, &options, rail), exact)
+            })
+            .collect();
+        println!(
+            "{:>10} {:>14.3e} {:>14.3e}",
+            format!("1/{factor}"),
+            row[0],
+            row[1]
+        );
+        errors.push(row);
+    }
+    for pair in errors.windows(2) {
+        let (coarse, fine) = (&pair[0], &pair[1]);
+        let (euler, trbdf2) = (coarse[0] / fine[0], coarse[1] / fine[1]);
+        assert!(
+            (1.7..=2.3).contains(&euler),
+            "backward Euler error ratio {euler}"
+        );
+        assert!(
+            (3.4..=4.6).contains(&trbdf2),
+            "TR-BDF2 error ratio {trbdf2}"
+        );
+    }
+}
+
+/// Smallest eigenvalue of the symmetric 2 by 2 matrix `[[a, b], [b, d]]`.
+fn smallest_eigenvalue(a: f64, d: f64, b: f64) -> f64 {
+    ((a + d) - ((a - d) * (a - d) + 4.0 * b * b).sqrt()) / 2.0
+}
+
+#[test]
+fn constant_loads_stay_at_the_operating_point() {
+    // The transient solution of a network at rest is its operating point. A
+    // sample departs from it by at most the largest stage residual over the
+    // smallest eigenvalue of a stage matrix, plus rounding.
+    let (r0, c, amps) = (0.1_f64, 1e-9_f64, 0.5_f64);
+    let rounding = 64.0 * f64::EPSILON * (1.0 + amps * r0);
+    for method in METHODS {
+        let k0 = match method {
+            Method::BackwardEuler => [1.0, 0.0],
+            Method::TrBdf2 => [D0, 2.0 / GAMMA],
+        };
+
+        // One node: the matrix is `1 / R + C k0`.
+        let (model, dynamics, rail) = rc_step(r0, c, amps, 0.0);
+        let mut dynamics = dynamics.clone();
+        dynamics.waveforms.clear();
+        dynamics.add_waveform(rail, [(0.0, amps)]);
+        let step = 0.05 * r0 * c;
+        let result = model
+            .transient(&dynamics, &options(method, step, 40.0 * step), &[rail])
+            .expect("the run solves");
+        let lambda = k0
+            .iter()
+            .fold(f64::INFINITY, |m, &k| m.min(1.0 / r0 + c * k / step));
+        let allowed = result.solver.max_residual_norm / lambda + rounding;
+        let dc = 1.0 - amps * r0;
+        for sample in result.waveform(rail).unwrap() {
+            assert!(
+                (sample.voltage - dc).abs() <= allowed,
+                "{method}: {} V at {} s departs from {dc} V by more than {allowed} V",
+                sample.voltage,
+                sample.time
+            );
+        }
+        assert!(
+            result.nodes[0].droop.abs() <= rounding,
+            "{method}: {}",
+            result.nodes[0].droop
+        );
+        let branch = &result.branches[0];
+        assert!((branch.average_current - amps).abs() <= allowed / r0);
+        assert!((branch.rms_current - amps).abs() <= allowed / r0);
+        assert!((branch.max_current - branch.min_current).abs() <= 2.0 * allowed / r0);
+        assert!(result.charge.tap_charge >= amps * 40.0 * step * (1.0 - 1e-12));
+        assert!(
+            (result.charge.tap_charge - result.charge.pad_charge).abs() <= result.charge.tolerance
+        );
+
+        // An RLC supply at rest carries its direct current, and so does a
+        // capacitance behind a series resistance. The two unknowns are the
+        // rail, joined by the supply and the series resistance, and the
+        // capacitance node, joined by the series resistance and the companion.
+        let mut model = Model::new();
+        let rail = model.add_node("rail");
+        let mut dynamics = Dynamics::new();
+        dynamics.add_supply(rail, 1.0, 0.1, 1e-9);
+        dynamics.add_capacitor(rail, 1e-9, 0.05);
+        dynamics.add_waveform(rail, [(0.0, 0.5)]);
+        let step = 1e-10;
+        let result = model
+            .transient(&dynamics, &options(method, step, 4.0 * step), &[rail])
+            .expect("the run solves");
+        let lambda = k0
+            .iter()
+            .map(|&k| {
+                let (g, gs) = (1.0 / (0.1 + 1e-9 * k / step), 20.0);
+                smallest_eigenvalue(g + gs, gs + 1e-9 * k / step, -gs)
+            })
+            .fold(f64::INFINITY, f64::min);
+        let allowed = result.solver.max_residual_norm / lambda + rounding;
+        let dc = 1.0 - 0.5 * 0.1;
+        for sample in result.waveform(rail).unwrap() {
+            assert!(
+                (sample.voltage - dc).abs() <= allowed,
+                "{method}: {}",
+                sample.voltage
+            );
+        }
+        assert!(result.charge.conserves_charge());
+        assert!(
+            (result.charge.pad_charge - result.charge.tap_charge).abs() <= result.charge.tolerance
+        );
+    }
+}
+
+#[test]
+fn charge_balance_closes_and_notices_a_missing_capacitance() {
+    // Every pad, tap and capacitance of the mesh enters the balance. Leaving
+    // the change of charge of one capacitance, or of all of them, out of the
+    // sum breaks it by far more than the tolerance allows.
+    let (model, dynamics, nodes) = transient_mesh(MESH_STEP);
+    let probed = [nodes[16], nodes[20], nodes[13]];
+    for method in METHODS {
+        let options = TransientOptions {
+            max_items: 4,
+            ..options(method, MESH_STEP, MESH_STEPS as f64 * MESH_STEP)
+        };
+        let result = model
+            .transient(&dynamics, &options, &probed)
+            .expect("the run solves");
+        let balance = result.charge;
+        assert!(balance.conserves_charge(), "{method}: {balance:?}");
+        let imbalance =
+            (balance.pad_charge - balance.tap_charge - balance.capacitor_charge_change).abs();
+        assert!(
+            imbalance <= 1e-9 * balance.tap_charge.abs(),
+            "{method}: {imbalance:e}"
+        );
+        assert!(balance.tap_charge > 0.0 && balance.capacitor_charge_change < 0.0);
+
+        let waveform = |node: NodeId| result.waveform(node).unwrap();
+        let change = |farads: f64, node: NodeId| {
+            farads * (waveform(node).last().unwrap().voltage - waveform(node)[0].voltage)
+        };
+        let mut missing_one = balance;
+        missing_one.capacitor_charge_change -= change(5e-8, nodes[20]);
+        assert!(
+            !missing_one.conserves_charge(),
+            "{method}: a dropped capacitance passed"
+        );
+
+        let mut missing_all = balance;
+        missing_all.capacitor_charge_change = 0.0;
+        assert!(
+            !missing_all.conserves_charge(),
+            "{method}: dropped capacitances passed"
+        );
+
+        let mut no_taps = balance;
+        no_taps.tap_charge = 0.0;
+        assert!(!no_taps.conserves_charge(), "{method}: dropped taps passed");
+    }
+}
+
+#[test]
+fn jump_on_the_grid_acts_from_the_step_that_starts_at_it() {
+    // A step at 3 h leaves the run at the operating point up to and at 3 h,
+    // then follows the RC response shifted to that time. The step that
+    // starts at the jump is taken with backward Euler and has no
+    // intermediate sample.
+    let (r0, c, amps) = (0.1_f64, 1e-9_f64, 0.5_f64);
+    let (tau, amplitude) = (r0 * c, amps * r0);
+    let mut model = Model::new();
+    let pad = model.add_node("pad");
+    let rail = model.add_node("rail");
+    model.add_ideal_pad(pad, 1.0).add_segment(pad, rail, r0);
+    let mut dynamics = Dynamics::new();
+    dynamics.add_capacitor(rail, c, 0.0);
+    let step = tau / 16.0;
+    let at = 3.0 * step;
+    dynamics.add_waveform(rail, [(0.0, 0.0), (at, 0.0), (at, amps)]);
+    let exact = move |t: f64| 1.0 - amplitude * (1.0 - (-(t - at) / tau).exp());
+    let modes = [(amplitude, Complex::new(1.0 / tau, 0.0))];
+    for method in METHODS {
+        let result = model
+            .transient(&dynamics, &options(method, step, 15.0 * step), &[rail])
+            .expect("the run solves");
+        let waveform = result.waveform(rail).unwrap();
+        assert_eq!(waveform[0].voltage, 1.0);
+        let settled = waveform.iter().filter(|s| s.time <= at).count();
+        assert_eq!(settled, if method == Method::TrBdf2 { 7 } else { 4 });
+        for sample in waveform.iter().take(settled) {
+            assert!(
+                (sample.voltage - 1.0).abs() <= 1e-14,
+                "{method} at {}",
+                sample.time
+            );
+        }
+        let after: Vec<(f64, f64)> = waveform[settled..]
+            .iter()
+            .map(|s| (s.time, s.voltage))
+            .collect();
+        let error = worst(&after, exact);
+        let allowed = bound_of(method, &modes, step, 12.0, 11.0);
+        assert!(
+            error <= allowed,
+            "{method}: {error:.3e} V above {allowed:.3e} V"
+        );
+        assert_eq!(
+            waveform.len(),
+            if method == Method::TrBdf2 { 30 } else { 16 }
+        );
+        assert_eq!(result.nodes[0].min_time, 15.0 * step);
+        assert_eq!(
+            result.nodes[0].min_voltage,
+            waveform.last().unwrap().voltage
+        );
+        assert_eq!(result.nodes[0].max_time, 0.0);
+    }
+}
+
+#[test]
+fn lists_are_ranked_and_bounded() {
+    // Three rails in a row, each drawing a step: the far one droops most and
+    // the pad branch carries the most current.
+    let mut model = Model::new();
+    let pad = model.add_node("pad");
+    let rails: Vec<NodeId> = (0..3).map(|k| model.add_node(format!("rail{k}"))).collect();
+    model.add_ideal_pad(pad, 1.0);
+    model.add_segment(pad, rails[0], 0.02);
+    model.add_segment(rails[0], rails[1], 0.02);
+    model.add_segment(rails[1], rails[2], 0.02);
+    let mut dynamics = Dynamics::new();
+    for &rail in &rails {
+        dynamics.add_capacitor(rail, 1e-9, 0.0);
+        dynamics.add_waveform(rail, [(0.0, 0.0), (0.0, 0.1)]);
+    }
+    for method in METHODS {
+        let result = model
+            .transient(&dynamics, &options(method, 5e-11, 1e-9), &[])
+            .expect("the run solves");
+        assert_eq!((result.node_count, result.branch_count), (4, 3));
+        assert!(!result.nodes_truncated && !result.branches_truncated);
+        let order: Vec<&str> = result.nodes.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(order, ["rail2", "rail1", "rail0", "pad"]);
+        let order: Vec<usize> = result.branches.iter().map(|b| b.index).collect();
+        assert_eq!(order, [0, 1, 2]);
+        assert_eq!(result.worst_droop, Some(result.nodes[0].clone()));
+        assert_eq!(result.lowest_voltage, Some(result.nodes[0].clone()));
+        assert!(result.nodes[0].droop > result.nodes[1].droop);
+        assert!(result.nodes[..3]
+            .iter()
+            .all(|n| n.min_time > 0.0 && n.max_time == 0.0));
+        assert_eq!(result.nodes[3].droop, 0.0);
+        assert_eq!(
+            (result.nodes[3].min_time, result.nodes[3].max_time),
+            (0.0, 0.0)
+        );
+        assert!(result.branches.iter().all(|b| b.min_current.abs() <= 1e-9
+            && b.max_current > b.rms_current
+            && b.rms_current >= b.average_current
+            && b.average_current > 0.0));
+        assert!(result.branches[0].rms_current > result.branches[2].rms_current);
+
+        let limited = TransientOptions {
+            max_items: 1,
+            ..options(method, 5e-11, 1e-9)
+        };
+        let result = model
+            .transient(&dynamics, &limited, &[])
+            .expect("the run solves");
+        assert!(result.nodes_truncated && result.branches_truncated);
+        assert_eq!(result.nodes.len(), 1);
+        assert_eq!(result.branches.len(), 1);
+        assert_eq!(result.nodes[0].name, "rail2");
+        assert_eq!(result.branches[0].index, 0);
+        assert_eq!(result.node_count, 4);
+        assert!(result.worst_droop.is_some() && result.lowest_voltage.is_some());
+
+        let empty = TransientOptions {
+            max_items: 0,
+            ..options(method, 5e-11, 1e-9)
+        };
+        let result = model
+            .transient(&dynamics, &empty, &[])
+            .expect("the run solves");
+        assert!(result.nodes.is_empty() && result.branches.is_empty());
+        assert!(result.nodes_truncated && result.branches_truncated);
+    }
+
+    // At rest every node droops equally, so the order falls back to the index.
+    let mut model = Model::new();
+    let a = model.add_node("a");
+    let b = model.add_node("b");
+    model.add_ideal_pad(a, 1.0).add_segment(a, b, 1.0);
+    let dynamics = Dynamics::new();
+    let result = model
+        .transient(&dynamics, &options(Method::TrBdf2, 1e-9, 3e-9), &[])
+        .expect("the run solves");
+    let order: Vec<usize> = result.nodes.iter().map(|n| n.index).collect();
+    assert_eq!(order, [0, 1]);
+    assert_eq!(result.nodes[0].droop, 0.0);
+    // `3e-9 / 1e-9` falls a rounding error short of 3 in floating point; the
+    // quotient still counts as three steps, and the grid time is their product.
+    assert_eq!(result.steps, 3);
+    assert_eq!(result.final_time, 3.0 * 1e-9);
+    assert!((result.final_time - 3e-9).abs() <= 1e-21);
+    assert_eq!(result.solver.max_residual_norm, 0.0);
+}
+
+#[test]
+fn statistics_weight_every_sample_in_time() {
+    // A ramp that reaches I over the run on a node whose large capacitance
+    // keeps the voltage nearly still: the pad branch carries the ramp itself,
+    // with average I / 2 and RMS I / sqrt(3), from zero to I. TR-BDF2
+    // integrates a linear current exactly; backward Euler's right-rectangle
+    // rule is off by at most one step's worth.
+    let (r0, c, amps, stop) = (0.1_f64, 1e-8_f64, 0.1_f64, 1e-9);
+    let mut model = Model::new();
+    let pad = model.add_node("pad");
+    let rail = model.add_node("rail");
+    model.add_ideal_pad(pad, 1.0).add_segment(pad, rail, r0);
+    let mut dynamics = Dynamics::new();
+    dynamics.add_capacitor(rail, c, 0.0);
+    for method in METHODS {
+        let step = stop / 50.0;
+        let points: Vec<(f64, f64)> = (0..=50)
+            .map(|k| (k as f64 * step, amps * k as f64 / 50.0))
+            .collect();
+        let mut dynamics = dynamics.clone();
+        dynamics.add_waveform(rail, points);
+        let result = model
+            .transient(&dynamics, &options(method, step, stop), &[rail])
+            .expect("the run solves");
+        // The capacitance supplies at most I R C / stop of the current.
+        let slack = 4.0 * amps * r0 * c / stop;
+        let branch = &result.branches[0];
+        assert!(
+            (branch.average_current - amps / 2.0).abs() <= slack,
+            "{method}: average {}",
+            branch.average_current
+        );
+        assert!(
+            (branch.rms_current - amps / 3.0_f64.sqrt()).abs() <= slack,
+            "{method}: rms {}",
+            branch.rms_current
+        );
+        assert_eq!(branch.min_current, 0.0);
+        assert!((branch.max_current - amps).abs() <= slack);
+        let quadrature = if method == Method::TrBdf2 { 1e-12 } else { 1.0 };
+        assert!(
+            (result.charge.tap_charge - amps / 2.0 * stop).abs() <= quadrature * amps * step,
+            "{method}: {}",
+            result.charge.tap_charge
+        );
+        assert!(result.charge.conserves_charge());
+    }
+}
+
+#[test]
+fn waveforms_come_only_for_named_nodes_in_caller_order() {
+    let (model, dynamics, nodes) = transient_mesh(MESH_STEP);
+    let named = [nodes[20], nodes[4], nodes[20]];
+    let result = model
+        .transient(
+            &dynamics,
+            &options(Method::TrBdf2, MESH_STEP, MESH_STEPS as f64 * MESH_STEP),
+            &named,
+        )
+        .expect("the run solves");
+    let order: Vec<usize> = result.waveforms.iter().map(|w| w.index).collect();
+    assert_eq!(order, [20, 4, 20]);
+    assert_eq!(result.waveforms[0].name, "M5[2,2]");
+    assert_eq!(
+        result.waveform(nodes[20]).unwrap().len(),
+        2 * MESH_STEPS + 1
+    );
+    assert_eq!(result.waveform(nodes[7]), None);
+    assert_eq!(result.waveforms[0].samples, result.waveforms[2].samples);
+    let waveform = &result.waveforms[0].samples;
+    assert_eq!(waveform[0].time, 0.0);
+    assert_eq!(waveform.last().unwrap().time, MESH_STEPS as f64 * MESH_STEP);
+    assert!(waveform.windows(2).all(|pair| pair[0].time < pair[1].time));
+    // The intermediate sample sits between its step's ends.
+    assert!(waveform[1].time > 0.0 && waveform[1].time < waveform[2].time);
+    let with_euler = model
+        .transient(
+            &dynamics,
+            &options(
+                Method::BackwardEuler,
+                MESH_STEP,
+                MESH_STEPS as f64 * MESH_STEP,
+            ),
+            &named,
+        )
+        .expect("the run solves");
+    assert_eq!(
+        with_euler.waveform(nodes[20]).unwrap().len(),
+        MESH_STEPS + 1
+    );
+}
+
+#[test]
+fn two_runs_are_bit_identical() {
+    let (model, dynamics, nodes) = transient_mesh(MESH_STEP);
+    let named = [nodes[16], nodes[20]];
+    for method in METHODS {
+        let options = TransientOptions {
+            max_items: 6,
+            ..options(method, MESH_STEP, MESH_STEPS as f64 * MESH_STEP)
+        };
+        let first = model.transient(&dynamics, &options, &named).unwrap();
+        let second = model.transient(&dynamics, &options, &named).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(first.to_json(), second.to_json());
+        for (a, b) in first.waveforms[0]
+            .samples
+            .iter()
+            .zip(&second.waveforms[0].samples)
+        {
+            assert_eq!(a.voltage.to_bits(), b.voltage.to_bits());
+            assert_eq!(a.time.to_bits(), b.time.to_bits());
+        }
+        for (a, b) in first.branches.iter().zip(&second.branches) {
+            assert_eq!(a.rms_current.to_bits(), b.rms_current.to_bits());
+        }
+    }
+}
+
+#[test]
+fn inputs_are_validated_before_any_solve() {
+    let mut model = Model::new();
+    let pad = model.add_node("pad");
+    let rail = model.add_node("rail");
+    model.add_ideal_pad(pad, 1.0).add_segment(pad, rail, 0.1);
+    let mut elsewhere = Model::new();
+    let foreign = elsewhere.add_node("elsewhere");
+    let dynamics = Dynamics::new();
+    let valid = options(Method::TrBdf2, 1e-10, 1e-9);
+    let run = |dynamics: &Dynamics, options: &TransientOptions, probes: &[NodeId]| {
+        model.transient(dynamics, options, probes)
+    };
+
+    for step in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        assert_error(
+            run(&dynamics, &options(Method::BackwardEuler, step, 1e-9), &[]),
+            TransientError::InvalidStep { step },
+        );
+    }
+    for stop in [0.0, f64::NAN, f64::NEG_INFINITY] {
+        assert_error(
+            run(&dynamics, &options(Method::TrBdf2, 1e-10, stop), &[]),
+            TransientError::InvalidStop { stop },
+        );
+    }
+    assert_error(
+        run(&dynamics, &options(Method::TrBdf2, 1e-300, 1.0), &[]),
+        TransientError::TooManySteps {
+            steps: 1.0 / 1e-300,
+            max_steps: MAX_STEPS,
+        },
+    );
+    assert_error(
+        run(
+            &dynamics,
+            &options(Method::TrBdf2, 1.0, 2.0 * MAX_STEPS as f64),
+            &[],
+        ),
+        TransientError::TooManySteps {
+            steps: 2.0 * MAX_STEPS as f64,
+            max_steps: MAX_STEPS,
+        },
+    );
+    let many = run(&dynamics, &options(Method::BackwardEuler, 1e-7, 1e-3), &[]).unwrap();
+    assert_eq!(many.steps, 10_000);
+
+    let capacitor = |index| DynamicRef {
+        kind: DynamicKind::Capacitor,
+        index,
+    };
+    let mut d = Dynamics::new();
+    d.add_capacitor(foreign, 1e-9, 0.0);
+    assert_error(
+        run(&d, &valid, &[]),
+        TransientError::UnknownNode {
+            element: capacitor(0),
+            node: foreign,
+            node_count: 2,
+        },
+    );
+    for (farads, series, field, value) in [
+        (-1e-9, 0.0, Field::Capacitance, -1e-9),
+        (0.0, 0.0, Field::Capacitance, 0.0),
+        (f64::NAN, 0.0, Field::Capacitance, f64::NAN),
+        (1e-9, -0.1, Field::SeriesResistance, -0.1),
+        (1e-9, f64::INFINITY, Field::SeriesResistance, f64::INFINITY),
+    ] {
+        let mut d = Dynamics::new();
+        d.add_capacitor(rail, farads, series);
+        assert_error(
+            run(&d, &valid, &[]),
+            TransientError::InvalidValue {
+                element: capacitor(0),
+                field,
+                value,
+            },
+        );
+    }
+    for (volts, resistance, inductance, field, value) in [
+        (f64::NAN, 0.1, 0.0, Field::Voltage, f64::NAN),
+        (1.0, 0.0, 1e-9, Field::Resistance, 0.0),
+        (1.0, -0.1, 0.0, Field::Resistance, -0.1),
+        (1.0, 0.1, -1e-12, Field::Inductance, -1e-12),
+        (1.0, 0.1, f64::INFINITY, Field::Inductance, f64::INFINITY),
+    ] {
+        let mut d = Dynamics::new();
+        d.add_supply(rail, volts, resistance, inductance);
+        assert_error(
+            run(&d, &valid, &[]),
+            TransientError::InvalidValue {
+                element: DynamicRef {
+                    kind: DynamicKind::Supply,
+                    index: 0,
+                },
+                field,
+                value,
+            },
+        );
+    }
+    let mut d = Dynamics::new();
+    d.add_supply(foreign, 1.0, 0.1, 0.0);
+    assert_error(
+        run(&d, &valid, &[]),
+        TransientError::UnknownNode {
+            element: DynamicRef {
+                kind: DynamicKind::Supply,
+                index: 0,
+            },
+            node: foreign,
+            node_count: 2,
+        },
+    );
+
+    let mut d = Dynamics::new();
+    d.add_waveform(rail, Vec::new());
+    assert_error(
+        run(&d, &valid, &[]),
+        TransientError::EmptyWaveform { waveform: 0 },
+    );
+    let mut d = Dynamics::new();
+    d.add_waveform(rail, [(1e-12, 0.0)]);
+    assert_error(
+        run(&d, &valid, &[]),
+        TransientError::WaveformStartsAfterZero {
+            waveform: 0,
+            time: 1e-12,
+        },
+    );
+    let mut d = Dynamics::new();
+    d.add_waveform(rail, [(0.0, 0.0), (2e-10, 0.1), (1e-10, 0.2), (5e-10, 0.1)]);
+    assert_error(
+        run(&d, &valid, &[]),
+        TransientError::UnsortedWaveform {
+            waveform: 0,
+            point: 2,
+        },
+    );
+    for (points, field, value) in [
+        (vec![(0.0, f64::NAN), (1e-9, 0.1)], Field::Current, f64::NAN),
+        (
+            vec![(0.0, 0.0), (f64::INFINITY, 0.1)],
+            Field::Time,
+            f64::INFINITY,
+        ),
+    ] {
+        let mut d = Dynamics::new();
+        d.add_waveform(rail, points);
+        assert_error(
+            run(&d, &valid, &[]),
+            TransientError::InvalidValue {
+                element: DynamicRef {
+                    kind: DynamicKind::Waveform,
+                    index: 0,
+                },
+                field,
+                value,
+            },
+        );
+    }
+    let mut d = Dynamics::new();
+    d.add_waveform(foreign, [(0.0, 0.0)]);
+    assert_error(
+        run(&d, &valid, &[]),
+        TransientError::UnknownNode {
+            element: DynamicRef {
+                kind: DynamicKind::Waveform,
+                index: 0,
+            },
+            node: foreign,
+            node_count: 2,
+        },
+    );
+    assert_error(
+        run(&dynamics, &valid, &[rail, foreign]),
+        TransientError::UnknownNode {
+            element: DynamicRef {
+                kind: DynamicKind::Probe,
+                index: 1,
+            },
+            node: foreign,
+            node_count: 2,
+        },
+    );
+
+    // A jump is accepted, a stop time off the grid ends before it, and a stop
+    // time below the step leaves the operating point alone.
+    let mut d = Dynamics::new();
+    d.add_waveform(rail, [(0.0, 0.0), (0.0, 0.1), (5e-10, 0.1), (5e-10, 0.0)]);
+    assert!(run(&d, &valid, &[]).is_ok());
+    let short = run(&dynamics, &options(Method::TrBdf2, 1e-10, 3.5e-10), &[]).unwrap();
+    assert_eq!((short.steps, short.final_time), (3, 3e-10));
+    let none = run(&dynamics, &options(Method::BackwardEuler, 1e-9, 1e-10), &[]).unwrap();
+    assert_eq!((none.steps, none.final_time), (0, 0.0));
+    assert!(none
+        .nodes
+        .iter()
+        .all(|n| n.min_time == 0.0 && n.max_time == 0.0));
+    assert_eq!(none.charge.tap_charge, 0.0);
+    assert!(none.charge.conserves_charge());
+    assert!(none.nodes.iter().all(|n| n.droop == 0.0));
+}
+
+#[test]
+fn operating_point_failures_are_reported_with_their_cause() {
+    // An island with a capacitance but no pad is refused as by the DC solve.
+    let mut model = Model::new();
+    let pad = model.add_node("pad");
+    let rail = model.add_node("rail");
+    let lone = model.add_node("lone");
+    model.add_ideal_pad(pad, 1.0).add_segment(pad, rail, 0.1);
+    let mut dynamics = Dynamics::new();
+    dynamics.add_capacitor(rail, 1e-9, 0.0);
+    dynamics.add_capacitor(lone, 1e-9, 0.0);
+    let opts = options(Method::TrBdf2, 1e-10, 1e-9);
+    match model.transient(&dynamics, &opts, &[]).unwrap_err() {
+        TransientError::OperatingPoint { source } => assert!(matches!(
+            source,
+            SolveError::Unpowered { islands } if islands.len() == 1
+        )),
+        other => panic!("expected an operating-point error, got {other:?}"),
+    }
+    // A supply powers its island.
+    dynamics.add_supply(lone, 1.0, 0.1, 0.0);
+    assert!(model.transient(&dynamics, &opts, &[]).is_ok());
+
+    let invalid = TransientOptions {
+        solve: SolveOptions {
+            tolerance: 0.0,
+            max_iterations: 10,
+        },
+        ..opts
+    };
+    assert_error(
+        model.transient(&dynamics, &invalid, &[]),
+        TransientError::OperatingPoint {
+            source: SolveError::InvalidTolerance { tolerance: 0.0 },
+        },
+    );
+
+    // A stage that cannot meet its budget ends the run with its step. The
+    // operating point of the unloaded chain is zero and converges at once.
+    let mut chain_model = Model::new();
+    let ground = chain_model.add_node("gnd");
+    chain_model.add_ideal_pad(ground, 0.0);
+    let mut previous = ground;
+    let mut chain = Dynamics::new();
+    for k in 0..200 {
+        let node = chain_model.add_node(format!("n{k}"));
+        chain_model.add_segment(previous, node, 1.0);
+        previous = node;
+    }
+    chain.add_capacitor(previous, 1e-9, 0.0);
+    chain.add_waveform(previous, [(0.0, 0.0), (0.0, 1.0)]);
+    let starved = TransientOptions {
+        solve: SolveOptions {
+            tolerance: 1e-12,
+            max_iterations: 1,
+        },
+        ..options(Method::BackwardEuler, 1e-10, 1e-9)
+    };
+    match chain_model.transient(&chain, &starved, &[]).unwrap_err() {
+        TransientError::StepFailed { step: 0, source } => {
+            assert!(matches!(source, SolveError::NotConverged { .. }))
+        }
+        other => panic!("expected a step failure, got {other:?}"),
+    }
+
+    // A companion conductance that overflows leaves a degenerate system.
+    let mut model = Model::new();
+    let rail = model.add_node("rail");
+    model.add_thevenin_pad(rail, 1.0, 0.1);
+    let mut huge = Dynamics::new();
+    huge.add_capacitor(rail, f64::MAX, 0.0);
+    match model
+        .transient(&huge, &options(Method::TrBdf2, 1e-3, 1e-2), &[])
+        .unwrap_err()
+    {
+        TransientError::CompanionSystem { source } => {
+            assert!(matches!(source, SolveError::DegenerateSystem { row: 0 }))
+        }
+        other => panic!("expected a degenerate companion system, got {other:?}"),
+    }
+}
+
+#[test]
+fn waveform_evaluation_is_right_continuous() {
+    let mut model = Model::new();
+    let node = model.add_node("n");
+    let waveform = Waveform {
+        node,
+        points: vec![(0.0, 0.0), (1.0, 1.0), (1.0, 3.0), (3.0, 1.0)],
+    };
+    assert_eq!(waveform.at(-1.0), 0.0);
+    assert_eq!(waveform.at(0.0), 0.0);
+    assert_eq!(waveform.at(0.5), 0.5);
+    assert_eq!(waveform.at(1.0), 3.0);
+    assert_eq!(waveform.at(2.0), 2.0);
+    assert_eq!(waveform.at(3.0), 1.0);
+    assert_eq!(waveform.at(10.0), 1.0);
+    assert_eq!(waveform.before(1.0), 1.0);
+    assert_eq!(waveform.before(0.5), 0.5);
+    assert_eq!(waveform.before(2.0), 2.0);
+    assert_eq!(waveform.before(3.0), 1.0);
+    let triple = Waveform {
+        node,
+        points: vec![(0.0, 0.0), (4.0, 4.0), (4.0, 5.0), (4.0, 6.0), (8.0, 0.0)],
+    };
+    assert_eq!(triple.at(4.0), 6.0);
+    assert_eq!(triple.before(4.0), 4.0);
+    let jump = Waveform {
+        node,
+        points: vec![(0.0, 0.0), (0.0, 2.0)],
+    };
+    assert_eq!(jump.at(0.0), 2.0);
+    assert_eq!(jump.before(0.0), 0.0);
+}
+
+#[test]
+fn a_model_without_nodes_or_dynamics_runs() {
+    let result = Model::new()
+        .transient(
+            &Dynamics::new(),
+            &TransientOptions {
+                max_items: 8,
+                ..options(Method::TrBdf2, 1e-9, 1e-9)
+            },
+            &[],
+        )
+        .expect("an empty model runs");
+    assert_eq!((result.node_count, result.steps), (0, 1));
+    assert!(result.lowest_voltage.is_none() && result.worst_droop.is_none());
+    assert!(result.charge.conserves_charge());
+    assert_eq!(
+        result.to_json(),
+        r#"{"method":"TrBdf2","step":1e-9,"stop":1e-9,"final_time":1e-9,"steps":1,"node_count":0,"branch_count":0,"max_items":8,"lowest_voltage":null,"worst_droop":null,"nodes_truncated":false,"nodes":[],"branches_truncated":false,"branches":[],"waveforms":[],"charge":{"pad_charge":0.0,"tap_charge":0.0,"capacitor_charge_change":0.0,"tolerance":0.0},"solver":{"tolerance":1e-12,"max_residual_norm":0.0,"max_rhs_norm":0.0,"total_iterations":0,"max_iterations":0}}"#
+    );
+}
+
+#[test]
+fn the_reported_operating_point_is_the_dc_solution() {
+    // `dc_voltage` of every node is the DC solve of the model with the
+    // supplies as Thevenin pads and the waveforms drawing their first value.
+    let (model, dynamics, _) = transient_mesh(MESH_STEP);
+    let mut augmented = model.clone();
+    for supply in &dynamics.supplies {
+        augmented.add_thevenin_pad(supply.node, supply.volts, supply.resistance);
+    }
+    for waveform in &dynamics.waveforms {
+        augmented.add_current_sink(waveform.node, waveform.points[0].1);
+    }
+    let dc = augmented.solve(&SolveOptions::default()).unwrap();
+    let result = model
+        .transient(
+            &dynamics,
+            &TransientOptions {
+                max_items: 8,
+                ..options(Method::TrBdf2, MESH_STEP, MESH_STEPS as f64 * MESH_STEP)
+            },
+            &[],
+        )
+        .unwrap();
+    let voltages: Vec<(power_ir::pdn::NodeId, f64)> = dc.voltages().collect();
+    for node in &result.nodes {
+        assert!(
+            (node.dc_voltage - voltages[node.index].1).abs() <= 1e-12,
+            "{}: {} vs {}",
+            node.name,
+            node.dc_voltage,
+            voltages[node.index].1
+        );
+    }
+    // The json has its fields in declaration order.
+    let json = result.to_json();
+    let start = json.find(r#""lowest_voltage""#).unwrap();
+    let end = json.find(r#""nodes_truncated""#).unwrap();
+    assert!(start < end);
+    assert!(json.contains(r#""worst_droop":{"index"#));
+}
+
+/// `assert_eq!` for a rejected run: NaN never equals itself, so compare the
+/// Debug rendering too.
+fn assert_error(actual: Result<TransientResult, TransientError>, expected: TransientError) {
+    let rendered = format!("{:?}", actual.as_ref().err());
+    assert!(
+        actual == Err(expected.clone()) || rendered == format!("{:?}", Some(&expected)),
+        "got {actual:?}, expected {expected:?}"
+    );
+}

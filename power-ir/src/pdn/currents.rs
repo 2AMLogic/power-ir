@@ -38,13 +38,13 @@ fn resistive_roundoff(a: f64, b: f64, resistance: f64) -> f64 {
 /// `2^-53` times the summed magnitudes, whatever the number and the order of
 /// the terms.
 #[derive(Debug, Clone, Copy, Default)]
-struct Sum {
+pub(crate) struct Sum {
     value: f64,
     lost: f64,
 }
 
 impl Sum {
-    fn push(&mut self, term: f64) {
+    pub(crate) fn push(&mut self, term: f64) {
         let next = self.value + term;
         self.lost += if self.value.abs() >= term.abs() {
             (self.value - next) + term
@@ -54,7 +54,7 @@ impl Sum {
         self.value = next;
     }
 
-    fn total(self) -> f64 {
+    pub(crate) fn total(self) -> f64 {
         self.value + self.lost
     }
 }
