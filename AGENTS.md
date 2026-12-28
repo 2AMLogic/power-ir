@@ -11,7 +11,7 @@ Work is coordinated through `loom:` labels on issues and pull requests, and the 
 <!-- END LOOM ORCHESTRATION (AGENTS) -->
 
 <!-- BEGIN REPO-SKILLS -->
-This repository has [Repo Skills](https://github.com/2AMLogic/repo) v0.31.11 installed —
+This repository has [Repo Skills](https://github.com/2AMLogic/repo) v0.31.16 installed —
 general repository hygiene and environment workflows invoked as `/repo-<command>` in
 Antigravity CLI (`agy`) or `$repo-<command>` in Codex CLI. Run `/repo-help` (`$repo-help`
 in Codex) for the command list, or see `.agents/skills/repo/SKILL.md` for the full guide.
