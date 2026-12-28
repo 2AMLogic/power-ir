@@ -362,6 +362,79 @@ mod tests {
     }
 
     #[test]
+    fn unlisted_violations_without_elimination() {
+        const SIDE: usize = 16;
+        let mut model = Model::new();
+        let nodes: Vec<_> = (0..SIDE * SIDE)
+            .map(|i| model.add_node(i.to_string()))
+            .collect();
+        let mut vertical = Vec::new();
+        let mut parallel = Vec::new();
+        for row in 0..SIDE {
+            let left = row * SIDE;
+            model.add_ideal_pad(nodes[left], 1.0);
+            model.add_current_sink(nodes[left + SIDE - 1], 0.0015625);
+            for col in 1..SIDE {
+                let node = left + col;
+                let last = col == SIDE - 1;
+                let ohms = if last { 3.0 } else { 0.0001 };
+                model.add_via(nodes[node - 1], nodes[node], ohms);
+                if last {
+                    parallel.push((node - 1, node, 5.0));
+                }
+                if row + 1 < SIDE {
+                    vertical.push((node, node + SIDE, 1.0));
+                }
+            }
+        }
+        for (from, to, ohms) in vertical.into_iter().chain(parallel) {
+            model.add_via(nodes[from], nodes[to], ohms);
+        }
+        let mut check = Check {
+            supply_volts: 1.0,
+            operating_k: 300.0,
+            max_violations: 0,
+            layers: BTreeMap::from([(
+                "V1".to_owned(),
+                LayerRule {
+                    basis: Basis::Cut,
+                    dc: 0.0005,
+                    reference_k: 300.0,
+                    activation_ev: 0.6,
+                    exponent: 2.0,
+                    rms: None,
+                    peak: None,
+                },
+            )]),
+        };
+        let specs = vec![
+            BranchSpec {
+                layer: "V1".to_owned(),
+                geometry: Geometry::Cuts(1),
+                rms_a: None,
+                peak_a: None,
+            };
+            model.branches().len()
+        ];
+        let solution = model.solve(&SolveOptions::default()).unwrap();
+        block::ALLOW_EXACT_ELIMINATION.set(false);
+        for cap in [0, 1] {
+            check.max_violations = cap;
+            let report = check.analyze(&model, &solution, &specs).unwrap();
+            assert_eq!(report.status, Status::Fail);
+            assert_eq!(report.total_violations, 256);
+            assert!(report.truncated);
+            assert_eq!(report.worst_em_ratio, Some(3.125));
+            assert_eq!(report.hotspots.len(), cap);
+            if cap == 1 {
+                assert_eq!(report.hotspots[0].branch_index, 0);
+                assert_eq!(report.hotspots[0].current_a, 0.0015625);
+            }
+        }
+        block::ALLOW_EXACT_ELIMINATION.set(true);
+    }
+
+    #[test]
     fn a_midpoint_current_refines_only_its_free_node_block() {
         let mut model = Model::new();
         let pad = model.add_node("pad");

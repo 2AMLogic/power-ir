@@ -38,15 +38,17 @@ impl Csr {
             row.sort_unstable_by(|(col_a, a), (col_b, b)| {
                 col_a.cmp(col_b).then_with(|| by_magnitude(a, b))
             });
-            let mut merged: Vec<(usize, f64)> = Vec::with_capacity(row.len());
+            let start = col_idx.len();
             for &(col, value) in row.iter() {
-                match merged.last_mut() {
-                    Some((last_col, last_value)) if *last_col == col => *last_value += value,
-                    _ => merged.push((col, value)),
+                let same_column = col_idx.len() > start && col_idx.last() == Some(&col);
+                match values.last_mut() {
+                    Some(last) if same_column => *last += value,
+                    _ => {
+                        col_idx.push(col);
+                        values.push(value);
+                    }
                 }
             }
-            col_idx.extend(merged.iter().map(|&(col, _)| col));
-            values.extend(merged.iter().map(|&(_, value)| value));
             row_ptr.push(col_idx.len());
         }
         Self {
@@ -498,6 +500,15 @@ mod tests {
         assert_eq!(row_y, vec![(0, -1.25), (1, 1.25)]);
         assert_eq!(row_x[1].1.to_bits(), row_y[0].1.to_bits());
         assert_eq!(system.rhs, vec![1.0, 0.0]);
+    }
+
+    #[test]
+    fn csr_keeps_repeated_columns_apart_across_empty_rows() {
+        let matrix = Csr::from_rows(vec![vec![(1, 2.0)], vec![], vec![(1, 3.0)]]);
+        assert_eq!(matrix.row_ptr, vec![0, 1, 1, 2]);
+        assert_eq!(matrix.col_idx, vec![1, 1]);
+        assert_eq!(matrix.values, vec![2.0, 3.0]);
+        assert_eq!(matrix.rows(), 3);
     }
 
     #[test]

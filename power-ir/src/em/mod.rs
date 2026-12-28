@@ -118,14 +118,37 @@ impl Report {
         }
     }
 
+    // A ratio strictly below this cannot enter the hotspot list: at least
+    // `max_violations` violations are proven to have this ratio or higher.
+    // Call before adding DC hotspots, so no violation is counted twice.
+    fn hotspot_cutoff(&self, dc_lower_bounds: impl Iterator<Item = (f64, f64)>) -> Option<f64> {
+        let Some(last) = self.max_violations.checked_sub(1) else {
+            return Some(f64::INFINITY);
+        };
+        let mut ratios: Vec<_> = dc_lower_bounds
+            .filter(|&(lower, limit)| lower > limit)
+            .map(|(lower, limit)| lower / limit)
+            .chain(self.hotspots.iter().map(|hotspot| hotspot.ratio))
+            .collect();
+        (last < ratios.len()).then(|| *ratios.select_nth_unstable_by(last, |a, b| b.total_cmp(a)).1)
+    }
+
     // Return a current that produces the same report for every value in the
-    // interval. A listed hotspot needs the rounded current itself.
-    fn dc_current_from_bounds(&self, (lower, upper): (f64, f64), limit: f64) -> Option<f64> {
+    // interval. A listed hotspot needs the rounded current itself. A current
+    // returned for a violation below the cutoff may be inexact, but the final
+    // truncation always removes that hotspot.
+    fn dc_current_from_bounds(
+        &self,
+        (lower, upper): (f64, f64),
+        limit: f64,
+        cutoff: Option<f64>,
+    ) -> Option<f64> {
         if lower == upper {
             return Some(lower);
         }
-        let verdict_known = upper <= limit || (lower > limit && self.max_violations == 0);
         let upper_ratio = upper / limit;
+        let verdict_known =
+            upper <= limit || (lower > limit && cutoff.is_some_and(|min| upper_ratio < min));
         let ratio_known = upper_ratio.is_finite()
             && (lower / limit == upper_ratio
                 || self.worst_em_ratio.is_some_and(|max| upper_ratio <= max));
@@ -299,22 +322,37 @@ impl Check {
         // Refine bounds before any exact elimination. A correction made for
         // one branch can settle others in its block. Tighter lower bounds can
         // also rule out candidates for the maximum anywhere in the network.
+        let cutoff = report.hotspot_cutoff(
+            dc_candidates
+                .iter()
+                .map(|&(index, limit, _)| (currents.bounds(index).0, limit)),
+        );
         for &(index, limit, _) in &dc_candidates {
             let mut bounds = currents.bounds(index);
-            if report.dc_current_from_bounds(bounds, limit).is_none() {
+            if report
+                .dc_current_from_bounds(bounds, limit, cutoff)
+                .is_none()
+            {
                 bounds = currents
                     .refine_bounds(index, |bounds| {
-                        report.dc_current_from_bounds(bounds, limit).is_some()
+                        report
+                            .dc_current_from_bounds(bounds, limit, cutoff)
+                            .is_some()
                     })
                     .map_err(CheckError::Currents)?;
             }
             report.bound_worst_ratio(bounds.0, limit);
         }
-        // Recheck against the tightened intervals and maximum before exact
-        // elimination, which may be needed at a rounding midpoint.
+        // Recheck against the tightened intervals, maximum and hotspot cutoff
+        // before exact elimination, which may be needed at a rounding midpoint.
+        let cutoff = report.hotspot_cutoff(
+            dc_candidates
+                .iter()
+                .map(|&(index, limit, _)| (currents.bounds(index).0, limit)),
+        );
         for (index, limit, _) in dc_candidates {
             let spec = &specs[index];
-            let dc = match report.dc_current_from_bounds(currents.bounds(index), limit) {
+            let dc = match report.dc_current_from_bounds(currents.bounds(index), limit, cutoff) {
                 Some(dc) => dc,
                 None => currents
                     .exact_magnitude(index)
