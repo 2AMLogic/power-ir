@@ -57,9 +57,8 @@ plus the lib override assets, with no undo. So for a tool reported
 
 #### Select the landing checkout before anything is previewed, applied or staged
 
-The tool's updater, the footprint snapshot and the commit must all run in
-**one checkout**, and which checkout that is depends on the branch
-`<this-repo>` is on, on push protection and on `--branch`. Decide it here,
+Select the destination from the current branch of `<this-repo>`, its default
+branch protection and the `--branch` option. Bind the checkout and tip here,
 once, **before the first `--dry-run`**, and run the rest of step 4 and all of
 step 5 against the result — `$LAND`. Deciding after the update had run is
 what let an explicit `--branch` from a feature checkout commit on the
@@ -76,9 +75,19 @@ fail-open-when-undetectable split, same `PROTECTION_SOURCE` side effect
 command does not source that script:
 
 ```bash
-DEFAULT=$(git -C <this-repo> symbolic-ref --quiet --short refs/remotes/origin/HEAD | sed 's#^origin/##')
+# Start a separate run for each tool, before inspecting any Git state.
+unset $(git rev-parse --local-env-vars)
+UPDATE_RUN=$(mktemp -d "${TMPDIR:-/tmp}/update-tools.XXXXXXXX") || exit 1
+UPDATE_RUN=$(cd "$UPDATE_RUN" && pwd -P) || exit 1
+printf 'Update run: %s\n' "$UPDATE_RUN"
+unset LOOM_UPDATE_PATHS
+TARGET=$(cd "<this-repo>" && pwd -P) || exit 1
+LAND_HELPER="$TARGET/scripts/repo-update-landing.sh"
+default_ref=$(git -C "$TARGET" symbolic-ref --quiet refs/remotes/origin/HEAD) || default_ref=
+DEFAULT=${default_ref#refs/remotes/origin/}
 DEFAULT=${DEFAULT:-main}
-CUR=$(git -C <this-repo> symbolic-ref --short HEAD)
+cur_ref=$(git -C "$TARGET" symbolic-ref --quiet HEAD) || cur_ref=
+CUR=${cur_ref#refs/heads/}
 
 # Try the rulesets API, fall back to legacy branch protection, and treat
 # ANY API failure or unparseable answer as protected — never assume
@@ -93,7 +102,7 @@ CUR=$(git -C <this-repo> symbolic-ref --short HEAD)
 # same strings as the mirrored function).
 PROTECTION_SOURCE=""
 default_branch_requires_pr() {
-  if [ "$FORCE_BRANCH" = "1" ]; then
+  if [ "${FORCE_BRANCH:-0}" = "1" ]; then
     PROTECTION_SOURCE="--branch forced the branch + PR path (detection skipped)"
     return 0
   fi
@@ -109,7 +118,7 @@ default_branch_requires_pr() {
   command -v gh >/dev/null 2>&1 || return 1    # fail open — same reason
   # From here on the forge *was* asked, so an unhelpful answer fails CLOSED.
   local rule_types
-  if ! rule_types="$(cd <this-repo> && gh api "repos/{owner}/{repo}/rules/branches/$DEFAULT" --jq '.[].type' 2>/dev/null)"; then
+  if ! rule_types="$(cd "$TARGET" && gh api "repos/{owner}/{repo}/rules/branches/$DEFAULT" --jq '.[].type' 2>/dev/null)"; then
     PROTECTION_SOURCE="rules API call failed — assumed protected (fail closed)"
     return 0
   fi
@@ -122,7 +131,7 @@ default_branch_requires_pr() {
     return 0
   fi
   local legacy
-  legacy="$(cd <this-repo> && gh api "repos/{owner}/{repo}/branches/$DEFAULT/protection" \
+  legacy="$(cd "$TARGET" && gh api "repos/{owner}/{repo}/branches/$DEFAULT/protection" \
     --jq '[.required_pull_request_reviews, .required_status_checks] | map(select(. != null)) | length' 2>/dev/null || true)"
   if [[ "$legacy" =~ ^[0-9]+$ && "$legacy" -gt 0 ]]; then
     PROTECTION_SOURCE="legacy branch protection (PR reviews / status checks required)"
@@ -131,6 +140,13 @@ default_branch_requires_pr() {
   return 1   # the forge definitively answered "no rules"
 }
 ```
+
+Keep the absolute `UPDATE_RUN` and `LAND_HELPER` paths with this tool's
+selection through step 5. When a block runs in a fresh shell, restore those
+exact values and clear Git's repository-local environment again before
+invoking Git, a helper, or an installer. Set `TMPDIR` to a directory outside
+the checkouts. Every snapshot, preview, staging and review record belongs
+to this run.
 
 `FORCE_BRANCH=1` is what `--branch` sets — the escape hatch for exactly the
 two fail-open cases above, where the detection cannot run at all (a
@@ -146,15 +162,18 @@ check; and `--no-commit` / `--stage-only` (`NO_COMMIT=1`) lands nothing, so
 it selects nothing:
 
 ```bash
-# The one checkout the preview, apply, staging and commit ALL run in.
-LAND="<this-repo>"
+# Bind the destination before preview. The candidate commit runs detached.
+unset $(git rev-parse --local-env-vars)
+LAND="$TARGET"
 if [ "${NO_COMMIT:-0}" = "1" ]; then
   LAND_SHAPE="uncommitted"        # --no-commit / --stage-only: nothing is landed
 elif [ "${FORCE_BRANCH:-0}" = "1" ]; then
   default_branch_requires_pr      # FORCE_BRANCH short-circuits it: "protected", with PROTECTION_SOURCE set
   LAND_SHAPE="tooling"            # --branch wins from EITHER branch
+elif [ -z "$CUR" ]; then
+  echo "ERROR: choose --branch or a branch checkout before landing from detached HEAD." >&2; exit 1
 elif [ "$CUR" != "$DEFAULT" ]; then
-  LAND_SHAPE="feature"            # on a feature branch, no --branch: commit right here
+  LAND_SHAPE="feature"            # land on the current feature branch
 elif default_branch_requires_pr; then
   LAND_SHAPE="tooling"            # on the default branch, and it is protected
 else
@@ -163,10 +182,8 @@ fi
 
 if [ "$LAND_SHAPE" = "tooling" ]; then
   WANT_BRANCH="tooling/update-<tool>-<new>"   # requested name; may be rewritten below
-  # An inherited GIT_INDEX_FILE would make `worktree add` write the caller's index.
-  unset $(git rev-parse --local-env-vars)
-  git -C <this-repo> fetch origin "$DEFAULT" --quiet
-  if [ -x <this-repo>/.loom/scripts/worktree.sh ] && [ -n "${ISSUE_NUMBER:-}" ]; then
+  git -C "$TARGET" fetch origin "$DEFAULT" --quiet || exit 1
+  if [ -x "$TARGET/.loom/scripts/worktree.sh" ] && [ -n "${ISSUE_NUMBER:-}" ]; then
     # A Loom-managed repo, and this run is already attached to a real issue
     # number: use the repo's own worktree helper — never a bare
     # `git worktree add` — it is what writes the `.loom-managed` sentinel
@@ -184,7 +201,7 @@ if [ "$LAND_SHAPE" = "tooling" ]; then
     # "Custom branch '…' resolved to '…' (feature/ prefix applied)"), so the
     # branch this creates is `feature/tooling/update-<tool>-<new>`, NOT the
     # name passed in — read the real one below, never $WANT_BRANCH.
-    if ! WT_JSON="$(<this-repo>/.loom/scripts/worktree.sh --json "$ISSUE_NUMBER" "$WANT_BRANCH")"; then
+    if ! WT_JSON="$("$TARGET/.loom/scripts/worktree.sh" --json "$ISSUE_NUMBER" "$WANT_BRANCH")"; then
       echo "ERROR: worktree.sh could not prepare the tooling worktree for issue $ISSUE_NUMBER — stopping before any update." >&2
       exit 1
     fi
@@ -196,9 +213,9 @@ if [ "$LAND_SHAPE" = "tooling" ]; then
     # local $DEFAULT, under .loom/worktrees/ when this is a Loom-managed
     # repo, otherwise a sibling scratch directory. `git worktree add -b`
     # takes the name literally — no prefix is applied on this path.
-    WT_ROOT="<this-repo>/.loom/worktrees"; [ -d "<this-repo>/.loom" ] || WT_ROOT="/tmp"
+    WT_ROOT="$TARGET/.loom/worktrees"; [ -d "$TARGET/.loom" ] || WT_ROOT="$UPDATE_RUN"
     WT="$WT_ROOT/tooling-update-<tool>-<new>"
-    git -C <this-repo> worktree add -b "$WANT_BRANCH" "$WT" "origin/$DEFAULT" \
+    git -C "$TARGET" worktree add -b "$WANT_BRANCH" "$WT" "origin/$DEFAULT" \
       || { echo "ERROR: could not create the tooling worktree $WT — stopping before any update." >&2; exit 1; }
   fi
   # Either arm: $WT must be an existing checkout that is its own repo root.
@@ -234,7 +251,13 @@ fi
 # staging and commit follow: $LAND for every tool but Loom's on the tooling
 # shape (the resync block below rebinds it there). Bound here, once, so no
 # later block meets it unset.
+LAND=$(cd "$LAND" && pwd -P) || exit 1
 APPLY="$LAND"
+if [ "$LAND_SHAPE" != uncommitted ]; then
+  destination=$CUR
+  if [ "$LAND_SHAPE" = tooling ]; then destination=$BRANCH; fi
+  "$LAND_HELPER" select "$UPDATE_RUN" "$LAND" "$destination" || exit 1
+fi
 ```
 
 The four shapes, and what each means for the rest of the run:
@@ -243,9 +266,9 @@ The four shapes, and what each means for the rest of the run:
   there is nothing to select: the update is applied in `<this-repo>` and step 5
   is skipped, exactly as before.
 - **`feature`** — on a feature branch, and no `--branch`. The update is applied
-  and committed right there, on the current branch.
+  there and the verified commit fast-forwards the current branch.
 - **`tooling`** — the default branch is protected, or `--branch` was passed from
-  any checkout. The update is applied and committed on a `tooling/…` branch in
+  any checkout. The verified update lands on a `tooling/…` branch in
   a fresh worktree off `origin/$DEFAULT`; `$CUR` and local `$DEFAULT` are never
   touched. On the managed arm `$WT` is whatever `worktreePath` the helper
   **reports**, and a failed or unusable answer — a path that is not its own
@@ -255,8 +278,8 @@ The four shapes, and what each means for the rest of the run:
   construction, which is why Loom's resync stages through `--output` here
   (see its row below).
 - **`default`** — on the default branch, unprotected, and no `--branch`. The
-  update is applied and committed in `<this-repo>` and landed on `$DEFAULT` by
-  fast-forward.
+  update is applied in `<this-repo>`. Step 5 fast-forwards `$DEFAULT` to the
+  verified commit.
 
 If the block stopped with an `ERROR:` line, report it and do not run the
 update: nothing has been applied or committed yet.
@@ -271,6 +294,7 @@ command all three of its runs (preview, local-modification check, apply)
 share:
 
 ```bash
+unset $(git rev-parse --local-env-vars)
 # One resync invocation per tool, bound here once, so the preview, the
 # local-modification check and the apply below all run the same command.
 # $APPLY is the checkout the updater writes into, which step 5's snapshots,
@@ -288,15 +312,9 @@ if [ "$LAND_SHAPE" = "tooling" ] && [ "<tool-root>" = .loom ]; then
   # a preview leaves nothing behind), and step 5 fast-forwards the commit
   # made there onto the tooling branch.
   #
-  # A private parent per invocation (repo#1614): the resync refuses an
-  # --output path that already exists, and a fixed one made a second run
-  # fail against — or, by the old recovery advice, force-remove — a first
-  # run's pending staging worktree. mktemp -d reserves a unique directory
-  # and leaves <dir> itself absent for --output; step 5 removes the parent
-  # together with the worktree.
-  STAGING_ROOT="$(mktemp -d /tmp/update-tools-loom-XXXXXXXX)" \
-    || { echo "ERROR: could not reserve a Loom staging directory under /tmp — stopping before any update." >&2; exit 1; }
-  APPLY="$STAGING_ROOT/worktree"
+  # The private run directory is allocated before the preview. Loom requires
+  # its output path to be absent and creates the detached worktree itself.
+  APPLY="$UPDATE_RUN/worktree"
   RESYNC+=("--output" "$APPLY")
 fi
 ```
@@ -304,6 +322,7 @@ fi
 Stop at the preview for C7 resync tools:
 
 ```bash
+unset $(git rev-parse --local-env-vars)
 git -C <source> pull --ff-only
 # The resync rows resolve their target from cwd (see below), so enter the
 # landing checkout first.
@@ -325,6 +344,7 @@ commit flow, read the landing guide and take its pre-update snapshot in
 apply output for the staging step. Never hand-copy files.
 
 ```bash
+unset $(git rev-parse --local-env-vars)
 if [ "$APPLY" != "$LAND" ]; then
   # Loom's staged apply (repo#1614): its exit status decides whether step 5
   # may stage anything. 0 applied — 75 too: the sync succeeded and only a
@@ -419,8 +439,8 @@ checkout that will be committed.
   Loom withholds its commit recipe. After staging and review, commit with the
   subject above and fast-forward onto `$LAND`'s branch because `<dir>` was
   based on `$LAND`'s HEAD. The tooling block then tries to remove the staging
-  worktree and its parent directory. Run by hand, the script prints the
-  `git add` / `git commit` / `git push` sequence from `<dir>` instead. With
+  worktree, preserving any leftover edits or ignored files. Run by hand, the
+  script prints the `git add` / `git commit` / `git push` sequence from `<dir>` instead. With
   `--base`, it points at `git cherry-pick <sha>`.
   **Each invocation gets its own staging parent** (`mktemp -d`; the resync
   refuses an `--output` path that already exists, and the fixed path this
@@ -439,7 +459,7 @@ checkout that will be committed.
   from `$APPLY` (stage the paths the resync reported `updated` or `created`,
   commit with `$MSG`, fast-forward `$LAND` as the tooling block does), or —
   only on explicit confirmation, since the held-back files' local lines go
-  away — bind a fresh staging path by re-running the staging block, re-run the
+  away — start a fresh run for a new staging path, re-run the
   apply there with `--force`, and repeat step 5; deal with the superseded
   `$APPLY` only after the update has landed.
   `--allow-worktree` is the **fallback** for when you deliberately mean to write
@@ -530,22 +550,27 @@ it costs one `git diff --name-only` per candidate file:
    all: report it and stop.
 
    ```bash
-   ( cd "$LAND" && "${RESYNC[@]}" --dry-run ) > /tmp/update-tools-dryrun.txt 2>&1; rc=$?
-   # 0 = in sync, 2 = drift found — both are answers. Anything else leaves the
-   # flagged set UNKNOWN (not empty): stop, and show what the dry-run said.
-   case "$rc" in
-     0|2) ;;
-     *)
-       echo "ERROR: the resync --dry-run exited $rc — the local-modification set is unknown, not empty — stopping before the apply:" >&2
-       sed 's/^/  /' /tmp/update-tools-dryrun.txt >&2
-       exit 1 ;;
-   esac
-   sed -nE \
-     -e '/^[[:space:]]*would sync[[:space:]]+(CLAUDE|AGENTS)\.md([[:space:]]|$)/d' \
-     -e 's/^[[:space:]]*would (update|sync)[[:space:]]+([^[:space:]]+).*/\2/p' \
-     /tmp/update-tools-dryrun.txt > /tmp/update-tools-would-update.txt
+   unset $(git rev-parse --local-env-vars)
+   (
+     cd "${UPDATE_RUN:?missing private run directory}" || exit 1
+     rc=0; ( cd "$LAND" && "${RESYNC[@]}" --dry-run ) > dryrun.txt 2>&1 || rc=$?
+     # 0 = in sync, 2 = drift found — both are answers. Anything else leaves the
+     # flagged set UNKNOWN (not empty): stop, and show what the dry-run said.
+     case "$rc" in
+       0|2) ;;
+       *)
+         echo "ERROR: the resync --dry-run exited $rc — the local-modification set is unknown, not empty — stopping before the apply:" >&2
+         sed 's/^/  /' dryrun.txt >&2
+         exit 1 ;;
+     esac
+     sed -nE \
+       -e '/^[[:space:]]*would sync[[:space:]]+(CLAUDE|AGENTS)\.md([[:space:]]|$)/d' \
+       -e 's/^[[:space:]]*would (update|sync)[[:space:]]+([^[:space:]]+).*/\2/p' \
+       dryrun.txt > would-update.txt
+   ) || exit 1
    ```
 
+   Read the resulting list from `$UPDATE_RUN/would-update.txt`.
    Both streams are captured — Loom's refusal explains itself on stderr — and
    redirecting to a file already disables the script's ANSI colors, so the
    captured lines are plain paths; strip escapes yourself if you teed the run

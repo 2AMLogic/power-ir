@@ -226,10 +226,9 @@ For each non-dev tool selected for update — whether it was reported `STALE`
 in this order:
 
 1. **Select the landing checkout before anything is previewed, applied or
-   staged.** The tool's updater, the footprint snapshot and the commit must all
-   run in **one checkout**, `$LAND`, decided once **before the first
-   `--dry-run`**. If the block stopped with an `ERROR:` line, report it and do
-   not run the update: nothing has been applied or committed yet.
+   staged.** Bind the destination checkout, branch and tip once **before the
+   first `--dry-run`**. Carry this tool's private run directory into step 5.
+   If the block stopped with an `ERROR:` line, report it and do not run the update: nothing has been applied or committed yet.
 2. **Update the source clone first, then preview the update in `$LAND`.**
    If the source clone has local modifications or `--ff-only` fails, report it
    and skip that tool rather than resolving on your own. Prefer a tool's C7
@@ -299,8 +298,8 @@ that step 4 selected**:
    patch will not re-apply cleanly, stop and report rather than committing the
    loss.
 3. **Commit + land on the checkout step 4 selected — without ever committing
-   straight to the default branch.** Exactly one of three blocks fires, keyed
-   on `$LAND_SHAPE`: `default`, `feature` or `tooling`. **Loom's commit subject
+   straight to the default branch.** All three landing shapes verify a
+   detached candidate before advancing the selected branch. **Loom's commit subject
    is not negotiable**: `chore(loom): resync installed Loom to v<new>`; every
    other tool uses `chore(tooling): update <tool> <old>→<new>`.
 
@@ -313,6 +312,7 @@ that step 4 selected**:
    # the requested `tooling/update-…` name on the worktree.sh path would fail
    # with `src refspec … does not match any`, since the branch there is
    # `feature/tooling/update-…`.
+   unset $(git rev-parse --local-env-vars)
    git -C "$WT" push -u origin "$BRANCH"
    gh pr create --head "$BRANCH" --base "$DEFAULT" --title "$MSG" \
      --body "Automated tool bump via /repo:update-tools (Safety Rule 5 carve-out)."
@@ -331,7 +331,7 @@ that step 4 selected**:
    shape's PR, once opened, is already shared; report its URL instead of a
    push reminder.
 
-**Read before running this step:** `.claude/skills/repo/references/update-tools-landing.md` (or `.agents/skills/repo/references/update-tools-landing.md`) — the footprint snapshot, the net-line cross-check and the three landing-shape commit blocks.
+**Read before running this step:** `.claude/skills/repo/references/update-tools-landing.md` (or `.agents/skills/repo/references/update-tools-landing.md`) — the footprint snapshot, the net-line cross-check and the verified fast-forward.
 
 ## Safety Rules
 
