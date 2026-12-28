@@ -119,6 +119,7 @@ if (LAND=$direct; APPLY=$direct; source "$scratch/snapshot.sh") > "$scratch/snap
     exit 1
 fi
 git -C "$direct" status --porcelain --untracked-files=all | sed 's/^...//' | sort > "$scratch/update-tools-pre.txt"
+git -C "$direct" rev-parse 'HEAD^{tree}' > "$scratch/update-tools-pretree.txt"
 printf 'Updater output\n' > "$direct/payload"
 # shellcheck disable=SC2034,SC1091
 if (LAND=$direct; APPLY=$direct; source "$scratch/stage.sh") > "$scratch/direct.log" 2>&1; then
@@ -145,6 +146,7 @@ for case in empty landed; do
     if [[ "$case" == landed ]]; then
         printf 'Loom output\n' > "$wt/landed.txt"
         git -C "$wt" add landed.txt
+        git -C "$wt" write-tree > "$scratch/update-tools-reviewed.txt"
     fi
     run_tooling "$wt" > "$scratch/tooling-$case.log" 2>&1
     test -f "$wt/setup.local"
@@ -159,4 +161,103 @@ rm -f -- "$idle/payload1.txt"
 run_tooling "$idle" > "$scratch/idle.log" 2>&1
 test ! -e "$idle"
 
-echo 'Landing preserves staged drafts and ignored files, and stages only the confirmed paths.'
+extract 3 "$scratch/review.sh"
+extract 5 "$scratch/default.sh"
+extract 6 "$scratch/feature.sh"
+grep -q 'write-tree' "$scratch/review.sh"
+grep -q 'LAND_SHAPE" = "default"' "$scratch/default.sh"
+grep -q 'LAND_SHAPE" = "feature"' "$scratch/feature.sh"
+
+new_repo() {
+    git init -q -b main "$1"
+    git -C "$1" config user.name 'Landing Test'
+    git -C "$1" config user.email 'landing@example.invalid'
+    git -C "$1" config commit.gpgSign false
+    git -C "$1" config core.hooksPath "$1/.git/hooks"
+    printf 'Original notes\n' > "$1/notes.md"
+    git -C "$1" add notes.md
+    git -C "$1" commit -qm 'Initial checkout'
+}
+# shellcheck disable=SC2034,SC1090
+run_block() (
+    LAND=$1 APPLY=$1 LAND_SHAPE=$2 DEFAULT=main CUR=main MSG='chore(tooling): update'
+    source "$scratch/$3.sh"
+)
+
+# Default branch: a file staged by the temporary branch's checkout hook must
+# not reach main.
+hooked="$scratch/hooked"
+new_repo "$hooked"
+run_block "$hooked" default snapshot
+printf 'Updater output\n' > "$hooked/payload"
+run_block "$hooked" default stage
+run_block "$hooked" default review > /dev/null
+printf '#!/bin/sh\necho unreviewed > checkout-note.txt\ngit add checkout-note.txt\n' > "$hooked/.git/hooks/post-checkout"
+chmod +x "$hooked/.git/hooks/post-checkout"
+main=$(git -C "$hooked" rev-parse main)
+if run_block "$hooked" default default > "$scratch/hooked.log" 2>&1; then
+    echo 'The default recipe committed an index changed after review.' >&2
+    exit 1
+fi
+test "$(git -C "$hooked" rev-parse main)" = "$main"
+test "$(git -C "$hooked" rev-parse HEAD)" = "$main"
+
+# A commit hook that adds a file must not reach main either.
+rm -- "$hooked/.git/hooks/post-checkout"
+git -C "$hooked" rm -qf checkout-note.txt
+git -C "$hooked" checkout -q main
+git -C "$hooked" branch -qD 'tooling/update-<tool>-<new>'
+printf '#!/bin/sh\necho unreviewed > commit-note.txt\ngit add commit-note.txt\n' > "$hooked/.git/hooks/pre-commit"
+chmod +x "$hooked/.git/hooks/pre-commit"
+if run_block "$hooked" default default > "$scratch/commit-hook.log" 2>&1; then
+    echo 'The default recipe landed a commit that differs from the review.' >&2
+    exit 1
+fi
+test "$(git -C "$hooked" rev-parse main)" = "$main"
+
+# Without hooks the reviewed update lands.
+plain="$scratch/plain"
+new_repo "$plain"
+run_block "$plain" default snapshot
+printf 'Updater output\n' > "$plain/payload"
+run_block "$plain" default stage
+run_block "$plain" default review > /dev/null
+run_block "$plain" default default > /dev/null 2>&1
+test "$(git -C "$plain" show main:payload)" = 'Updater output'
+
+# The updater rewriting an already-dirty file stops before anything is staged.
+dirty="$scratch/dirty"
+new_repo "$dirty"
+printf 'User note\n' >> "$dirty/notes.md"
+run_block "$dirty" feature snapshot
+printf 'Updater block\n' >> "$dirty/notes.md"
+printf 'Updater output\n' > "$dirty/payload"
+if run_block "$dirty" feature stage > "$scratch/dirty.log" 2>&1; then
+    echo 'The direct recipe accepted an update overlapping a local edit.' >&2
+    exit 1
+fi
+grep -qx notes.md "$scratch/dirty.log"
+git -C "$dirty" diff --cached --quiet HEAD --
+
+# An untouched local edit stays out of the commit.
+printf 'User note\n' >> "$plain/notes.md"
+run_block "$plain" feature snapshot
+printf 'Next output\n' > "$plain/payload"
+run_block "$plain" feature stage
+run_block "$plain" feature review > /dev/null
+run_block "$plain" feature feature > /dev/null
+test "$(git -C "$plain" diff-tree --no-commit-id --name-only -r HEAD)" = payload
+test "$(git -C "$plain" status --porcelain)" = ' M notes.md'
+
+# An inherited GIT_INDEX_FILE is neither read nor written.
+caller="$scratch/caller.index"
+GIT_INDEX_FILE=$caller git -C "$land" read-tree HEAD
+cp -- "$caller" "$caller.before"
+alt="$scratch/alternate"
+git -C "$land" worktree add -q --detach "$alt" HEAD
+printf 'Loom output\n' > "$alt/alternate.txt"
+GIT_INDEX_FILE=$caller run_stage "$alt" confirmed alternate.txt
+cmp "$caller" "$caller.before"
+test "$(git -C "$alt" diff --cached --name-only)" = alternate.txt
+
+echo 'Landing preserves local edits and ignored files, and commits only the reviewed paths.'

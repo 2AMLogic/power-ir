@@ -22,11 +22,25 @@ Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 
    checkout hook's) would be committed unreviewed. If the block below stops, do
    not run the updater; leave the index to the operator.
 
+   Every block that stages or commits starts by clearing Git's
+   repository-local environment variables. An inherited `GIT_INDEX_FILE` or
+   `GIT_DIR` overrides `git -C`, and would read and write the caller's index
+   instead of the target checkout's own.
+
+   The snapshot also records the working tree's content, through a scratch
+   index: filenames alone cannot show that the updater rewrote a file that was
+   already dirty.
+
    ```bash
+   unset $(git rev-parse --local-env-vars)
    if [ "$APPLY" = "$LAND" ]; then
      git -C "$LAND" diff --cached --quiet --no-ext-diff --ignore-submodules=none HEAD -- \
        || { echo "ERROR: $LAND already holds staged changes, or its index could not be read. Nothing was updated, staged or committed. Inspect it (git -C $LAND diff --cached) and commit or unstage that work first." >&2; exit 1; }
      git -C "$LAND" status --porcelain --untracked-files=all | sed 's/^...//' | sort > /tmp/update-tools-pre.txt
+     GIT_INDEX_FILE=/tmp/update-tools-index git -C "$LAND" read-tree HEAD \
+       && GIT_INDEX_FILE=/tmp/update-tools-index git -C "$LAND" add -A \
+       && GIT_INDEX_FILE=/tmp/update-tools-index git -C "$LAND" write-tree > /tmp/update-tools-pretree.txt \
+       || { echo "ERROR: could not record the working tree of $LAND. Do not run the updater." >&2; exit 1; }
    fi
    ```
 
@@ -57,7 +71,12 @@ Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 
    `no` it hides every file the installer just created — the commit landed
    without it and the run reported success (repo#1616).
 
+   A direct update stops if the updater changed a file that already had
+   uncommitted edits: staging it would commit those edits, and leaving it out
+   would drop part of the update. Reconcile such a file by hand.
+
    ```bash
+   unset $(git rev-parse --local-env-vars)
    if [ "$APPLY" != "$LAND" ]; then
      # A checkout hook may have staged content before Loom ran (repo#1622).
      index_state=0
@@ -74,6 +93,15 @@ Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 
          || { echo "ERROR: could not stage Loom's update in $APPLY — nothing was committed; inspect it." >&2; exit 1; }
      fi
    else
+     GIT_INDEX_FILE=/tmp/update-tools-index git -C "$APPLY" read-tree HEAD \
+       && GIT_INDEX_FILE=/tmp/update-tools-index git -C "$APPLY" add -A \
+       && GIT_INDEX_FILE=/tmp/update-tools-index git -C "$APPLY" write-tree > /tmp/update-tools-posttree.txt \
+       && git -C "$APPLY" diff-tree -r --name-only --no-renames HEAD "$(cat /tmp/update-tools-pretree.txt)" > /tmp/update-tools-dirty.txt \
+       && git -C "$APPLY" diff-tree -r --name-only --no-renames "$(cat /tmp/update-tools-pretree.txt)" "$(cat /tmp/update-tools-posttree.txt)" > /tmp/update-tools-touched.txt \
+       || { echo "ERROR: could not compare $APPLY with its snapshot — nothing was staged or committed; inspect it." >&2; exit 1; }
+     if grep -Fx -f /tmp/update-tools-dirty.txt /tmp/update-tools-touched.txt >&2; then
+       echo "ERROR: the updater changed the paths above, which already had uncommitted edits in $APPLY. Nothing was staged or committed; your edits and the update are both in the working tree. Reconcile those files by hand." >&2; exit 1
+     fi
      git -C "$APPLY" status --porcelain --untracked-files=all | sed 's/^...//' | sort > /tmp/update-tools-post.txt
      # Paths the installer actually changed = post minus pre:
      comm -13 /tmp/update-tools-pre.txt /tmp/update-tools-post.txt > /tmp/update-tools-changed.txt
@@ -106,15 +134,15 @@ Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 
    touched:
 
    ```bash
-   review_paths=()
-   if [ "$APPLY" = "$LAND" ]; then
-     review_paths=( $(cat /tmp/update-tools-changed.txt) )
-   fi
-   git -C "$APPLY" diff --stat --cached -- ${review_paths[@]+"${review_paths[@]}"}
+   unset $(git rev-parse --local-env-vars)
+   # The whole index, unfiltered: this is exactly what will be committed.
+   git -C "$APPLY" diff --stat --cached
    # Net line delta per changed file (added - removed), most-negative first —
    # a resync that dropped a local patch shows up as a large negative number:
-   git -C "$APPLY" diff --numstat --cached -- ${review_paths[@]+"${review_paths[@]}"} \
+   git -C "$APPLY" diff --numstat --cached \
      | awk '{printf "%+d\t%s\n", $(1) - $(2), $(3)}' | sort -n
+   # Record what was reviewed; step 3 commits this tree or nothing.
+   git -C "$APPLY" write-tree > /tmp/update-tools-reviewed.txt
    ```
 
    **Any file from step 4's `LOCAL MODIFICATIONS` set whose net delta is
@@ -152,7 +180,12 @@ Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 
    commit the block below fast-forwards onto the tooling branch — so neither
    local `$DEFAULT` nor the feature branch the run started on is ever written
    to, and for Loom nor is the primary checkout. Exactly one of the three
-   blocks below fires, keyed on `$LAND_SHAPE`:
+   blocks below fires, keyed on `$LAND_SHAPE`.
+
+   Each block commits only the tree recorded by item 2. A checkout or commit
+   hook can change the index after the review, so each compares the index
+   before committing and the commit afterwards, and stops on a difference.
+   After changing what is staged, re-run item 2:
 
    ```bash
    MSG="chore(tooling): update <tool> <old>→<new>"
@@ -190,10 +223,20 @@ Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 
      # short-lived branch, then fast-forward merge it in — lands on the
      # default branch without a straight-to-main commit.
      tmp="tooling/update-<tool>-<new>"
-     git -C "$LAND" checkout -b "$tmp"
-     git -C "$LAND" commit -m "$MSG"
-     git -C "$LAND" checkout "$DEFAULT"
-     git -C "$LAND" merge --ff-only "$tmp"
+     unset $(git rev-parse --local-env-vars)
+     reviewed=$(cat /tmp/update-tools-reviewed.txt 2>/dev/null) || reviewed=
+     git -C "$LAND" checkout -b "$tmp" \
+       || { echo "ERROR: could not check out '$tmp'. Nothing was committed; inspect $LAND." >&2; exit 1; }
+     [ -n "$reviewed" ] && [ "$(git -C "$LAND" write-tree)" = "$reviewed" ] \
+       || { echo "ERROR: the index of $LAND is not the reviewed one (did a checkout hook stage something?). Nothing was committed; $LAND is on '$tmp'." >&2; exit 1; }
+     git -C "$LAND" commit -m "$MSG" \
+       || { echo "ERROR: the commit was refused. $LAND is on '$tmp' with the update staged." >&2; exit 1; }
+     [ "$(git -C "$LAND" rev-parse 'HEAD^{tree}')" = "$reviewed" ] \
+       || { echo "ERROR: the commit on '$tmp' differs from the reviewed tree. '$DEFAULT' was not changed; inspect it (git -C $LAND show --stat HEAD)." >&2; exit 1; }
+     git -C "$LAND" checkout "$DEFAULT" \
+       || { echo "ERROR: could not return to '$DEFAULT'. The update is committed on '$tmp'." >&2; exit 1; }
+     git -C "$LAND" merge --ff-only "$tmp" \
+       || { echo "ERROR: '$DEFAULT' refused the fast-forward. The update is committed on '$tmp'." >&2; exit 1; }
      git -C "$LAND" branch -d "$tmp"
    fi
    ```
@@ -204,7 +247,14 @@ Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 
    if [ "$LAND_SHAPE" = "feature" ]; then
      # Commit here and report where it landed — do NOT switch branches
      # mid-session and disturb the user's working state.
-     git -C "$LAND" commit -m "$MSG"
+     unset $(git rev-parse --local-env-vars)
+     reviewed=$(cat /tmp/update-tools-reviewed.txt 2>/dev/null) || reviewed=
+     [ -n "$reviewed" ] && [ "$(git -C "$LAND" write-tree)" = "$reviewed" ] \
+       || { echo "ERROR: the index of $LAND is not the reviewed one. Nothing was committed." >&2; exit 1; }
+     git -C "$LAND" commit -m "$MSG" \
+       || { echo "ERROR: the commit was refused. The update is still staged in $LAND." >&2; exit 1; }
+     [ "$(git -C "$LAND" rev-parse 'HEAD^{tree}')" = "$reviewed" ] \
+       || { echo "ERROR: the commit on '$CUR' differs from the reviewed tree. Inspect it (git -C $LAND show --stat HEAD) before pushing." >&2; exit 1; }
      echo "Landed the update on '$CUR' (not '$DEFAULT') — you are on a feature branch."
    fi
    ```
@@ -217,6 +267,7 @@ Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 
 
    ```bash
    if [ "$LAND_SHAPE" = "tooling" ]; then
+     unset $(git rev-parse --local-env-vars)
      # $LAND must still be on $BRANCH, the branch step 4 selected (repo#1622).
      # A switch in that checkout since then would take the commit — for a staged
      # Loom run, the fast-forward — onto whatever branch it finds, and report
@@ -265,8 +316,13 @@ Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 
        # worktree; every other tool's into $LAND itself ($APPLY = $LAND there).
        # A refused commit STOPS the run (repo#1614): the update is intact in
        # $APPLY's index, and nothing below may remove that checkout.
+       reviewed=$(cat /tmp/update-tools-reviewed.txt 2>/dev/null) || reviewed=
+       [ -n "$reviewed" ] && [ "$(git -C "$APPLY" write-tree)" = "$reviewed" ] \
+         || { echo "ERROR: the index of $APPLY is not the reviewed one. Nothing was committed or removed." >&2; exit 1; }
        git -C "$APPLY" commit -m "$MSG" \
          || { echo "ERROR: the commit was refused. The update is staged, intact, in $APPLY — fix the cause, then re-run this block; the paths are still staged there. Nothing was removed." >&2; exit 1; }
+       [ "$(git -C "$APPLY" rev-parse 'HEAD^{tree}')" = "$reviewed" ] \
+         || { echo "ERROR: the commit in $APPLY differs from the reviewed tree. It was not landed further and nothing was removed; inspect it (git -C $APPLY show --stat HEAD)." >&2; exit 1; }
        # A staged Loom run committed in $APPLY — a detached worktree based on
        # $LAND's HEAD — so bring that commit onto the tooling branch by a
        # fast-forward, then drop the staging worktree.

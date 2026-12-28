@@ -163,6 +163,8 @@ fi
 
 if [ "$LAND_SHAPE" = "tooling" ]; then
   WANT_BRANCH="tooling/update-<tool>-<new>"   # requested name; may be rewritten below
+  # An inherited GIT_INDEX_FILE would make `worktree add` write the caller's index.
+  unset $(git rev-parse --local-env-vars)
   git -C <this-repo> fetch origin "$DEFAULT" --quiet
   if [ -x <this-repo>/.loom/scripts/worktree.sh ] && [ -n "${ISSUE_NUMBER:-}" ]; then
     # A Loom-managed repo, and this run is already attached to a real issue
