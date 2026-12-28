@@ -17,8 +17,15 @@ Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 
 
    In step 4, after confirmation and before applying each tool's update, run:
 
+   A direct update also needs an index with nothing staged in it: its commit
+   takes the whole index, so staged work already there (the operator's, or a
+   checkout hook's) would be committed unreviewed. If the block below stops, do
+   not run the updater; leave the index to the operator.
+
    ```bash
    if [ "$APPLY" = "$LAND" ]; then
+     git -C "$LAND" diff --cached --quiet --no-ext-diff --ignore-submodules=none HEAD -- \
+       || { echo "ERROR: $LAND already holds staged changes, or its index could not be read. Nothing was updated, staged or committed. Inspect it (git -C $LAND diff --cached) and commit or unstage that work first." >&2; exit 1; }
      git -C "$LAND" status --porcelain --untracked-files=all | sed 's/^...//' | sort > /tmp/update-tools-pre.txt
    fi
    ```
@@ -72,13 +79,20 @@ Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 
      comm -13 /tmp/update-tools-pre.txt /tmp/update-tools-post.txt > /tmp/update-tools-changed.txt
      git -C "$APPLY" add -- $(cat /tmp/update-tools-changed.txt) \
        || { echo "ERROR: could not stage the updater's footprint in $APPLY — nothing was committed; inspect it." >&2; exit 1; }
+     # The commit takes the whole index, so every staged path must be one of
+     # the confirmed paths.
+     git -C "$APPLY" diff --cached --name-only --no-renames --ignore-submodules=none HEAD -- > /tmp/update-tools-staged.txt \
+       || { echo "ERROR: could not read the index of $APPLY — nothing was committed; inspect it." >&2; exit 1; }
+     if grep -Fxv -f /tmp/update-tools-changed.txt /tmp/update-tools-staged.txt >&2; then
+       echo "ERROR: the paths above are staged in $APPLY but are not part of the updater's footprint. Nothing was committed and the index is left as it is; inspect it (git -C $APPLY diff --cached)." >&2; exit 1
+     fi
    fi
    ```
 
    If the selected path list is empty, report "already current" and skip the
    commit. The tooling block below handles this and tries a plain `worktree
-   remove` for an idle staged checkout. Git keeps the checkout if it still
-   holds changes.
+   remove` for an idle staged checkout. The checkout is kept if it still holds
+   changes or ignored files.
 
    **For a direct update this recipe is unchanged whether step 4 ran a resync
    or a full installer re-run for a `layout_version` bump** — `post − pre`
@@ -233,9 +247,17 @@ Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 
      fi
      if [ "$staged_state" -eq 0 ]; then
        if [ "$APPLY" != "$LAND" ]; then
-         git -C "$LAND" -c status.showUntrackedFiles=normal worktree remove "$APPLY" \
-           || { echo "ERROR: nothing to commit, but the staging worktree at $APPLY is not clean and was kept — inspect it (git -C $APPLY status --untracked-files=all) before removing it." >&2; exit 1; }
-         rmdir "$(dirname "$APPLY")" 2>/dev/null || true
+         # A plain remove still deletes ignored files, so look for them first.
+         ignored=$(git -C "$APPLY" ls-files --others --ignored --exclude-standard) \
+           || { echo "ERROR: nothing to commit, but ignored files in $APPLY could not be listed. The staging worktree was kept." >&2; exit 1; }
+         if [ -n "$ignored" ]; then
+           echo "NOTE: the staging worktree at $APPLY is kept because it holds ignored files. Inspect it (git -C $APPLY status --ignored) before removing it:" >&2
+           printf '%s\n' "$ignored" >&2
+         else
+           git -C "$LAND" -c status.showUntrackedFiles=normal worktree remove "$APPLY" \
+             || { echo "ERROR: nothing to commit, but the staging worktree at $APPLY is not clean and was kept — inspect it (git -C $APPLY status --untracked-files=all) before removing it." >&2; exit 1; }
+           rmdir "$(dirname "$APPLY")" 2>/dev/null || true
+         fi
        fi
        echo "already current — the updater changed nothing in $APPLY; nothing to commit."
      else
@@ -271,9 +293,17 @@ Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 
          # Never --force here — that is what discarded a refused commit.
          # -c status.showUntrackedFiles=normal: the remove's clean check must
          # see a hook's untracked leftover that an operator's `no` setting hides.
-         git -C "$LAND" -c status.showUntrackedFiles=normal worktree remove "$APPLY" \
-           || { echo "ERROR: the update landed on '$BRANCH', but the staging worktree at $APPLY could not be removed — it holds uncommitted changes. Look at what it holds (git -C $APPLY status --untracked-files=all) before removing it by hand: a plain worktree remove succeeds once it is clean, and --force would discard whatever is there." >&2; exit 1; }
-         rmdir "$(dirname "$APPLY")" 2>/dev/null || true
+         # It deletes ignored files without refusing, so look for those first.
+         ignored=$(git -C "$APPLY" ls-files --others --ignored --exclude-standard) \
+           || { echo "ERROR: the update landed on '$BRANCH', but ignored files in $APPLY could not be listed. The staging worktree was kept." >&2; exit 1; }
+         if [ -n "$ignored" ]; then
+           echo "NOTE: the staging worktree at $APPLY is kept because it holds ignored files. Inspect it (git -C $APPLY status --ignored) before removing it:" >&2
+           printf '%s\n' "$ignored" >&2
+         else
+           git -C "$LAND" -c status.showUntrackedFiles=normal worktree remove "$APPLY" \
+             || { echo "ERROR: the update landed on '$BRANCH', but the staging worktree at $APPLY could not be removed — it holds uncommitted changes. Look at what it holds (git -C $APPLY status --untracked-files=all) before removing it by hand: a plain worktree remove succeeds once it is clean, and --force would discard whatever is there." >&2; exit 1; }
+           rmdir "$(dirname "$APPLY")" 2>/dev/null || true
+         fi
        fi
        echo "Landed on '$BRANCH' in $LAND instead of '$CUR' ($PROTECTION_SOURCE)."
      fi

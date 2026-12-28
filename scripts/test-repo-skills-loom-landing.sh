@@ -90,4 +90,73 @@ test "$(git -C "$clean" ls-files --others --exclude-standard)" = payload1.txt
 test "$(git -C "$land" rev-parse HEAD)" = "$head"
 test -z "$(git -C "$land" status --porcelain)"
 
-echo 'Loom landing preserves the checkout-hook index and stages only the reported paths.'
+# Extract the other published blocks the same way.
+extract() {
+    awk -v want="$1" '
+        /^   ```bash$/ { block++; next }
+        /^   ```$/ && block == want { exit }
+        block == want { print substr($0, 4) }
+    ' "$guide" | sed "s|/tmp/update-tools-|$scratch/update-tools-|g" > "$2"
+    test -s "$2"
+}
+extract 1 "$scratch/snapshot.sh"
+extract 7 "$scratch/tooling.sh"
+grep -q 'LAND_SHAPE" = "tooling"' "$scratch/tooling.sh"
+
+# Direct update: a staged draft stops the run before the updater, and also at
+# staging time, so it never reaches a commit.
+direct="$scratch/direct"
+git -C "$land" worktree add -q -b tooling/direct "$direct" HEAD
+git -C "$direct" restore --staged --worktree .
+rm -f -- "$direct/payload1.txt"
+printf 'A staged draft\n' >> "$direct/README.md"
+git -C "$direct" add README.md
+git -C "$direct" show HEAD:README.md > "$direct/README.md"
+draft=$(git -C "$direct" rev-parse :README.md)
+# shellcheck disable=SC2034,SC1091
+if (LAND=$direct; APPLY=$direct; source "$scratch/snapshot.sh") > "$scratch/snapshot.log" 2>&1; then
+    echo 'The direct snapshot accepted an index with a staged draft.' >&2
+    exit 1
+fi
+git -C "$direct" status --porcelain --untracked-files=all | sed 's/^...//' | sort > "$scratch/update-tools-pre.txt"
+printf 'Updater output\n' > "$direct/payload"
+# shellcheck disable=SC2034,SC1091
+if (LAND=$direct; APPLY=$direct; source "$scratch/stage.sh") > "$scratch/direct.log" 2>&1; then
+    echo 'The direct staging recipe accepted a staged path outside its footprint.' >&2
+    exit 1
+fi
+grep -qx README.md "$scratch/direct.log"
+test "$(git -C "$direct" rev-parse :README.md)" = "$draft"
+test "$(git -C "$direct" rev-parse HEAD)" = "$head"
+
+# Automatic cleanup keeps a staging worktree that holds an ignored file, both
+# for an empty update and after a successful fast-forward.
+printf '*.local\npayload1.txt\n' >> "$land/.git/info/exclude"
+# shellcheck disable=SC2034,SC1091
+run_tooling() (
+    LAND=$land APPLY=$1 LAND_SHAPE=tooling BRANCH=tooling/loom CUR=main
+    MSG='chore(loom): resync installed Loom to v0.0.0' PROTECTION_SOURCE=test
+    source "$scratch/tooling.sh"
+)
+for case in empty landed; do
+    wt="$scratch/ignored-$case"
+    git -C "$land" worktree add -q --detach "$wt" HEAD
+    printf 'keep me\n' > "$wt/setup.local"
+    if [[ "$case" == landed ]]; then
+        printf 'Loom output\n' > "$wt/landed.txt"
+        git -C "$wt" add landed.txt
+    fi
+    run_tooling "$wt" > "$scratch/tooling-$case.log" 2>&1
+    test -f "$wt/setup.local"
+    grep -q 'holds ignored files' "$scratch/tooling-$case.log"
+done
+test "$(git -C "$land" show HEAD:landed.txt)" = 'Loom output'
+
+# Without ignored files the idle staging worktree is still removed.
+idle="$scratch/idle"
+git -C "$land" worktree add -q --detach "$idle" HEAD
+rm -f -- "$idle/payload1.txt"
+run_tooling "$idle" > "$scratch/idle.log" 2>&1
+test ! -e "$idle"
+
+echo 'Landing preserves staged drafts and ignored files, and stages only the confirmed paths.'
