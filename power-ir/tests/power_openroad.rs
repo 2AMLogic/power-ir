@@ -86,6 +86,10 @@ use power_ir::power::{
 };
 use serde::Deserialize;
 
+/// The second design: only its primary inputs carry activity.
+#[path = "power_openroad/propagation.rs"]
+mod propagation;
+
 /// Seconds per picosecond.
 const PS: f64 = 1e-12;
 /// Farads per femtofarad.
@@ -1079,8 +1083,13 @@ struct FreshRun {
 /// the program present, a nonzero exit or an output that does not parse is
 /// a failure.
 fn fresh_run(caller: &Path) -> Option<FreshRun> {
-    let scratch = Scratch::new("run");
-    for (name, content) in inputs() {
+    fresh_run_of(caller, "run", &inputs())
+}
+
+/// [`fresh_run`] on the files of any design.
+fn fresh_run_of(caller: &Path, tag: &str, inputs: &[(&str, String)]) -> Option<FreshRun> {
+    let scratch = Scratch::new(tag);
+    for (name, content) in inputs {
         fs::write(scratch.dir.join(name), content).expect("write a file of the run");
     }
     let output = Openroad::new(caller).run(ARGS, &scratch.dir)?;
@@ -1122,7 +1131,7 @@ fn version(caller: &Path) -> Option<String> {
 }
 
 /// The text of a capture of `run` by the program of `version`.
-fn capture_text(run: &FreshRun, version: &str) -> String {
+fn capture_text(run: &FreshRun, version: &str, inputs: &[(&str, String)]) -> String {
     let mut text = format!(
         "power-ir differential capture: gate-level power against report_power of OpenROAD\n\
          program: {PROGRAM}\n\
@@ -1130,11 +1139,11 @@ fn capture_text(run: &FreshRun, version: &str) -> String {
          command: {PROGRAM} {}\n",
         ARGS.join(" ")
     );
-    for (name, content) in inputs() {
+    for (name, content) in inputs {
         text.push_str("----- file: ");
         text.push_str(name);
         text.push_str(" -----\n");
-        text.push_str(&content);
+        text.push_str(content);
     }
     text.push_str(&format!(
         "----- output: {SUMMARY_COMMAND} -----\n{}",
@@ -1330,5 +1339,9 @@ fn record_capture() {
     let caller = std::env::current_dir().expect("caller directory");
     let run = fresh_run(&caller).unwrap_or_else(|| panic!("recording needs {PROGRAM} on PATH"));
     let version = version(&caller).expect("the program reports a version");
-    fs::write(Path::new(&destination), capture_text(&run, &version)).expect("write the capture");
+    fs::write(
+        Path::new(&destination),
+        capture_text(&run, &version, &inputs()),
+    )
+    .expect("write the capture");
 }
