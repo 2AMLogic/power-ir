@@ -64,14 +64,43 @@
 //! Conditional `internal_power` arcs, `related_pg_pin`, arcs with several
 //! related pins and nets without a driver are outside this comparison.
 //!
+//! # The SPEF variant
+//!
+//! [`Load::ReadSpef`] runs the same design with the loads read from a SPEF
+//! instead of `set_load`: [`spef`] writes one `*D_NET` block per net of
+//! [`NETS`] whose total is the wire capacitance of the net, through a name
+//! map that lists every instance and net. The internal nets hold a resistor
+//! from their driver to an internal node and on to each receiver, and
+//! capacitors to ground at the node. A capacitor of `0.25` fF couples the
+//! internal nodes of `n1` and `n2`; the SPEF lists it in the block of each
+//! of the two nets at its full value, as the format does, and each block's
+//! ground capacitors make up the rest of its total.
+//!
+//! `read_spef -coupling_reduction_factor 1.0` loads every driven net with
+//! the sum of the records of its block, the coupling capacitor included at
+//! full value in both of its nets, so the wire loads are those of
+//! [`Load::SetLoad`] and the two captures agree. Under a factor of `0.0`
+//! the program drops the coupling capacitor from both nets; `power` counts
+//! it in each net whose driver charges it, so the comparison fixes the
+//! factor at `1.0`. The program ignores a declared total that differs from
+//! the records of its block, as `spef` does, and takes the declared total
+//! of a block without records.
+//!
+//! `power` reads the same SPEF with `spef::parse` and sets the wire
+//! capacitances with `spef::annotate` on a netlist that holds a sentinel
+//! in every net, so a net the annotation misses fails the comparison.
+//!
 //! # The capture
 //!
-//! `fixtures/report_power_openroad.txt` is the output of one run, with the
-//! program version, the command and every input file. The capture tests
-//! always run. `live_openroad_agrees_with_the_capture_and_power_ir` runs the
-//! program when it is on `PATH` and skips when it is not; with the program
+//! `fixtures/report_power_openroad.txt` and
+//! `fixtures/report_power_openroad_spef.txt` are the outputs of one run
+//! each, with the program version, the command and every input file. The
+//! capture tests always run. `live_openroad_agrees_with_the_capture_and_power_ir`
+//! and `live_openroad_agrees_with_the_spef_capture_and_power_ir` run the
+//! program when it is on `PATH` and skip when it is not; with the program
 //! present, a nonzero exit or an output that does not parse is a failure.
-//! `record_capture` writes a fresh capture, for a new program version.
+//! `record_capture` and `record_spef_capture` write fresh captures, for a
+//! new program version.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -84,6 +113,7 @@ use power_ir::liberty::{Boundary, Library};
 use power_ir::power::{
     analyze, Activity, Connection, Instance, Net, Netlist, PinRole, Power, Report,
 };
+use power_ir::spef::{annotate, parse, Spef};
 use serde::Deserialize;
 
 /// Seconds per picosecond.
@@ -106,6 +136,35 @@ const SUPPLY_V: f64 = 0.9;
 const REL_TOL: f64 = 1e-6;
 
 const CAPTURE: &str = include_str!("fixtures/report_power_openroad.txt");
+const SPEF_CAPTURE: &str = include_str!("fixtures/report_power_openroad_spef.txt");
+
+/// How the external program learns the wire capacitance of each net.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Load {
+    /// `set_load` on each driven net, in femtofarads of [`NETS`].
+    SetLoad,
+    /// `read_spef` of the file [`spef`] writes, with every coupling
+    /// capacitor at full value.
+    ReadSpef,
+}
+
+/// The SPEF file of [`Load::ReadSpef`].
+const SPEF_FILE: &str = "power.spef";
+/// The `read_spef` command of [`Load::ReadSpef`].
+const READ_SPEF: &str = "read_spef -coupling_reduction_factor 1.0 power.spef";
+
+/// The capacitors between two nets of the SPEF: the two nets and the
+/// capacitance in femtofarads, listed in the block of each of them.
+const COUPLING_FF: &[(&str, &str, f64)] = &[("n1", "n2", 0.25), ("n2", "n1", 0.25)];
+
+/// Resistance in ohms of every resistor of the SPEF: one from the driver
+/// to the internal node of the net and one from it to each receiver.
+const RESISTANCE_OHM: f64 = 10.0;
+
+/// The wire capacitance in femtofarads the netlist of [`Load::ReadSpef`]
+/// holds before the annotation, in every net: a value no net of [`NETS`]
+/// has, so a net the annotation misses fails the comparison.
+const SENTINEL_F: f64 = 99.0;
 
 /// The external program, as resolved on `PATH`.
 const PROGRAM: &str = "openroad";
@@ -619,8 +678,8 @@ fn verilog() -> String {
 
 /// The Tcl script of the one run: read the design, set the clock, the
 /// slews, the loads and the activities of [`NETS`], and write the two
-/// reports to files.
-fn tcl() -> String {
+/// reports to files. The loads come from `set_load` or from the SPEF.
+fn tcl(load: Load) -> String {
     let mut script = String::from(
         "read_lef top.lef\nread_liberty power.lib\nread_verilog top.v\nlink_design top\n",
     );
@@ -642,10 +701,12 @@ fn tcl() -> String {
                 ));
             }
             Some((inst, pin)) => {
-                script.push_str(&format!(
-                    "set_load {} [get_nets {}]\n",
-                    net.wire_f, net.name
-                ));
+                if load == Load::SetLoad {
+                    script.push_str(&format!(
+                        "set_load {} [get_nets {}]\n",
+                        net.wire_f, net.name
+                    ));
+                }
                 script.push_str(&format!(
                     "set_power_activity -pins [get_pins {}/{}] {activity}\n",
                     inst.name, pin
@@ -658,19 +719,138 @@ fn tcl() -> String {
             ));
         }
     }
+    if load == Load::ReadSpef {
+        script.push_str(READ_SPEF);
+        script.push('\n');
+    }
     script.push_str(&format!("{SUMMARY_COMMAND} > {SUMMARY_JSON}\n"));
     script.push_str(&format!("{INSTANCES_COMMAND} > {INSTANCES_JSON}\n"));
     script
 }
 
+/// The index of `name` in the name map of the SPEF: the instances of
+/// [`INSTANCES`], then the nets of [`NETS`], numbered from one.
+fn mapped(name: &str) -> String {
+    let position = INSTANCES
+        .iter()
+        .map(|inst| inst.name)
+        .chain(NETS.iter().map(|net| net.name))
+        .position(|candidate| candidate == name)
+        .expect("a name of the design");
+    format!("*{}", position + 1)
+}
+
+/// The coupling capacitors listed in the block of `net`, as the other net
+/// and the capacitance in femtofarads.
+fn couplings(net: &str) -> impl Iterator<Item = (&'static str, f64)> + '_ {
+    COUPLING_FF
+        .iter()
+        .filter(move |(from, _, _)| *from == net)
+        .map(|(_, other, capacitance_f)| (*other, *capacitance_f))
+}
+
+/// The SPEF of [`Load::ReadSpef`], as [the module documents](self#the-spef-variant).
+fn spef() -> String {
+    let mut text = String::from(
+        "*SPEF \"IEEE 1481-1999\"\n\
+         *DESIGN \"top\"\n\
+         *DATE \"1970-01-01T00:00:00Z\"\n\
+         *VENDOR \"power-ir\"\n\
+         *PROGRAM \"power-ir\"\n\
+         *VERSION \"0\"\n\
+         *DESIGN_FLOW \"FULL_CONNECTIVITY\" \"NAME_SCOPE LOCAL\"\n\
+         *DIVIDER /\n\
+         *DELIMITER :\n\
+         *BUS_DELIMITER [ ]\n\
+         *T_UNIT 1 PS\n\
+         *C_UNIT 1 FF\n\
+         *R_UNIT 1 OHM\n\
+         *L_UNIT 1 HENRY\n\n",
+    );
+    text.push_str("*NAME_MAP\n");
+    for name in INSTANCES
+        .iter()
+        .map(|inst| inst.name)
+        .chain(NETS.iter().map(|net| net.name))
+    {
+        text.push_str(&format!("{} {name}\n", mapped(name)));
+    }
+    for net in NETS {
+        text.push_str(&format!(
+            "\n*D_NET {} {}\n*CONN\n",
+            mapped(net.name),
+            net.wire_f
+        ));
+        let receivers: Vec<String> = receivers(net.name)
+            .map(|(inst, pin)| format!("{}:{pin}", mapped(inst)))
+            .collect();
+        let source = match driver(net.name) {
+            None => {
+                text.push_str(&format!("*P {} I\n", mapped(net.name)));
+                None
+            }
+            Some((inst, pin)) => {
+                text.push_str(&format!("*I {}:{pin} O\n", mapped(inst.name)));
+                Some(format!("{}:{pin}", mapped(inst.name)))
+            }
+        };
+        for receiver in &receivers {
+            text.push_str(&format!("*I {receiver} I\n"));
+        }
+        let Some(source) = source else {
+            text.push_str("*END\n");
+            continue;
+        };
+        let node = format!("{}:1", mapped(net.name));
+        let coupling_f: f64 = couplings(net.name)
+            .map(|(_, capacitance_f)| capacitance_f)
+            .sum();
+        text.push_str("*CAP\n");
+        text.push_str(&format!("1 {node} {}\n", net.wire_f - coupling_f));
+        for (index, (other, capacitance_f)) in couplings(net.name).enumerate() {
+            text.push_str(&format!(
+                "{} {node} {}:1 {capacitance_f}\n",
+                index + 2,
+                mapped(other)
+            ));
+        }
+        text.push_str("*RES\n");
+        text.push_str(&format!("1 {source} {node} {RESISTANCE_OHM}\n"));
+        for (index, receiver) in receivers.iter().enumerate() {
+            text.push_str(&format!(
+                "{} {node} {receiver} {RESISTANCE_OHM}\n",
+                index + 2
+            ));
+        }
+        text.push_str("*END\n");
+    }
+    text
+}
+
 /// Every file the run reads, by name and content.
-fn inputs() -> [(&'static str, String); 4] {
-    [
+fn inputs(load: Load) -> Vec<(&'static str, String)> {
+    let files = vec![
         ("top.lef", lef()),
         ("power.lib", LIBERTY.to_owned()),
         ("top.v", verilog()),
-        ("power.tcl", tcl()),
-    ]
+        ("power.tcl", tcl(load)),
+    ];
+    match load {
+        Load::SetLoad => files,
+        Load::ReadSpef => {
+            let mut files = files;
+            files.push((SPEF_FILE, spef()));
+            files
+        }
+    }
+}
+
+/// What `analyze` makes of `design` with the shared library.
+fn power_of(design: &Netlist) -> Report {
+    let library = Library::parse(LIBERTY).expect("the shared library parses");
+    // Every coordinate lies inside the breakpoints of its table, so the
+    // boundary policy never applies.
+    analyze(&library, design, Boundary::Clamp).expect("the design analyzes without diagnostics")
 }
 
 /// What `analyze` makes of the design once `mutate` has changed the
@@ -678,14 +858,52 @@ fn inputs() -> [(&'static str, String); 4] {
 fn power_with(mutate: impl FnOnce(&mut Library)) -> Report {
     let mut library = Library::parse(LIBERTY).expect("the shared library parses");
     mutate(&mut library);
-    // Every coordinate lies inside the breakpoints of its table, so the
-    // boundary policy never applies.
     analyze(&library, &netlist(), Boundary::Clamp).expect("the design analyzes without diagnostics")
 }
 
 /// What `analyze` makes of the design.
 fn power() -> Report {
     power_with(|_| {})
+}
+
+/// The SPEF of the design as `power` reads it.
+fn parasitics() -> Spef {
+    parse(&spef()).expect("the SPEF of the design parses")
+}
+
+/// The design with the wire capacitance of every net set to `wire_f`
+/// femtofarads, in place of the wire capacitance of [`NETS`].
+fn with_wire(wire_f: f64) -> Netlist {
+    let mut design = netlist();
+    for net in &mut design.nets {
+        net.wire_capacitance_f = wire_f * FF;
+    }
+    design
+}
+
+/// The design with the sentinel in every net, before the SPEF is
+/// annotated.
+fn sentinel() -> Netlist {
+    with_wire(SENTINEL_F)
+}
+
+/// The design with no wire capacitance at all: what the analysis sees
+/// when the SPEF is left out.
+fn no_wire_load() -> Netlist {
+    with_wire(0.0)
+}
+
+/// The design once the SPEF is annotated onto it, and what the annotation
+/// reported.
+fn spef_netlist() -> (Netlist, power_ir::spef::Annotation) {
+    let mut design = sentinel();
+    let annotation = annotate(&parasitics(), &mut design, 0);
+    (design, annotation)
+}
+
+/// What `analyze` makes of the design once the SPEF is annotated onto it.
+fn spef_power() -> Report {
+    power_of(&spef_netlist().0)
 }
 
 /// One line of a `report_power -format json`: watts.
@@ -972,9 +1190,12 @@ fn parse_capture(text: &str) -> Capture {
 }
 
 impl Capture {
-    /// The committed capture with its run parsed.
-    fn load() -> (Self, Oracle) {
-        let capture = parse_capture(CAPTURE);
+    /// The committed capture of `load` with its run parsed.
+    fn load(load: Load) -> (Self, Oracle) {
+        let capture = parse_capture(match load {
+            Load::SetLoad => CAPTURE,
+            Load::ReadSpef => SPEF_CAPTURE,
+        });
         let run = Oracle::parse(
             &capture.reports[INSTANCES_COMMAND],
             &capture.reports[SUMMARY_COMMAND],
@@ -1078,9 +1299,12 @@ struct FreshRun {
 /// and returns its reports, or `None` when no `openroad` is on `PATH`. With
 /// the program present, a nonzero exit or an output that does not parse is
 /// a failure.
-fn fresh_run(caller: &Path) -> Option<FreshRun> {
-    let scratch = Scratch::new("run");
-    for (name, content) in inputs() {
+fn fresh_run(caller: &Path, load: Load) -> Option<FreshRun> {
+    let scratch = Scratch::new(match load {
+        Load::SetLoad => "run",
+        Load::ReadSpef => "run-spef",
+    });
+    for (name, content) in inputs(load) {
         fs::write(scratch.dir.join(name), content).expect("write a file of the run");
     }
     let output = Openroad::new(caller).run(ARGS, &scratch.dir)?;
@@ -1122,7 +1346,7 @@ fn version(caller: &Path) -> Option<String> {
 }
 
 /// The text of a capture of `run` by the program of `version`.
-fn capture_text(run: &FreshRun, version: &str) -> String {
+fn capture_text(run: &FreshRun, version: &str, load: Load) -> String {
     let mut text = format!(
         "power-ir differential capture: gate-level power against report_power of OpenROAD\n\
          program: {PROGRAM}\n\
@@ -1130,7 +1354,7 @@ fn capture_text(run: &FreshRun, version: &str) -> String {
          command: {PROGRAM} {}\n",
         ARGS.join(" ")
     );
-    for (name, content) in inputs() {
+    for (name, content) in inputs(load) {
         text.push_str("----- file: ");
         text.push_str(name);
         text.push_str(" -----\n");
@@ -1184,7 +1408,7 @@ fn internal_slews_match_their_drivers() {
 
 #[test]
 fn the_capture_names_the_run_and_holds_its_files() {
-    let (capture, oracle) = Capture::load();
+    let (capture, oracle) = Capture::load(Load::SetLoad);
     let header = |key: &str| capture.header.get(key).map(String::as_str);
     assert_eq!(header("program"), Some(PROGRAM));
     assert_eq!(
@@ -1192,7 +1416,7 @@ fn the_capture_names_the_run_and_holds_its_files() {
         Some(format!("{PROGRAM} {}", ARGS.join(" ")).as_str())
     );
     assert!(header("version").is_some_and(|version| !version.is_empty()));
-    let files: BTreeMap<String, String> = inputs()
+    let files: BTreeMap<String, String> = inputs(Load::SetLoad)
         .into_iter()
         .map(|(name, content)| (name.to_owned(), content))
         .collect();
@@ -1209,7 +1433,7 @@ fn the_capture_names_the_run_and_holds_its_files() {
 
 #[test]
 fn capture_agrees_with_power_ir_per_instance_and_in_total() {
-    let (_, oracle) = Capture::load();
+    let (_, oracle) = Capture::load(Load::SetLoad);
     let subjects = subjects(&power());
     eprintln!(
         "largest relative difference from the capture: {:.3e}",
@@ -1225,7 +1449,7 @@ fn capture_agrees_with_power_ir_per_instance_and_in_total() {
 
 #[test]
 fn the_multi_arc_instance_agrees_on_its_own() {
-    let (_, oracle) = Capture::load();
+    let (_, oracle) = Capture::load(Load::SetLoad);
     let report = power();
     let entry = report
         .instance(MULTI_ARC_INSTANCE)
@@ -1244,7 +1468,7 @@ fn the_multi_arc_instance_agrees_on_its_own() {
 
 #[test]
 fn doubled_internal_energy_fails_against_the_capture() {
-    let (_, oracle) = Capture::load();
+    let (_, oracle) = Capture::load(Load::SetLoad);
     let affected = power()
         .instances
         .iter()
@@ -1276,7 +1500,7 @@ fn doubled_internal_energy_fails_against_the_capture() {
 
 #[test]
 fn switching_power_without_the_half_fails_against_the_capture() {
-    let (_, oracle) = Capture::load();
+    let (_, oracle) = Capture::load(Load::SetLoad);
     let report = power();
     let affected = report
         .instances
@@ -1300,11 +1524,11 @@ fn switching_power_without_the_half_fails_against_the_capture() {
 #[test]
 fn live_openroad_agrees_with_the_capture_and_power_ir() {
     let caller = std::env::current_dir().expect("caller directory");
-    let Some(run) = fresh_run(&caller) else {
+    let Some(run) = fresh_run(&caller, Load::SetLoad) else {
         eprintln!("skipping: no {PROGRAM} executable on PATH");
         return;
     };
-    let (capture, recorded) = Capture::load();
+    let (capture, recorded) = Capture::load(Load::SetLoad);
     let mismatches = differences(&oracle_subjects(&run.oracle), &recorded);
     if !mismatches.is_empty() {
         let live = version(&caller).unwrap_or_else(|| "unknown".to_owned());
@@ -1328,7 +1552,293 @@ fn record_capture() {
     let destination = std::env::var_os("POWER_IR_RECORD_CAPTURE")
         .expect("set POWER_IR_RECORD_CAPTURE to the destination file");
     let caller = std::env::current_dir().expect("caller directory");
-    let run = fresh_run(&caller).unwrap_or_else(|| panic!("recording needs {PROGRAM} on PATH"));
+    let run = fresh_run(&caller, Load::SetLoad)
+        .unwrap_or_else(|| panic!("recording needs {PROGRAM} on PATH"));
     let version = version(&caller).expect("the program reports a version");
-    fs::write(Path::new(&destination), capture_text(&run, &version)).expect("write the capture");
+    fs::write(
+        Path::new(&destination),
+        capture_text(&run, &version, Load::SetLoad),
+    )
+    .expect("write the capture");
+}
+
+/// The instances with internal power, with the design total: the subjects
+/// whose internal power depends on a load.
+fn load_sensitive() -> Vec<String> {
+    let mut subjects: Vec<String> = power()
+        .instances
+        .iter()
+        .filter(|entry| entry.power.internal_w > 0.0)
+        .map(|entry| entry.instance.clone())
+        .collect();
+    subjects.push(Subject::TOTAL.to_owned());
+    subjects
+}
+
+/// The instances that drive a net, with the design total: the subjects
+/// whose switching power depends on a load.
+fn driven() -> Vec<String> {
+    let mut subjects: Vec<String> = INSTANCES
+        .iter()
+        .filter(|inst| inst.terms.iter().any(|term| !is_input(inst, term.pin)))
+        .map(|inst| inst.name.to_owned())
+        .collect();
+    subjects.push(Subject::TOTAL.to_owned());
+    subjects
+}
+
+/// The mismatches of `component` among `mismatches`.
+fn component<'a>(mismatches: &'a [Mismatch], component: &'static str) -> Vec<&'a Mismatch> {
+    mismatches
+        .iter()
+        .filter(|mismatch| mismatch.component == component)
+        .collect()
+}
+
+/// Whether `mismatches` holds exactly one mismatch of each subject of
+/// `subjects`.
+fn exactly(mismatches: &[&Mismatch], subjects: &[String]) -> bool {
+    mismatches.len() == subjects.len()
+        && subjects.iter().all(|subject| {
+            mismatches
+                .iter()
+                .any(|mismatch| mismatch.subject == *subject)
+        })
+}
+
+/// Whether `actual` is `expected` within `1e-15` relative error.
+fn assert_close(actual: f64, expected: f64, what: &str) {
+    let relative = relative_difference(actual, expected);
+    assert!(
+        actual == expected || relative <= 1e-15,
+        "{what}: {actual:e} against {expected:e}, {relative:e} relative"
+    );
+}
+
+#[test]
+fn the_spef_blocks_match_the_nets_of_the_design() {
+    let parasitics = parasitics();
+    assert_eq!(parasitics.header.design, "top");
+    assert!(
+        parasitics.unsupported.is_empty(),
+        "{:?}",
+        parasitics.unsupported
+    );
+    let names: Vec<&str> = parasitics
+        .nets
+        .iter()
+        .map(|net| net.name.as_str())
+        .collect();
+    assert_eq!(names, NETS.iter().map(|net| net.name).collect::<Vec<_>>());
+    for net in NETS {
+        let block = parasitics.net(net.name).expect("a block per net");
+        assert_close(block.wire_capacitance_f(), net.wire_f * FF, net.name);
+        assert_close(
+            block.declared_total_f,
+            block.wire_capacitance_f(),
+            "the records sum to the declared total",
+        );
+        if driver(net.name).is_some() {
+            let ground: f64 = block
+                .capacitors
+                .iter()
+                .filter(|capacitor| capacitor.other.is_none())
+                .map(|capacitor| capacitor.capacitance_f)
+                .sum();
+            let listed: Vec<(Option<&str>, f64)> = block
+                .capacitors
+                .iter()
+                .filter(|capacitor| capacitor.other.is_some())
+                .map(|capacitor| (capacitor.other.as_deref(), capacitor.capacitance_f / FF))
+                .collect();
+            let expected: Vec<(Option<String>, f64)> = couplings(net.name)
+                .map(|(other, capacitance_f)| {
+                    let other = parasitics.net(other).expect("the other net");
+                    (Some(format!("{}:1", other.name)), capacitance_f)
+                })
+                .collect();
+            let expected: Vec<(Option<&str>, f64)> = expected
+                .iter()
+                .map(|(node, capacitance_f)| (node.as_deref(), *capacitance_f))
+                .collect();
+            assert_eq!(listed, expected, "net {}", net.name);
+            let total_f = net.wire_f - couplings(net.name).map(|(_, f)| f).sum::<f64>();
+            assert_close(ground, total_f * FF, "the ground capacitors");
+            assert_eq!(block.resistors.len(), 2);
+            for resistor in &block.resistors {
+                assert_eq!(resistor.resistance_ohm, RESISTANCE_OHM);
+            }
+        } else {
+            assert!(block.capacitors.is_empty() && block.resistors.is_empty());
+        }
+    }
+}
+
+#[test]
+fn the_annotation_replaces_every_sentinel() {
+    let (design, annotation) = spef_netlist();
+    assert_eq!(annotation.annotated, NETS.len());
+    assert_eq!(annotation.unannotated_total, 0);
+    assert_eq!(annotation.spef_only_total, 0);
+    assert!(annotation.unannotated.is_empty() && annotation.spef_only.is_empty());
+    assert_eq!(power_of(&design), spef_power());
+    assert_ne!(power_of(&sentinel()), spef_power());
+    assert!(power_of(&no_wire_load()).total.switching_w < spef_power().total.switching_w);
+}
+
+#[test]
+fn the_spef_capture_names_the_run_and_holds_its_files() {
+    let (capture, oracle) = Capture::load(Load::ReadSpef);
+    let header = |key: &str| capture.header.get(key).map(String::as_str);
+    assert_eq!(header("program"), Some(PROGRAM));
+    assert_eq!(
+        header("command"),
+        Some(format!("{PROGRAM} {}", ARGS.join(" ")).as_str())
+    );
+    let set_load = Capture::load(Load::SetLoad).0;
+    assert_eq!(
+        capture.header.get("version"),
+        set_load.header.get("version")
+    );
+    let files: BTreeMap<String, String> = inputs(Load::ReadSpef)
+        .into_iter()
+        .map(|(name, content)| (name.to_owned(), content))
+        .collect();
+    assert_eq!(
+        capture.inputs, files,
+        "the capture holds the files the tables generate"
+    );
+    assert!(capture.inputs["power.tcl"].contains(READ_SPEF));
+    assert!(!capture.inputs["power.tcl"].contains("set_load"));
+    let names: Vec<&str> = oracle.instances.keys().map(String::as_str).collect();
+    assert_eq!(
+        names,
+        INSTANCES.iter().map(|inst| inst.name).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn the_spef_capture_agrees_with_the_capture_of_set_load() {
+    let (_, recorded) = Capture::load(Load::SetLoad);
+    let (_, spef) = Capture::load(Load::ReadSpef);
+    let mismatches = differences(&oracle_subjects(&spef), &recorded);
+    assert!(
+        mismatches.is_empty(),
+        "beyond {REL_TOL} relative:\n{}",
+        joined(&mismatches)
+    );
+}
+
+#[test]
+fn spef_capture_agrees_with_power_ir_per_instance_and_in_total() {
+    let (_, oracle) = Capture::load(Load::ReadSpef);
+    let report = spef_power();
+    let subjects = subjects(&report);
+    eprintln!(
+        "largest relative difference from the SPEF capture: {:.3e}",
+        largest_relative_difference(&subjects, &oracle)
+    );
+    let mismatches = differences(&subjects, &oracle);
+    assert!(
+        mismatches.is_empty(),
+        "beyond {REL_TOL} relative:\n{}",
+        joined(&mismatches)
+    );
+    let (_, set_load) = Capture::load(Load::SetLoad);
+    let mismatches = differences(&subjects, &set_load);
+    assert!(
+        mismatches.is_empty(),
+        "beyond {REL_TOL} relative from the set_load capture:\n{}",
+        joined(&mismatches)
+    );
+}
+
+#[test]
+fn without_the_spef_loads_the_design_fails_against_the_spef_capture() {
+    let (_, oracle) = Capture::load(Load::ReadSpef);
+    let report = power_of(&no_wire_load());
+    let mismatches = differences(&subjects(&report), &oracle);
+    let internal = component(&mismatches, "internal");
+    let switching = component(&mismatches, "switching");
+    assert!(exactly(&internal, &load_sensitive()), "{mismatches:?}");
+    assert!(exactly(&switching, &driven()), "{mismatches:?}");
+    assert_eq!(
+        internal.len() + switching.len(),
+        mismatches.len(),
+        "{mismatches:?}"
+    );
+    for mismatch in &switching {
+        assert!(mismatch.ours < mismatch.recorded, "{mismatch}");
+    }
+    assert!(
+        mismatches.iter().all(|mismatch| mismatch.subject != "u5"),
+        "the sink drives nothing and is unaffected: {mismatches:?}"
+    );
+}
+
+#[test]
+fn coupling_counted_twice_fails_against_the_spef_capture() {
+    let (_, oracle) = Capture::load(Load::ReadSpef);
+    let mut design = spef_netlist().0;
+    for net in &mut design.nets {
+        if couplings(net.name.as_str()).next().is_some() {
+            net.wire_capacitance_f += COUPLING_FF[0].2 * FF;
+        }
+    }
+    let mismatches = differences(&subjects(&power_of(&design)), &oracle);
+    let internal = component(&mismatches, "internal");
+    let switching = component(&mismatches, "switching");
+    let subjects = [
+        MULTI_ARC_INSTANCE.to_owned(),
+        "u1".to_owned(),
+        Subject::TOTAL.to_owned(),
+    ];
+    assert!(exactly(&internal, &subjects), "{mismatches:?}");
+    assert!(exactly(&switching, &subjects), "{mismatches:?}");
+    assert_eq!(
+        internal.len() + switching.len(),
+        mismatches.len(),
+        "{mismatches:?}"
+    );
+}
+
+#[test]
+fn live_openroad_agrees_with_the_spef_capture_and_power_ir() {
+    let caller = std::env::current_dir().expect("caller directory");
+    let Some(run) = fresh_run(&caller, Load::ReadSpef) else {
+        eprintln!("skipping: no {PROGRAM} executable on PATH");
+        return;
+    };
+    let (capture, recorded) = Capture::load(Load::ReadSpef);
+    let mismatches = differences(&oracle_subjects(&run.oracle), &recorded);
+    if !mismatches.is_empty() {
+        let live = version(&caller).unwrap_or_else(|| "unknown".to_owned());
+        panic!(
+            "openroad {live} against the SPEF capture of openroad {}:\n{}",
+            capture.header.get("version").map_or("?", String::as_str),
+            joined(&mismatches)
+        );
+    }
+    let mismatches = differences(&subjects(&spef_power()), &run.oracle);
+    assert!(
+        mismatches.is_empty(),
+        "beyond {REL_TOL} relative:\n{}",
+        joined(&mismatches)
+    );
+}
+
+#[test]
+#[ignore = "records the committed SPEF capture with the openroad on PATH; set POWER_IR_RECORD_SPEF_CAPTURE to the destination file"]
+fn record_spef_capture() {
+    let destination = std::env::var_os("POWER_IR_RECORD_SPEF_CAPTURE")
+        .expect("set POWER_IR_RECORD_SPEF_CAPTURE to the destination file");
+    let caller = std::env::current_dir().expect("caller directory");
+    let run = fresh_run(&caller, Load::ReadSpef)
+        .unwrap_or_else(|| panic!("recording needs {PROGRAM} on PATH"));
+    let version = version(&caller).expect("the program reports a version");
+    fs::write(
+        Path::new(&destination),
+        capture_text(&run, &version, Load::ReadSpef),
+    )
+    .expect("write the capture");
 }
