@@ -60,9 +60,6 @@ Not on `main`:
 - No licence gate runs in CI yet (#4; PR #12 is open).
 - No IR-drop report and no `ngspice` differential test (#6; PR #17 is open).
   The solver is so far verified analytically only.
-- No differential test against OpenROAD `psm`. The gate-power engine is
-  checked against OpenROAD `report_power` (#40); the DC solver has no `psm`
-  comparison yet.
 - The crate is a library only: there is no `src/main.rs` and no CLI. The first
   CLI is scoped in #3.
 - `docs/specs/` holds only its [`README.md`](docs/specs/README.md): no
