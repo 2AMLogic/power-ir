@@ -10,7 +10,8 @@ reports, PDN current-tap export, and JSON IR-drop reports. It also builds PDN
 models from strap and via geometry and solves transient rail droop with
 decoupling capacitance and package RL.
 The workspace tests include a clean-room licence and provenance gate, plus
-differential checks against `ngspice` and OpenROAD `report_power`.
+differential checks against `ngspice`, OpenROAD `report_power` and OpenROAD
+`psm` (`analyze_power_grid`, on two small self-authored grids).
 
 ## Why build this
 
