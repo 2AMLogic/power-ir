@@ -2,7 +2,8 @@
 //!
 //! The reader walks the `library`, `cell` and `pin` groups of one library and
 //! lifts `cell_leakage_power`, `leakage_power()`, `internal_power()` and pin
-//! `capacitance` into typed, SI-normalized structs. For activity propagation
+//! `capacitance` into typed, SI-normalized structs. It keeps the pin
+//! `direction` for [`crate::verilog`]. For activity propagation
 //! it also keeps the pin `function` text, whether a pin declares
 //! `three_state` and whether a cell holds a sequential group. Every other group is
 //! skipped by balanced-brace matching and never interpreted, so timing, noise
@@ -317,11 +318,27 @@ pub struct InternalPower {
     pub fall_power: PowerTable,
 }
 
+/// The `direction` a pin declares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    /// `input`.
+    Input,
+    /// `output`.
+    Output,
+    /// `inout`.
+    Inout,
+    /// `internal`.
+    Internal,
+}
+
 /// A cell pin.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pin {
     /// Pin name.
     pub name: String,
+    /// The `direction` of the pin; `None` when it declares none, repeats the
+    /// attribute or gives any other value. [`crate::verilog`] needs it.
+    pub direction: Option<Direction>,
     /// Pin capacitance in farads; `None` when the pin declares none.
     pub capacitance_f: Option<f64>,
     /// The `function` expression as the library spells it; `None` when the
@@ -840,12 +857,25 @@ fn read_cell(group: &Group, name: &str, reader: &mut Reader) -> Result<Cell, Err
 fn read_pin(group: &Group, name: &str, cell: &mut Cell, reader: &mut Reader) -> Result<(), Error> {
     let mut pin = Pin {
         name: name.to_owned(),
+        direction: None,
         capacitance_f: None,
         function: None,
         three_state: false,
     };
+    let mut directions = 0;
     for statement in &group.body {
         match statement {
+            Statement::Attribute(attribute) if attribute.name == "direction" => {
+                // Lenient, as for `function`: power analysis does not need it.
+                directions += 1;
+                pin.direction = match string_attribute(attribute, "a pin direction") {
+                    Ok("input") if directions == 1 => Some(Direction::Input),
+                    Ok("output") if directions == 1 => Some(Direction::Output),
+                    Ok("inout") if directions == 1 => Some(Direction::Inout),
+                    Ok("internal") if directions == 1 => Some(Direction::Internal),
+                    _ => None,
+                };
+            }
             Statement::Attribute(attribute) if attribute.name == "capacitance" => {
                 pin.capacitance_f = Some(scaled_number(
                     attribute,
