@@ -16,17 +16,14 @@
 //! Internal energies are on input pins and on the single-input output arcs
 //! and both arcs of the two-input cells.
 //!
-//! # A difference this design avoids
+//! # The arc split
 //!
-//! `power` shares the output transitions of a cell between its arcs in
-//! proportion to the related nets' toggle rates. Given `function`,
-//! OpenROAD `26Q3-1510-g6cb3f2b704` was observed to share them in proportion
-//! to each rate times the probability that the output is sensitized to that
-//! input: with `u3`'s `A` slew at 15 ps and `B` at 25 ps its internal power
-//! matched a share of 0.5205 for `A`, against 0.4783 by rate, 1% lower in
-//! total than `power` for `u3`. The two shares coincide for XOR. Both inputs
-//! of `u3` have one slew here, so its arcs cost the same and the share does
-//! not matter. This check therefore does not cover the arc split.
+//! `power` shares the output transitions of a cell between its arcs by each
+//! related net's toggle rate times the probability that the output is
+//! sensitised to it, as OpenROAD `26Q3-1510-g6cb3f2b704` was observed to.
+//! Both inputs of `u3` have one slew here, so its arcs cost the same and the
+//! share does not matter. This check therefore does not cover the arc split;
+//! the parent's NAND does.
 //!
 //! The capture is `fixtures/report_power_openroad_propagation.txt`; the
 //! harness, the tolerance [`REL_TOL`] and the parsers are the parent's. The
