@@ -996,9 +996,12 @@ fn missing_and_ambiguous_references_are_diagnosed_with_their_names() {
             leakage_power_w: 0.0,
             state_leakage: Vec::new(),
             internal_power: Vec::new(),
+            sequential: false,
             pins: vec![Pin {
                 name: "I".into(),
                 capacitance_f: Some(-PF),
+                function: None,
+                three_state: false,
             }],
         }],
         skipped_groups: Vec::new(),

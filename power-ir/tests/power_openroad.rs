@@ -116,6 +116,10 @@ use power_ir::power::{
 use power_ir::spef::{annotate, parse, Spef};
 use serde::Deserialize;
 
+/// The second design: only its primary inputs carry activity.
+#[path = "power_openroad/propagation.rs"]
+mod propagation;
+
 /// Seconds per picosecond.
 const PS: f64 = 1e-12;
 /// Farads per femtofarad.
@@ -1295,16 +1299,13 @@ struct FreshRun {
     oracle: Oracle,
 }
 
-/// Runs the program on the files of [`inputs`] in a fresh scratch directory
+/// Runs the program on the supplied files in a fresh scratch directory
 /// and returns its reports, or `None` when no `openroad` is on `PATH`. With
 /// the program present, a nonzero exit or an output that does not parse is
 /// a failure.
-fn fresh_run(caller: &Path, load: Load) -> Option<FreshRun> {
-    let scratch = Scratch::new(match load {
-        Load::SetLoad => "run",
-        Load::ReadSpef => "run-spef",
-    });
-    for (name, content) in inputs(load) {
+fn fresh_run_of(caller: &Path, tag: &str, inputs: &[(&str, String)]) -> Option<FreshRun> {
+    let scratch = Scratch::new(tag);
+    for (name, content) in inputs {
         fs::write(scratch.dir.join(name), content).expect("write a file of the run");
     }
     let output = Openroad::new(caller).run(ARGS, &scratch.dir)?;
@@ -1346,7 +1347,7 @@ fn version(caller: &Path) -> Option<String> {
 }
 
 /// The text of a capture of `run` by the program of `version`.
-fn capture_text(run: &FreshRun, version: &str, load: Load) -> String {
+fn capture_text(run: &FreshRun, version: &str, inputs: &[(&str, String)]) -> String {
     let mut text = format!(
         "power-ir differential capture: gate-level power against report_power of OpenROAD\n\
          program: {PROGRAM}\n\
@@ -1354,11 +1355,11 @@ fn capture_text(run: &FreshRun, version: &str, load: Load) -> String {
          command: {PROGRAM} {}\n",
         ARGS.join(" ")
     );
-    for (name, content) in inputs(load) {
+    for (name, content) in inputs {
         text.push_str("----- file: ");
         text.push_str(name);
         text.push_str(" -----\n");
-        text.push_str(&content);
+        text.push_str(content);
     }
     text.push_str(&format!(
         "----- output: {SUMMARY_COMMAND} -----\n{}",
@@ -1524,7 +1525,7 @@ fn switching_power_without_the_half_fails_against_the_capture() {
 #[test]
 fn live_openroad_agrees_with_the_capture_and_power_ir() {
     let caller = std::env::current_dir().expect("caller directory");
-    let Some(run) = fresh_run(&caller, Load::SetLoad) else {
+    let Some(run) = fresh_run_of(&caller, "set-load", &inputs(Load::SetLoad)) else {
         eprintln!("skipping: no {PROGRAM} executable on PATH");
         return;
     };
@@ -1552,12 +1553,13 @@ fn record_capture() {
     let destination = std::env::var_os("POWER_IR_RECORD_CAPTURE")
         .expect("set POWER_IR_RECORD_CAPTURE to the destination file");
     let caller = std::env::current_dir().expect("caller directory");
-    let run = fresh_run(&caller, Load::SetLoad)
+    let inputs = inputs(Load::SetLoad);
+    let run = fresh_run_of(&caller, "record-set-load", &inputs)
         .unwrap_or_else(|| panic!("recording needs {PROGRAM} on PATH"));
     let version = version(&caller).expect("the program reports a version");
     fs::write(
         Path::new(&destination),
-        capture_text(&run, &version, Load::SetLoad),
+        capture_text(&run, &version, &inputs),
     )
     .expect("write the capture");
 }
@@ -1718,6 +1720,20 @@ fn the_spef_capture_names_the_run_and_holds_its_files() {
 }
 
 #[test]
+fn capture_writer_records_the_files_for_each_load_mode() {
+    for (mode, expected) in [(Load::SetLoad, CAPTURE), (Load::ReadSpef, SPEF_CAPTURE)] {
+        let (capture, oracle) = Capture::load(mode);
+        let run = FreshRun {
+            summary_json: capture.reports[SUMMARY_COMMAND].clone(),
+            instances_json: capture.reports[INSTANCES_COMMAND].clone(),
+            oracle,
+        };
+        let text = capture_text(&run, &capture.header["version"], &inputs(mode));
+        assert_eq!(text, expected, "{mode:?}");
+    }
+}
+
+#[test]
 fn the_spef_capture_agrees_with_the_capture_of_set_load() {
     let (_, recorded) = Capture::load(Load::SetLoad);
     let (_, spef) = Capture::load(Load::ReadSpef);
@@ -1805,7 +1821,7 @@ fn coupling_counted_twice_fails_against_the_spef_capture() {
 #[test]
 fn live_openroad_agrees_with_the_spef_capture_and_power_ir() {
     let caller = std::env::current_dir().expect("caller directory");
-    let Some(run) = fresh_run(&caller, Load::ReadSpef) else {
+    let Some(run) = fresh_run_of(&caller, "spef", &inputs(Load::ReadSpef)) else {
         eprintln!("skipping: no {PROGRAM} executable on PATH");
         return;
     };
@@ -1833,12 +1849,13 @@ fn record_spef_capture() {
     let destination = std::env::var_os("POWER_IR_RECORD_SPEF_CAPTURE")
         .expect("set POWER_IR_RECORD_SPEF_CAPTURE to the destination file");
     let caller = std::env::current_dir().expect("caller directory");
-    let run = fresh_run(&caller, Load::ReadSpef)
+    let inputs = inputs(Load::ReadSpef);
+    let run = fresh_run_of(&caller, "record-spef", &inputs)
         .unwrap_or_else(|| panic!("recording needs {PROGRAM} on PATH"));
     let version = version(&caller).expect("the program reports a version");
     fs::write(
         Path::new(&destination),
-        capture_text(&run, &version, Load::ReadSpef),
+        capture_text(&run, &version, &inputs),
     )
     .expect("write the capture");
 }

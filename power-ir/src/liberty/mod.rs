@@ -1,8 +1,10 @@
 //! Liberty (`.lib`) reader for the power-related subset of a cell library.
 //!
 //! The reader walks the `library`, `cell` and `pin` groups of one library and
-//! lifts only `cell_leakage_power`, `leakage_power()`, `internal_power()` and
-//! pin `capacitance` into typed, SI-normalized structs. Every other group is
+//! lifts `cell_leakage_power`, `leakage_power()`, `internal_power()` and pin
+//! `capacitance` into typed, SI-normalized structs. For activity propagation
+//! it also keeps the pin `function` text, whether a pin declares
+//! `three_state` and whether a cell holds a sequential group. Every other group is
 //! skipped by balanced-brace matching and never interpreted, so timing, noise
 //! and power-intent data cannot disturb the power data. Each table keeps the
 //! axis identity declared by its template, so a later lookup can resolve the
@@ -322,6 +324,13 @@ pub struct Pin {
     pub name: String,
     /// Pin capacitance in farads; `None` when the pin declares none.
     pub capacitance_f: Option<f64>,
+    /// The `function` expression as the library spells it; `None` when the
+    /// pin declares none. A declaration that is repeated or is not a single
+    /// string is kept as the empty string, which no consumer can evaluate.
+    pub function: Option<String>,
+    /// Whether the pin declares `three_state`, so that `function` alone does
+    /// not describe the value of its net.
+    pub three_state: bool,
 }
 
 /// A cell of the library.
@@ -338,6 +347,9 @@ pub struct Cell {
     pub pins: Vec<Pin>,
     /// `internal_power` groups in document order, pin-level and cell-level.
     pub internal_power: Vec<InternalPower>,
+    /// Whether the cell holds an `ff`, `latch`, `ff_bank`, `latch_bank` or
+    /// `statetable` group, so its outputs depend on stored state.
+    pub sequential: bool,
 }
 
 impl Cell {
@@ -785,6 +797,7 @@ fn read_cell(group: &Group, name: &str, reader: &mut Reader) -> Result<Cell, Err
         state_leakage: Vec::new(),
         pins: Vec::new(),
         internal_power: Vec::new(),
+        sequential: false,
     };
     let mut pin_names = HashSet::new();
     for statement in &group.body {
@@ -810,7 +823,13 @@ fn read_cell(group: &Group, name: &str, reader: &mut Reader) -> Result<Cell, Err
                     let name = unique_group_name(sub, &mut pin_names)?;
                     read_pin(sub, name, &mut cell, reader)?;
                 }
-                _ => reader.skip(&sub.name),
+                name => {
+                    cell.sequential |= matches!(
+                        name,
+                        "ff" | "latch" | "ff_bank" | "latch_bank" | "statetable"
+                    );
+                    reader.skip(name);
+                }
             },
             Statement::Attribute(_) => {}
         }
@@ -822,6 +841,8 @@ fn read_pin(group: &Group, name: &str, cell: &mut Cell, reader: &mut Reader) -> 
     let mut pin = Pin {
         name: name.to_owned(),
         capacitance_f: None,
+        function: None,
+        three_state: false,
     };
     for statement in &group.body {
         match statement {
@@ -830,6 +851,17 @@ fn read_pin(group: &Group, name: &str, cell: &mut Cell, reader: &mut Reader) -> 
                     attribute,
                     reader.capacitance_scale(attribute.line)?,
                 )?);
+            }
+            Statement::Attribute(attribute) if attribute.name == "function" => {
+                // Lenient: an unusable declaration must not reject a library
+                // whose power data is sound.
+                let text = string_attribute(attribute, "a Boolean expression")
+                    .ok()
+                    .filter(|_| pin.function.is_none());
+                pin.function = Some(text.unwrap_or_default().to_owned());
+            }
+            Statement::Attribute(attribute) if attribute.name == "three_state" => {
+                pin.three_state = true;
             }
             Statement::Group(sub) => match sub.name.as_str() {
                 "internal_power" => {

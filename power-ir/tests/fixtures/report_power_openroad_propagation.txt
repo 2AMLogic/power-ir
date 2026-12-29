@@ -1,0 +1,418 @@
+power-ir differential capture: gate-level power against report_power of OpenROAD
+program: openroad
+version: 26Q3-1510-g6cb3f2b704
+command: openroad -no_init -exit power.tcl
+----- file: top.lef -----
+VERSION 5.8 ;
+BUSBITCHARS "[]" ;
+DIVIDERCHAR "/" ;
+UNITS
+  DATABASE MICRONS 1000 ;
+END UNITS
+MANUFACTURINGGRID 0.005 ;
+SITE unit
+  SIZE 0.2 BY 0.2 ;
+  CLASS CORE ;
+  SYMMETRY Y ;
+END unit
+LAYER met1
+  TYPE ROUTING ;
+  DIRECTION HORIZONTAL ;
+  PITCH 0.2 ;
+  WIDTH 0.1 ;
+END met1
+MACRO inv
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 1 BY 1 ;
+  SITE unit ;
+  PIN A
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER met1 ;
+      RECT 0 0 0.1 0.1 ;
+    END
+  END A
+  PIN Y
+    DIRECTION OUTPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER met1 ;
+      RECT 0 0 0.1 0.1 ;
+    END
+  END Y
+END inv
+MACRO xor2
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 1 BY 1 ;
+  SITE unit ;
+  PIN A
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER met1 ;
+      RECT 0 0 0.1 0.1 ;
+    END
+  END A
+  PIN B
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER met1 ;
+      RECT 0 0 0.1 0.1 ;
+    END
+  END B
+  PIN Y
+    DIRECTION OUTPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER met1 ;
+      RECT 0 0 0.1 0.1 ;
+    END
+  END Y
+END xor2
+MACRO and2
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 1 BY 1 ;
+  SITE unit ;
+  PIN A
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER met1 ;
+      RECT 0 0 0.1 0.1 ;
+    END
+  END A
+  PIN B
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER met1 ;
+      RECT 0 0 0.1 0.1 ;
+    END
+  END B
+  PIN Y
+    DIRECTION OUTPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER met1 ;
+      RECT 0 0 0.1 0.1 ;
+    END
+  END Y
+END and2
+MACRO sink
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 1 BY 1 ;
+  SITE unit ;
+  PIN I
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER met1 ;
+      RECT 0 0 0.1 0.1 ;
+    END
+  END I
+END sink
+END LIBRARY
+----- file: power.lib -----
+library (oracle_cells) {
+  technology (cmos) ;
+  delay_model : table_lookup ;
+  time_unit : "1ps" ;
+  voltage_unit : "1V" ;
+  current_unit : "1mA" ;
+  leakage_power_unit : "1nW" ;
+  capacitive_load_unit (1, fF) ;
+  pulling_resistance_unit : "1kohm" ;
+  nom_process : 1.0 ;
+  nom_voltage : 0.9 ;
+  nom_temperature : 25.0 ;
+  default_operating_conditions : typical ;
+  operating_conditions (typical) {
+    process : 1.0 ;
+    voltage : 0.9 ;
+    temperature : 25.0 ;
+  }
+  voltage_map (VDD, 0.9) ;
+  voltage_map (VSS, 0.0) ;
+
+  power_lut_template (sl) {
+    variable_1 : input_transition_time ;
+    variable_2 : total_output_net_capacitance ;
+    index_1 ("10, 20, 40") ;
+    index_2 ("2, 6, 14") ;
+  }
+  power_lut_template (slew_1d) {
+    variable_1 : input_transition_time ;
+    index_1 ("10, 20, 40") ;
+  }
+  power_lut_template (load_1d) {
+    variable_1 : total_output_net_capacitance ;
+    index_1 ("2, 6, 14") ;
+  }
+
+  cell (inv) {
+    area : 1.0 ;
+    cell_leakage_power : 5.0 ;
+    leakage_power () { when : "A" ; value : 11.0 ; }
+    pg_pin (VDD) { voltage_name : VDD ; pg_type : primary_power ; }
+    pg_pin (VSS) { voltage_name : VSS ; pg_type : primary_ground ; }
+    pin (A) {
+      direction : input ;
+      capacitance : 2.0 ;
+      internal_power () {
+        rise_power (scalar) { values ("0.5") ; }
+        fall_power (scalar) { values ("1.5") ; }
+      }
+    }
+    pin (Y) {
+      direction : output ;
+      function : "!A" ;
+      internal_power () {
+        related_pin : "A" ;
+        rise_power (sl) { values ("1, 2, 4", "2, 4, 8", "3, 6, 12") ; }
+        fall_power (sl) { values ("2, 3, 5", "4, 7, 11", "6, 10, 16") ; }
+      }
+      timing () {
+        related_pin : "A" ;
+        timing_sense : negative_unate ;
+        timing_type : combinational ;
+        cell_rise (scalar) { values ("20") ; }
+        cell_fall (scalar) { values ("20") ; }
+        rise_transition (scalar) { values ("30") ; }
+        fall_transition (scalar) { values ("30") ; }
+      }
+    }
+  }
+  cell (xor2) {
+    area : 1.0 ;
+    cell_leakage_power : 5.0 ;
+    
+    pg_pin (VDD) { voltage_name : VDD ; pg_type : primary_power ; }
+    pg_pin (VSS) { voltage_name : VSS ; pg_type : primary_ground ; }
+    pin (A) {
+      direction : input ;
+      capacitance : 2.0 ;
+      internal_power () {
+        rise_power (scalar) { values ("0.5") ; }
+        fall_power (scalar) { values ("1.5") ; }
+      }
+    }
+    pin (B) {
+      direction : input ;
+      capacitance : 2.0 ;
+      internal_power () {
+        rise_power (scalar) { values ("0.5") ; }
+        fall_power (scalar) { values ("1.5") ; }
+      }
+    }
+    pin (Y) {
+      direction : output ;
+      function : "A^B" ;
+      internal_power () {
+        related_pin : "A" ;
+        rise_power (sl) { values ("1, 2, 4", "2, 4, 8", "3, 6, 12") ; }
+        fall_power (sl) { values ("2, 3, 5", "4, 7, 11", "6, 10, 16") ; }
+      }
+      timing () {
+        related_pin : "A" ;
+        timing_sense : non_unate ;
+        timing_type : combinational ;
+        cell_rise (scalar) { values ("20") ; }
+        cell_fall (scalar) { values ("20") ; }
+        rise_transition (scalar) { values ("25") ; }
+        fall_transition (scalar) { values ("25") ; }
+      }
+      internal_power () {
+        related_pin : "B" ;
+        rise_power (sl) { values ("1, 2, 4", "2, 4, 8", "3, 6, 12") ; }
+        fall_power (sl) { values ("2, 3, 5", "4, 7, 11", "6, 10, 16") ; }
+      }
+      timing () {
+        related_pin : "B" ;
+        timing_sense : non_unate ;
+        timing_type : combinational ;
+        cell_rise (scalar) { values ("20") ; }
+        cell_fall (scalar) { values ("20") ; }
+        rise_transition (scalar) { values ("25") ; }
+        fall_transition (scalar) { values ("25") ; }
+      }
+    }
+  }
+  cell (and2) {
+    area : 1.0 ;
+    cell_leakage_power : 5.0 ;
+    leakage_power () { when : "A&B" ; value : 40.0 ; }
+    leakage_power () { when : "!A&!B" ; value : 1.0 ; }
+    pg_pin (VDD) { voltage_name : VDD ; pg_type : primary_power ; }
+    pg_pin (VSS) { voltage_name : VSS ; pg_type : primary_ground ; }
+    pin (A) {
+      direction : input ;
+      capacitance : 2.0 ;
+      internal_power () {
+        rise_power (scalar) { values ("0.5") ; }
+        fall_power (scalar) { values ("1.5") ; }
+      }
+    }
+    pin (B) {
+      direction : input ;
+      capacitance : 2.0 ;
+      internal_power () {
+        rise_power (scalar) { values ("0.5") ; }
+        fall_power (scalar) { values ("1.5") ; }
+      }
+    }
+    pin (Y) {
+      direction : output ;
+      function : "A&B" ;
+      internal_power () {
+        related_pin : "A" ;
+        rise_power (sl) { values ("1, 2, 4", "2, 4, 8", "3, 6, 12") ; }
+        fall_power (sl) { values ("2, 3, 5", "4, 7, 11", "6, 10, 16") ; }
+      }
+      timing () {
+        related_pin : "A" ;
+        timing_sense : positive_unate ;
+        timing_type : combinational ;
+        cell_rise (scalar) { values ("20") ; }
+        cell_fall (scalar) { values ("20") ; }
+        rise_transition (scalar) { values ("25") ; }
+        fall_transition (scalar) { values ("25") ; }
+      }
+      internal_power () {
+        related_pin : "B" ;
+        rise_power (sl) { values ("1, 2, 4", "2, 4, 8", "3, 6, 12") ; }
+        fall_power (sl) { values ("2, 3, 5", "4, 7, 11", "6, 10, 16") ; }
+      }
+      timing () {
+        related_pin : "B" ;
+        timing_sense : positive_unate ;
+        timing_type : combinational ;
+        cell_rise (scalar) { values ("20") ; }
+        cell_fall (scalar) { values ("20") ; }
+        rise_transition (scalar) { values ("25") ; }
+        fall_transition (scalar) { values ("25") ; }
+      }
+    }
+  }
+  cell (sink) {
+    area : 1.0 ;
+    pg_pin (VDD) { voltage_name : VDD ; pg_type : primary_power ; }
+    pg_pin (VSS) { voltage_name : VSS ; pg_type : primary_ground ; }
+    pin (I) { direction : input ; capacitance : 6.0 ; }
+  }
+}
+----- file: top.v -----
+module top (in_a, in_b, in_c, out);
+  input in_a, in_b, in_c;
+  output out;
+  inv u1 (.A(in_a), .Y(n1));
+  xor2 u2 (.A(n1), .B(in_b), .Y(n2));
+  and2 u3 (.A(n2), .B(in_c), .Y(n3));
+  inv u4 (.A(n3), .Y(out));
+  sink u5 (.I(out));
+endmodule
+----- file: power.tcl -----
+read_lef top.lef
+read_liberty power.lib
+read_verilog top.v
+link_design top
+create_clock -name clk -period 10000
+set_input_transition 25 [get_ports in_a]
+set_power_activity -input_ports [get_ports in_a] -activity 0.2 -duty 0.3
+set_input_transition 25 [get_ports in_b]
+set_power_activity -input_ports [get_ports in_b] -activity 0.35 -duty 0.8
+set_input_transition 25 [get_ports in_c]
+set_power_activity -input_ports [get_ports in_c] -activity 0.6 -duty 0.45
+set_load 2 [get_nets n1]
+set_load 1.5 [get_nets n2]
+set_load 0.5 [get_nets n3]
+set_load 4 [get_nets out]
+report_power -digits 9 -format json > power_summary.json
+report_power -digits 9 -format json -instances {u1 u2 u3 u4 u5} > power_instances.json
+----- output: report_power -digits 9 -format json -----
+{
+  "Sequential": {
+    "internal": 0.000000000e+00,
+    "switching": 0.000000000e+00,
+    "leakage": 0.000000000e+00,
+    "total": 0.000000000e+00
+  },
+  "Combinational": {
+    "internal": 1.159326530e-06,
+    "switching": 3.510843385e-07,
+    "leakage": 2.744699756e-08,
+    "total": 1.537857770e-06
+  },
+  "Clock": {
+    "internal": 0.000000000e+00,
+    "switching": 0.000000000e+00,
+    "leakage": 0.000000000e+00,
+    "total": 0.000000000e+00
+  },
+  "Macro": {
+    "internal": 0.000000000e+00,
+    "switching": 0.000000000e+00,
+    "leakage": 0.000000000e+00,
+    "total": 0.000000000e+00
+  },
+  "Pad": {
+    "internal": 0.000000000e+00,
+    "switching": 0.000000000e+00,
+    "leakage": 0.000000000e+00,
+    "total": 0.000000000e+00
+  },
+  "Total": {
+    "internal": 1.159326530e-06,
+    "switching": 3.510843385e-07,
+    "leakage": 2.744699756e-08,
+    "total": 1.537857770e-06
+  }
+}
+----- output: report_power -digits 9 -format json -instances {u1 u2 u3 u4 u5} -----
+[
+{
+  "name": "u4",
+  "internal": 4.457812679e-07,
+  "switching": 1.925774882e-07,
+  "leakage": 6.025999699e-09,
+  "total": 6.443847838e-07
+}
+,
+{
+  "name": "u2",
+  "internal": 3.067187322e-07,
+  "switching": 7.796249690e-08,
+  "leakage": 4.999999970e-09,
+  "total": 3.896812473e-07
+}
+,
+{
+  "name": "u3",
+  "internal": 2.918265523e-07,
+  "switching": 4.814437204e-08,
+  "leakage": 9.620999109e-09,
+  "total": 3.495919429e-07
+}
+,
+{
+  "name": "u1",
+  "internal": 1.149999989e-07,
+  "switching": 3.239999913e-08,
+  "leakage": 6.799999674e-09,
+  "total": 1.541999950e-07
+}
+,
+{
+  "name": "u5",
+  "internal": 0.000000000e+00,
+  "switching": 0.000000000e+00,
+  "leakage": 0.000000000e+00,
+  "total": 0.000000000e+00
+}
+]
+----- end -----

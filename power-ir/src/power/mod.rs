@@ -61,6 +61,44 @@
 //! [`Netlist::default_activity`] it reaches every net whose activity is
 //! `None`.
 //!
+//! ## Propagation
+//!
+//! [`analyze`] itself never propagates: it gives every net without an
+//! activity the flat default. [`propagate_activity`] is the separate step
+//! that first estimates the activity of combinationally driven nets from the
+//! Liberty output functions; pass its [`Propagation::netlist`] to
+//! [`analyze`].
+//!
+//! For a driven net `Y = F(X_1, ..., X_n)` under zero delay (F. N. Najm,
+//! "Transition density: a new measure of activity in digital circuits",
+//! IEEE Transactions on Computer-Aided Design 12(2), 1993):
+//!
+//! - `P(Y) = P(F(X) = 1)`
+//! - `D(Y) = sum_i P(F(X_i = 0) != F(X_i = 1)) * D(X_i)`
+//!
+//! `P` is `static_probability`, `D` is `toggles_per_s`, and `X_i` are the
+//! *distinct input nets* of the cell, so pins tied to one net change
+//! together. The estimate is [`Activity::Aggregate`], so the net rises and
+//! falls at `D(Y) / 2` each, whatever the edge rates of its inputs.
+//!
+//! **Independence approximation.** At each cell the input nets are taken as
+//! statistically independent. Where fanout reconverges they are not, and
+//! both `P` and `D` of the nets below can be wrong in either direction.
+//! Correlation is not tracked. `D` counts one toggle of each input at a time
+//! and no glitches, so simultaneous input transitions are not merged.
+//!
+//! An explicit [`Net::activity`], on a primary input or an internal net, is
+//! kept exactly and feeds the fanout; it also cuts a cycle through its net.
+//! An undriven net without one takes the default, as does the output of a
+//! sequential cell (see [`Cell::sequential`]), which is a boundary. A net
+//! that cannot be estimated keeps the default too, is reported as a
+//! [`PropagationDiagnostic`], and the logic below it is still estimated.
+//!
+//! `tests/power_openroad/propagation.rs` compares the estimates with OpenROAD
+//! `26Q3-1510-g6cb3f2b704` through the power of a five-instance design with
+//! activity on its primary inputs only, and records where the two tools'
+//! internal-power arc splits differ.
+//!
 //! # Conditions
 //!
 //! A `when` condition accepts the constants `0` and `1` and cell pin names
@@ -122,6 +160,8 @@
 //! has rate zero. If all matching rates are zero, the arcs share equally.
 //! A sole matching arc therefore receives the entire state probability.
 //! Each selected supply on an arc receives that arc's share.
+//! The split does not weigh an arc by how often the output is sensitized to
+//! its input, even after propagation.
 //! Only edges with a positive rate require a lookup. Each selected table for
 //! such an edge is evaluated once per instance with [`crate::liberty::evaluate`].
 //!
@@ -201,6 +241,7 @@
 //! [`Model`](crate::pdn::Model) draws from the nodes the caller maps them
 //! to.
 
+mod propagate;
 mod report;
 mod taps;
 
@@ -210,6 +251,10 @@ use std::fmt;
 
 use crate::liberty::{self, Boundary, Cell, Library, LookupError, Quantity};
 
+pub use propagate::{
+    propagate_activity, DriverPin, Propagation, PropagationDiagnostic, PropagationDiagnostics,
+    PropagationReason, MAX_FUNCTION_BYTES, MAX_FUNCTION_PINS,
+};
 pub use report::{HierarchyGroup, PowerTotal, RankedPower, Summary, SummaryError};
 pub use taps::{current_taps, TapError, TapMapping};
 
