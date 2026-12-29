@@ -97,8 +97,9 @@
 //!
 //! `tests/power_openroad/propagation.rs` compares the estimates with OpenROAD
 //! `26Q3-1510-g6cb3f2b704` through the power of a five-instance design with
-//! activity on its primary inputs only, and records where the two tools'
-//! internal-power arc splits differ.
+//! activity on its primary inputs only. Its XOR has duty one for both inputs
+//! and the two inputs of its AND have one slew, so that comparison does not
+//! cover the duty weighting of "Internal power".
 //!
 //! # Conditions
 //!
@@ -155,14 +156,33 @@
 //!
 //! Net activity does not identify which input caused a particular output
 //! edge. We model both edge directions with the same split: in each state,
-//! the matching arcs share transitions in proportion to their related nets'
-//! toggle rates. For a multi-pin arc we use its busiest connected related
-//! pin as a proxy for the arc's rate. An arc with no connected related pin
-//! has rate zero. If all matching rates are zero, the arcs share equally.
-//! A sole matching arc therefore receives the entire state probability.
-//! Each selected supply on an arc receives that arc's share.
-//! The split does not weigh an arc by how often the output is sensitized to
-//! its input, even after propagation.
+//! the matching arcs share transitions in proportion to their weights. The
+//! weight of an arc is its related net's toggle rate times its *duty*, the
+//! probability that the power pin is sensitised to the related pin; a
+//! multi-pin arc takes the largest such product of its connected related
+//! pins. An arc with no connected related pin has weight zero. If all
+//! matching weights are zero, the arcs share equally. A sole matching arc
+//! therefore receives the entire state probability. Each selected supply on
+//! an arc receives that arc's share.
+//!
+//! The duty comes from the `function` `F` of the power pin. For a related pin
+//! `X_i` that `F` names it is `P(F(X_i = 0) != F(X_i = 1))`, the factor of
+//! `D(X_i)` under "Propagation": the other distinct input nets are
+//! independent with their `static_probability`, and pins tied to the net of
+//! `X_i` change with it. It uses the activity of the nets as [`analyze`] has
+//! them, so a net without one has the probability of
+//! [`Netlist::default_activity`]. A related pin that `F` does not name, such
+//! as the clock or reset of a flip-flop whose `function` is a state variable,
+//! has duty 0.5.
+//!
+//! The arcs of a power pin are shared by toggle rate alone, every duty being
+//! one, when the pin has no `function`, one that is `three_state`, longer
+//! than [`MAX_FUNCTION_BYTES`] or outside the syntax of "Conditions", or when
+//! `F` names a connected related pin and another name of `F` is not a
+//! connected pin (an internal state variable) or `F` reads more than
+//! [`MAX_FUNCTION_PINS`] nets. None of these is a diagnostic. A duty is not
+//! conditioned on the `when` of the arc.
+//!
 //! Only edges with a positive rate require a lookup. Each selected table for
 //! such an edge is evaluated once per instance with [`crate::liberty::evaluate`].
 //!
@@ -178,23 +198,22 @@
 //! relative difference of the design is `8.2e-8`, the order of the single
 //! precision round-off of the external program.
 //!
-//! The split above is where the two could have parted, and do not: the
-//! related nets of the NAND toggle `0.25` and `0.3` times per cycle, so its
-//! arcs take `5/11` and `6/11` of its output transitions, and its internal
-//! power is `1.21068e-7 W` under this model and `1.210681830e-07 W` under
-//! `report_power`. Two conventions of the external program differ from this
+//! The NAND declares its `function`, so the split above is compared too: its
+//! `A` net toggles `0.25` times per cycle and is high with probability `0.4`,
+//! and its `B` net `0.3` and `0.7`. The duties are `0.7` and `0.4`, the arcs
+//! take `0.175/0.295` and `0.12/0.295` of its output transitions, and its
+//! internal power agrees with `report_power`. Two conventions of the external
+//! program differ from this
 //! model by design and are kept out of that netlist: it counts the
 //! capacitance of the driving pin in the load of its net, and it looks
 //! `rise_power` up with the falling transition of the input and `fall_power`
 //! with the rising one.
 //!
 //! The comparison on a routed SKY130 HD block (`docs/sky130-power.md`,
-//! `scripts/sky130-power.sh`) shows three more on a full library. The
-//! external program loads a net with the larger of `rise_capacitance` and
+//! `scripts/sky130-power.sh`) shows two more on a full library. The external
+//! program loads a net with the larger of `rise_capacitance` and
 //! `fall_capacitance` of each pin, where this model takes `capacitance`. It
 //! reads the tables of the clock pins of an ideal clock at zero transition.
-//! And it weighs each output arc by the probability that the output is
-//! sensitised to its related pin, which this model does not.
 //!
 //! # Lookup policy
 //!
@@ -254,6 +273,7 @@
 
 mod propagate;
 mod report;
+mod sensitise;
 mod taps;
 mod waveforms;
 
@@ -269,6 +289,7 @@ pub use propagate::{
     MAX_FUNCTION_PINS,
 };
 pub use report::{HierarchyGroup, PowerTotal, RankedPower, Summary, SummaryError};
+use sensitise::OutputFunction;
 pub use taps::{current_taps, TapError, TapMapping};
 pub use waveforms::{current_waveforms, SwitchingTiming, SwitchingWindow, Untimed, WaveformError};
 
@@ -1189,17 +1210,33 @@ fn instance_power(
         .collect();
     let mut pin_arcs: Vec<Vec<_>> = compiled
         .internal
-        .values()
-        .map(|arcs| {
+        .iter()
+        .map(|(&power_pin, arcs)| {
+            // The duty of every connected related pin, or `None` to share by
+            // toggle rate alone.
+            let duties = compiled.functions.get(power_pin).and_then(|function| {
+                arcs.keys()
+                    .flatten()
+                    .filter(|&&pin| net_of(pin).is_some())
+                    .map(|&pin| {
+                        let probability = |net: usize| nets.activity[net].static_probability();
+                        Some((pin, function.duty(pin, net_of, probability)?))
+                    })
+                    .collect::<Option<BTreeMap<_, _>>>()
+            });
             arcs.iter()
                 .map(|(pins, supplies)| {
-                    let rate = pins
+                    let weight = pins
                         .iter()
-                        .filter_map(|pin| net_of(pin))
-                        .map(|net| nets.activity[net].toggles_per_s())
+                        .filter_map(|&pin| {
+                            // An open pin has no net and no duty.
+                            let net = net_of(pin)?;
+                            let duty = duties.as_ref().map_or(1.0, |duties| duties[pin]);
+                            Some(nets.activity[net].toggles_per_s() * duty)
+                        })
                         .fold(0.0, f64::max);
                     InstanceArc {
-                        rate,
+                        weight,
                         supplies,
                         selected: Vec::with_capacity(supplies.len()),
                     }
@@ -1554,7 +1591,8 @@ type Supplies<'a> = BTreeMap<Option<&'a str>, Groups>;
 type Arcs<'a> = BTreeMap<Vec<&'a str>, Supplies<'a>>;
 
 struct InstanceArc<'a> {
-    rate: f64,
+    /// Toggle rate of the related pin times its duty.
+    weight: f64,
     supplies: &'a Supplies<'a>,
     /// Group selected for each matching supply in the current state.
     selected: Vec<usize>,
@@ -1566,7 +1604,7 @@ fn apportion_state(
     probability: f64,
     weights: &mut [f64],
 ) {
-    let mut max_rate = 0.0_f64;
+    let mut max_weight = 0.0_f64;
     for arc in arcs.iter_mut() {
         arc.selected.clear();
         arc.selected.extend(
@@ -1575,17 +1613,23 @@ fn apportion_state(
                 .filter_map(|groups| groups.select(high)),
         );
         if !arc.selected.is_empty() {
-            max_rate = max_rate.max(arc.rate);
+            max_weight = max_weight.max(arc.weight);
         }
     }
     // Scale before summing so even several f64::MAX rates yield finite shares.
-    let relative_rate = |rate| if max_rate > 0.0 { rate / max_rate } else { 1.0 };
+    let relative = |weight| {
+        if max_weight > 0.0 {
+            weight / max_weight
+        } else {
+            1.0
+        }
+    };
     let matching = arcs.iter().filter(|arc| !arc.selected.is_empty());
-    let total: f64 = matching.clone().map(|arc| relative_rate(arc.rate)).sum();
+    let total: f64 = matching.clone().map(|arc| relative(arc.weight)).sum();
     for arc in matching {
-        let weight = probability * (relative_rate(arc.rate) / total);
+        let share = probability * (relative(arc.weight) / total);
         for &group in &arc.selected {
-            weights[group] += weight;
+            weights[group] += share;
         }
     }
 }
@@ -1596,6 +1640,8 @@ struct Compiled<'a> {
     leakage: Supplies<'a>,
     /// Indexed by power pin, related pin set and supply.
     internal: BTreeMap<&'a str, Arcs<'a>>,
+    /// Functions of the power pins that several arcs share.
+    functions: BTreeMap<&'a str, OutputFunction>,
     /// Distinct pins the conditions name, in first-appearance order.
     pins: Vec<String>,
     /// For each condition pin, the first condition that names it.
@@ -1748,6 +1794,11 @@ impl<'a> Compiled<'a> {
                 .insert(index, condition);
         }
         for (&pin, arcs) in &compiled.internal {
+            if arcs.len() > 1 {
+                if let Some(function) = cell.pin(pin).and_then(OutputFunction::parse) {
+                    compiled.functions.insert(pin, function);
+                }
+            }
             if arcs
                 .values()
                 .any(|rails| rails.len() > 1 && rails.contains_key(&None))

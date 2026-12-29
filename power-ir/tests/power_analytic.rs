@@ -1618,3 +1618,116 @@ fn waveform_and_spef_feed_propagation_and_asymmetric_power() {
     );
     assert_close!(report.total.internal_w, (2.0 * rise + 5.0 * fall) * PJ);
 }
+
+/// Transitions per second of the pins and output of the arc-split fixtures.
+const SPLIT_RATE: f64 = MHZ;
+
+/// The internal power in watts of one cell whose output `Z` has a scalar arc
+/// per entry of `arcs`, `(related pin, picojoules)`, and `attributes`. Each
+/// pin of `inputs` is `(pin, net, static probability)`; every net toggles
+/// [`SPLIT_RATE`] times per second. A pin with an empty net name is declared
+/// but left unconnected.
+fn split_power(attributes: &str, arcs: &[(&str, u32)], inputs: &[(&str, &str, f64)]) -> f64 {
+    let pins: String = inputs
+        .iter()
+        .map(|(pin, ..)| format!("pin ({pin}) {{ capacitance : 0.0 ; }} "))
+        .collect();
+    let groups: String = arcs
+        .iter()
+        .map(|&(related, pj)| scalar_arc(related, pj))
+        .collect();
+    let library = parse_library(&format!(
+        "cell (g) {{ {pins}pin (Z) {{ {attributes} {groups} }} }}\n"
+    ));
+    let mut nets = vec![net("out", 0.0, 0.0, Some(aggregate(SPLIT_RATE, 0.5)))];
+    let mut connections = vec![connection("Z", "out", PinRole::Driver)];
+    for &(pin, name, probability) in inputs {
+        if name.is_empty() {
+            continue;
+        }
+        connections.push(connection(pin, name, PinRole::Receiver));
+        if nets.iter().all(|net| net.name != name) {
+            let activity = aggregate(SPLIT_RATE, probability);
+            nets.push(net(name, 0.0, 0.0, Some(activity)));
+        }
+    }
+    let netlist = Netlist {
+        supply_v: 1.0,
+        default_activity: aggregate(0.0, 0.5),
+        nets,
+        instances: vec![instance("u", "g", connections)],
+    };
+    analyze(&library, &netlist, CLAMP).unwrap().total.internal_w
+}
+
+/// The watts of `energy` picojoules at each output transition.
+fn split_watts(energy: f64) -> f64 {
+    energy * PJ * SPLIT_RATE
+}
+
+const A_AND_B: &str = "function : \"A&B\" ;";
+const UNEQUAL: &[(&str, &str, f64)] = &[("A", "a", 0.9), ("B", "b", 0.1)];
+const TWO_AND_SIX: &[(&str, u32)] = &[("A", 2), ("B", 6)];
+
+#[test]
+fn arcs_are_weighed_by_the_probability_of_sensitisation() {
+    // A moves Z while B is high (0.1), B while A is high (0.9).
+    let actual = split_power(A_AND_B, TWO_AND_SIX, UNEQUAL);
+    assert_close!(actual, split_watts(0.1 * 2.0 + 0.9 * 6.0));
+}
+
+#[test]
+fn arcs_without_a_usable_function_are_shared_by_rate() {
+    let by_rate = split_watts(4.0);
+    for attributes in [
+        "",
+        "function : \"A&\" ;",
+        "function : \"A&B\" ; three_state : \"!B\" ;",
+        // `IQ` is no connected pin, so the duty of `A` is unknown.
+        "function : \"A&IQ\" ;",
+    ] {
+        assert_close!(split_power(attributes, TWO_AND_SIX, UNEQUAL), by_rate);
+    }
+}
+
+#[test]
+fn a_related_pin_outside_the_function_has_duty_one_half() {
+    // Duties: A 0.1 (B high), C 0.5 (not in the function).
+    let inputs = [("A", "a", 0.9), ("B", "b", 0.1), ("C", "c", 0.9)];
+    let actual = split_power(A_AND_B, &[("A", 2), ("C", 6)], &inputs);
+    assert_close!(actual, split_watts((0.1 * 2.0 + 0.5 * 6.0) / 0.6));
+    // Both arcs of a state-variable function are outside it.
+    let actual = split_power("function : \"IQ\" ;", TWO_AND_SIX, UNEQUAL);
+    assert_close!(actual, split_watts(4.0));
+}
+
+#[test]
+fn an_unconnected_related_pin_has_no_weight() {
+    // B is open and the function does not name it, so A keeps its duty and
+    // takes every transition.
+    let inputs = [("A", "a", 0.9), ("B", "", 0.5)];
+    let actual = split_power("function : \"A\" ;", TWO_AND_SIX, &inputs);
+    assert_close!(actual, split_watts(2.0));
+    // The function names the open B, so the duty of A is unknown.
+    let actual = split_power(A_AND_B, TWO_AND_SIX, &inputs);
+    assert_close!(actual, split_watts(2.0));
+}
+
+#[test]
+fn pins_on_one_net_change_together() {
+    // With A and B on one net, A&B is that net: both duties are one. A^B is
+    // constant, so every weight is zero and the arcs share equally.
+    let tied = [("A", "a", 0.9), ("B", "a", 0.9)];
+    for attributes in [A_AND_B, "function : \"A^B\" ;"] {
+        let actual = split_power(attributes, TWO_AND_SIX, &tied);
+        assert_close!(actual, split_watts(4.0));
+    }
+    // (A&C)|(B&!C) with A and B on one net is that net, whatever C is.
+    let inputs = [("A", "a", 0.9), ("B", "a", 0.9), ("C", "c", 0.2)];
+    let actual = split_power(
+        "function : \"(A&C)|(B&!C)\" ;",
+        &[("A", 2), ("C", 6)],
+        &inputs,
+    );
+    assert_close!(actual, split_watts(2.0));
+}

@@ -56,8 +56,8 @@
 //!   tables linearly interpolated between breakpoints, and output arcs
 //!   weighted by the split below.
 //! - The output transitions of a cell with several arcs into one pin are
-//!   shared in proportion to the toggle rates of the related pins, as
-//!   `power` documents.
+//!   shared in proportion to the toggle rate of each related pin times the
+//!   probability that the output is sensitised to it, as `power` documents.
 //! - Switching power `0.5 * C * V^2 * f` of each driven net, charged to its
 //!   driver.
 //!
@@ -356,6 +356,7 @@ const LIBERTY: &str = r#"library (oracle_cells) {
     }
     pin (Z) {
       direction : output ;
+      function : "!(A&B)" ;
       internal_power () {
         related_pin : "A" ;
         rise_power (sl) { values ("2, 3, 5", "4, 7, 11", "6, 10, 16") ; }
