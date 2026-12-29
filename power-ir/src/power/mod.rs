@@ -236,11 +236,14 @@
 //! order. [`current_taps`] turns the instances into the
 //! [`CurrentTap`](crate::pdn::CurrentTap)s a PDN
 //! [`Model`](crate::pdn::Model) draws from the nodes the caller maps them
-//! to.
+//! to; [`current_waveforms`] turns them into the time-resolved currents of
+//! an average cycle that a transient run takes instead, once the caller
+//! says when each instance switches.
 
 mod propagate;
 mod report;
 mod taps;
+mod waveforms;
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -254,6 +257,7 @@ pub use propagate::{
 };
 pub use report::{HierarchyGroup, PowerTotal, RankedPower, Summary, SummaryError};
 pub use taps::{current_taps, TapError, TapMapping};
+pub use waveforms::{current_waveforms, SwitchingTiming, SwitchingWindow, Untimed, WaveformError};
 
 /// Transitions per clock cycle of the vectorless default activity.
 pub const VECTORLESS_TOGGLES_PER_CYCLE: f64 = 0.1;
