@@ -8,6 +8,9 @@ gate-level power calculation with IEEE 1481 SPEF wire loads and `wq activity`
 measurements, opt-in vectorless propagation through combinational logic,
 bounded power reports, PDN current-tap export, switching-current load waveforms
 derived from a power report for the transient solver, and JSON IR-drop reports.
+A mapped, flattened structural Verilog module can be read into the power model
+(`power_ir::verilog`), with the parser of the sibling
+[chronos](https://github.com/2AMLogic/chronos) pinned by revision.
 It also builds PDN models from strap and via geometry and solves transient rail droop with
 decoupling capacitance and package RL.
 The workspace tests include a clean-room licence and provenance gate, plus

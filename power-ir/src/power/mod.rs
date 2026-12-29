@@ -23,7 +23,7 @@
 //!
 //! A [`Netlist`] holds [`Instance`]s and [`Net`]s. An instance names its
 //! [`Instance::cell`] in the library and one [`Connection`] per pin it uses.
-//! The normalized Liberty pin model carries a capacitance and no direction, so
+//! [`analyze`] does not read the direction of a Liberty pin;
 //! every connection states its [`PinRole`]: a [`PinRole::Driver`] drives its
 //! net and a [`PinRole::Receiver`] only loads it. Every net carries its wire
 //! capacitance, its slew and an optional [`Activity`]; a net without one takes
@@ -31,7 +31,8 @@
 //! voltage of the design and applies to every power ground pin. The wire
 //! capacitance is the wire alone, in farads: [`crate::spef`] reads it from
 //! the `*D_NET` blocks of a SPEF file and [`crate::spef::annotate`] sets it
-//! on the nets of a netlist by name.
+//! on the nets of a netlist by name. [`crate::verilog::read`] builds a
+//! [`Netlist`] from a mapped Verilog module.
 //!
 //! # Activity
 //!
