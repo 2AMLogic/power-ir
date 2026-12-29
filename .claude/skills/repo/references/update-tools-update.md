@@ -80,7 +80,7 @@ unset $(git rev-parse --local-env-vars)
 UPDATE_RUN=$(mktemp -d "${TMPDIR:-/tmp}/update-tools.XXXXXXXX") || exit 1
 UPDATE_RUN=$(cd "$UPDATE_RUN" && pwd -P) || exit 1
 printf 'Update run: %s\n' "$UPDATE_RUN"
-unset LOOM_UPDATE_PATHS
+unset LOOM_UPDATE_PATHS UPDATE_PATHS
 TARGET=$(cd "<this-repo>" && pwd -P) || exit 1
 LAND_HELPER="$TARGET/scripts/repo-update-landing.sh"
 default_ref=$(git -C "$TARGET" symbolic-ref --quiet refs/remotes/origin/HEAD) || default_ref=

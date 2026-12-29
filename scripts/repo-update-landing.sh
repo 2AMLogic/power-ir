@@ -70,11 +70,45 @@ require_detached_base() {
 # index both before and after adding the rest of the confirmed paths.
 check_staged_paths() {
     git -C "$land" diff --cached --no-renames --name-only --ignore-submodules=none "$base" -- > staged
-    if grep -Fxv -f changed staged >&2; then
+    if grep -Fxv -f footprint staged >&2; then
         die "The index contains paths outside this update. Inspect the staged changes."
     else
         [[ $? == 1 ]] || die "Could not verify the staged paths."
     fi
+}
+
+# A staged path must hold the same content as the working file. Anything else is
+# a staged draft which adding the path would overwrite.
+check_staged_content() {
+    git -C "$land" diff --cached --no-renames --name-only --ignore-submodules=none "$1" -- > differs
+    if grep -Fx -f differs staged >&2; then
+        die "Staged content differs from the working files. Inspect these staged changes."
+    else
+        [[ $? == 1 ]] || die "Could not compare the index with the working files."
+    fi
+}
+
+# The index as staging left it. Review accepts no other.
+record_staged_tree() {
+    rm -f reviewed
+    git -C "$apply" write-tree > staged-tree
+}
+
+require_staged_tree() {
+    [[ -s staged-tree ]] || die "Stage the update first."
+    [[ $(git -C "$apply" write-tree) == "$(cat staged-tree)" ]] ||
+        die "The index in $apply changed since staging. Inspect its staged changes."
+}
+
+# Confirm that a named path is one file which differs between two snapshots.
+# Prints it with Git's usual quoting, matching the other path lists.
+changed_file() {
+    local match=
+    IFS= read -r -d '' match < <(git --literal-pathspecs -C "$land" diff-tree -r --no-renames \
+        --ignore-submodules=none --name-only -z "$1" "$2" -- "$3") || true
+    [[ $match == "$3" ]] || die "Not a file changed by this update: $3"
+    git --literal-pathspecs -C "$land" diff-tree -r --no-renames --ignore-submodules=none \
+        --name-only "$1" "$2" -- "$3"
 }
 
 # An ordinary remove protects tracked and untracked changes, but deletes ignored
@@ -98,11 +132,11 @@ snapshot)
     fi
     ;;
 stage)
+    [[ ${1:-} == -- ]] || die "Confirm the installer's path list before staging."
+    shift
     if [[ $apply != "$land" ]]; then
         require_detached_base "$apply"
         require_clean_index "$apply"
-        [[ ${1:-} == -- ]] || die "Confirm the path list from Loom's apply output before staging."
-        shift
         if (( $# )); then git --literal-pathspecs -C "$apply" add -- "$@"; fi
     else
         before=$(cat before)
@@ -115,23 +149,51 @@ stage)
         else
             [[ $? == 1 ]] || die "Could not compare the update with the pre-update snapshot."
         fi
-        check_staged_paths
-        git -C "$land" diff-tree -r --no-renames --ignore-submodules=none --name-only -z "$before" "$after" > paths
-        if [[ -s paths ]]; then
-            git --literal-pathspecs -C "$land" add -A --pathspec-from-file="$PWD/paths" --pathspec-file-nul
-            check_staged_paths
+        # Only the named files belong to the update. Other differences between
+        # the snapshots may be the operator's work, so they stay unstaged.
+        : > footprint
+        for path; do changed_file "$before" "$after" "$path" >> footprint; done
+        if grep -Fxv -f footprint changed > unlisted; then
+            printf 'Left unstaged, not in the installer path list:\n' >&2
+            cat unlisted >&2
+        else
+            [[ $? == 1 ]] || die "Could not compare the path list with the snapshots."
         fi
+        check_staged_paths
+        check_staged_content "$after"
+        for path; do
+            # A path the installer already staged needs no add.
+            if ! git --literal-pathspecs -C "$land" diff --quiet --cached --no-ext-diff "$after" -- "$path"; then
+                git --literal-pathspecs -C "$land" add -A -- "$path"
+            fi
+        done
+        check_staged_paths
+        check_staged_content "$after"
     fi
+    record_staged_tree
+    ;;
+repair)
+    # Add an approved repair of named update files to the staged tree.
+    if [[ ${1:-} != -- ]] || (( $# < 2 )); then die "Name the repaired files after --."; fi
+    shift
+    require_staged_tree
+    for path; do
+        changed_file "$base" "$(cat staged-tree)" "$path" > /dev/null
+    done
+    git --literal-pathspecs -C "$apply" add -A -- "$@"
+    record_staged_tree
     ;;
 review)
     # Display the immutable tree we will compare with the candidate commit.
-    reviewed=$(git -C "$apply" write-tree)
+    require_staged_tree
+    reviewed=$(cat staged-tree)
     git -C "$apply" diff --stat --ignore-submodules=none "$base" "$reviewed"
     git -C "$apply" diff --numstat --ignore-submodules=none "$base" "$reviewed" |
         awk -F '\t' '{printf "%+d\t%s\n", $1 - $2, $3}' | sort -n
     printf '%s\n' "$reviewed" > reviewed
     ;;
 land)
+    require_staged_tree
     reviewed=$(cat reviewed)
     [[ $(git -C "$apply" write-tree) == "$reviewed" ]] || die "The staged tree changed. Repeat the review."
     if [[ $apply != "$land" ]]; then require_detached_base "$apply"; fi

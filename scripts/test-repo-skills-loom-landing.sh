@@ -94,6 +94,7 @@ reject() {
 write_update() {
     step snapshot
     echo 'Updated payload' > "$APPLY/payload"
+    UPDATE_PATHS=(payload)
     step stage
     step review > /dev/null
 }
@@ -152,6 +153,7 @@ for checkout in "$a" "$b"; do
     LAND=$checkout APPLY=$checkout
     if [[ $checkout == "$a" ]]; then UPDATE_RUN=$a_run; else UPDATE_RUN=$b_run; fi
     echo "$checkout" > "$APPLY/payload with [brackets]"
+    UPDATE_PATHS=('payload with [brackets]')
     step stage
     step review > /dev/null
     # Both previews use the same filename inside their respective run directories.
@@ -243,6 +245,7 @@ draft=$(git -C "$target" rev-parse :notes.md)
 git -C "$target" show HEAD:notes.md > "$target/notes.md"
 reject snapshot 'already has staged changes'
 echo payload > "$target/payload"
+UPDATE_PATHS=(payload)
 reject stage 'notes.md'
 test "$(git -C "$target" rev-parse :notes.md)" = "$draft"
 test "$(git -C "$target" diff --cached --name-only)" = notes.md
@@ -255,8 +258,78 @@ echo 'User note' >> "$target/notes.md"
 step snapshot
 echo 'Updater block' >> "$target/notes.md"
 echo 'New file' > "$target/payload"
+UPDATE_PATHS=(notes.md payload)
 reject stage 'notes.md'
 git -C "$target" diff --cached --quiet HEAD --
+
+# A draft staged on a path the installer also updates, with the working copy
+# restored before the update, must survive staging.
+target="$scratch/draft-on-updated-path"
+new_repo "$target"
+choose "$target" default
+step snapshot
+echo 'Staged draft' >> "$target/notes.md"
+git -C "$target" add notes.md
+draft=$(git -C "$target" rev-parse :notes.md)
+git -C "$target" show HEAD:notes.md > "$target/notes.md"
+echo 'Updater block' >> "$target/notes.md"
+UPDATE_PATHS=(notes.md)
+reject stage 'Staged content differs'
+test "$(git -C "$target" rev-parse :notes.md)" = "$draft"
+
+# Changes outside the installer's list stay out of the commit: an edit made
+# after the installer exits, and a file exposed by a removed ignore rule.
+target="$scratch/unrelated"
+new_repo "$target"
+echo '*.txt' > "$target/.gitignore"
+git -C "$target" add .gitignore
+git -C "$target" commit -qm 'Ignore reports'
+echo 'Local report' > "$target/local-report.txt"
+choose "$target" default
+step snapshot
+: > "$target/.gitignore"
+echo 'Updated payload' > "$target/payload"
+echo 'Operator edit' >> "$target/notes.md"
+unset UPDATE_PATHS
+reject stage "confirm the installer's path list"
+UPDATE_PATHS=(.)
+reject stage 'Not a file changed by this update'
+UPDATE_PATHS=(.gitignore payload)
+step stage 2> "$scratch/unlisted"
+grep -Fx notes.md "$scratch/unlisted" > /dev/null
+grep -Fx local-report.txt "$scratch/unlisted" > /dev/null
+step review > /dev/null
+step land
+test "$(git -C "$target" diff-tree --no-commit-id --name-only -r HEAD)" = $'.gitignore\npayload'
+test "$(git -C "$target" status --porcelain --untracked-files=all)" = $' M notes.md\n?? local-report.txt'
+
+# Something staged after staging is not adopted by review. An approved repair
+# goes through the helper and only covers files of this update.
+target="$scratch/late-draft"
+new_repo "$target"
+choose "$target" default
+write_update
+echo 'Staged draft' >> "$target/notes.md"
+git -C "$target" add notes.md
+draft=$(git -C "$target" rev-parse :notes.md)
+git -C "$target" show HEAD:notes.md > "$target/notes.md"
+tip=$(git -C "$target" rev-parse HEAD)
+reject review 'changed since staging'
+reject land 'changed since staging'
+test "$(git -C "$target" rev-parse :notes.md)" = "$draft"
+test "$(git -C "$target" rev-parse HEAD)" = "$tip"
+git -C "$target" reset -q HEAD -- notes.md
+echo 'Repaired payload' > "$target/payload"
+reject_repair() {
+    if "$LAND_HELPER" repair "$UPDATE_RUN" "$APPLY" -- "$1" > "$scratch/refusal" 2>&1; then exit 1; fi
+    grep -F 'Not a file changed by this update' "$scratch/refusal" > /dev/null
+}
+reject_repair notes.md
+"$LAND_HELPER" repair "$UPDATE_RUN" "$APPLY" -- payload
+step review > /dev/null
+step land
+test "$(git -C "$target" show HEAD:payload)" = 'Repaired payload'
+test "$(git -C "$target" diff-tree --no-commit-id --name-only -r HEAD)" = payload
 
 # Detached Loom input. A staged draft, a missing path list, ignored and
 # untracked files, literal paths/deletions and the caller's alternate index.

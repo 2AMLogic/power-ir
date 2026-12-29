@@ -14,9 +14,14 @@ own Git environment. Stop on any error and keep the run for inspection.
    "$LAND_HELPER" snapshot "$UPDATE_RUN" "$APPLY" || exit 1
    ```
 
-   After the update, stage its changes. For a direct installer the helper
-   compares working-tree snapshots, including new and deleted files. If the
-   installer touched a path with pre-existing edits, reconcile it by hand.
+   After the update, stage its changes. For a direct installer, put each file
+   the installer wrote or removed into a Bash array `UPDATE_PATHS`. Take the
+   names from the installer's output, preview or manifest, never from the
+   checkout's status. The helper stages only those files and reports other
+   changes as left unstaged. It refuses a named file that did not change since
+   the snapshot, and staged content that differs from the working file. If the
+   installer touched a path with pre-existing edits, reconcile it by hand. If
+   the installer's file list cannot be established, stop.
 
    For the detached Loom form, stop if the apply failed or printed
    `Commit recipe withheld`. Otherwise transcribe the individual paths after
@@ -27,7 +32,9 @@ own Git environment. Stop on any error and keep the run for inspection.
 
    ```bash
    if [ "$APPLY" = "$LAND" ]; then
-     "$LAND_HELPER" stage "$UPDATE_RUN" "$APPLY" || exit 1
+     declare -p UPDATE_PATHS >/dev/null 2>&1 \
+       || { echo "ERROR: confirm the installer's path list first." >&2; exit 1; }
+     "$LAND_HELPER" stage "$UPDATE_RUN" "$APPLY" -- "${UPDATE_PATHS[@]}" || exit 1
    else
      declare -p LOOM_UPDATE_PATHS >/dev/null 2>&1 \
        || { echo "ERROR: confirm Loom's staging path list first." >&2; exit 1; }
@@ -36,7 +43,8 @@ own Git environment. Stop on any error and keep the run for inspection.
    ```
 
 2. **Review the staged tree.** Inspect the per-file diffstat and net line
-   changes. The helper records the exact tree displayed.
+   changes. The helper shows the tree recorded at staging, and refuses an
+   index that changed since then.
 
    ```bash
    "$LAND_HELPER" review "$UPDATE_RUN" "$APPLY" || exit 1
@@ -45,8 +53,9 @@ own Git environment. Stop on any error and keep the run for inspection.
    Compare Loom's staged diff with its confirmed path list. Stop on any
    unexpected path. Name every file from step 4's `LOCAL MODIFICATIONS`
    set with a negative net delta in the landing summary. If the operator
-   chose *apply and re-patch*, stage the repair and repeat the review. Stop
-   if the patch cannot be restored. Mention other net-negative files as
+   chose *apply and re-patch*, edit the files, add them with
+   `"$LAND_HELPER" repair "$UPDATE_RUN" "$APPLY" -- <file>...` (not `git add`)
+   and repeat the review. Stop if the patch cannot be restored. Mention other net-negative files as
    upstream trims. If step 4 flagged nothing, report that explicitly.
 
 3. **Commit the reviewed tree and fast-forward the selected branch.**
