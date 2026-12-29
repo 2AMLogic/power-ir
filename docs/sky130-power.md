@@ -55,12 +55,12 @@ value move.
 | Arc weighting (#79, resolved) | the replayed internal power moves with OpenROAD's duty factor | 0 |
 | Unexplained | the replay still differs from OpenROAD at the same slews | 0 |
 
-The *replay* is `power-ir`'s result with the pin capacitance convention below
-applied and the arcs weighted by the comparison program's own implementation
-of OpenROAD's rule. It matches OpenROAD on every instance and component when
-both have the same slews, which is what leaves nothing unexplained. Its arc
-weighting step no longer moves any instance away from the library's result;
-the pin capacitance step still does.
+The component totals above use nominal pin loads, the default of
+`power::analyze`. The comparison also runs `power::analyze_with_pin_capacitance` with
+`PinCapacitance::MaxEdge` on the same library and netlist. The *replay* uses
+those loads and independently recomputes internal power with OpenROAD's arc
+weighting rule. At matched slews every instance and component agrees within
+the threshold. The independent weighting step moves zero instances.
 
 * **Input slew.** `power-ir` takes one slew per net. OpenROAD has one per pin
   and edge. The mapping is the mean of both edges over the receiver pins of
@@ -71,13 +71,16 @@ the pin capacitance step still does.
   their tables at zero transition, because the SDC's clock is ideal. The
   mapping gives `clk` a slew of 0. Passing the reported value would move the
   internal power of the 202 flip-flops.
-* **Pin capacitance.** `report_net` gives a minimum and a maximum pin
-  capacitance, and switching power follows the maximum: the larger of the rise
-  and fall capacitance. `power-ir` takes `capacitance`, so its switching total
-  is 2.0 % lower. No cell of this block has a fall capacitance above its rise
-  capacitance; a two-cell netlist with `sky130_fd_sc_hd__dfxtp_1.D`, which
-  does (`inv_1` driving it, run once by hand and not part of the script), showed
-  OpenROAD takes the larger and not the rise value.
+* **Pin capacitance.** OpenROAD's switching power follows the maximum pin
+  capacitance from `report_net`. The nominal switching total is 2.0 % lower.
+  `MaxEdge` takes the larger declared edge of each receiver, uses a sole edge
+  when present, and falls back to `capacitance` when both edges are absent.
+  It adds those loads to the wire capacitance for switching power and
+  internal-energy lookup. All the asymmetric pins in this block have a
+  larger rise value. A separate two-cell run with `inv_1` driving
+  `sky130_fd_sc_hd__dfxtp_1.D` observed the larger fall value. The captured
+  and live tests in `power-ir/tests/power_openroad.rs` exercise that direction
+  with a synthetic receiver.
 * **Arc weighting.** With `sta::set_debug power 3` OpenROAD prints, per output
   arc, a duty and a weight. The weight follows the related pin's toggle rate
   times the duty: the probability that the output is sensitised to the pin,

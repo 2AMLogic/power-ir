@@ -5,7 +5,7 @@
 //! ([`CONTRIBUTING.md`](../../CONTRIBUTING.md)). No source, script or test
 //! file of it is read or copied: this test writes its own Liberty library,
 //! LEF, Verilog netlist and Tcl script, runs one `openroad` process on them
-//! and compares the JSON it prints with [`power_ir::power::analyze`].
+//! and compares the JSON it prints with [`analyze_with_pin_capacitance`].
 //!
 //! # The design
 //!
@@ -33,9 +33,11 @@
 //!   rising and falling transitions per cycle. No `-global` activity is set:
 //!   a global value masks the per-pin ones.
 //! - **Load.** The pin capacitances of [`LIBERTY`] plus `set_load` with the
-//!   wire capacitance of the net. No output pin declares a capacitance,
-//!   because the program counts the driving pin's capacitance in the load
-//!   and `power` does not.
+//!   wire capacitance of the net. The sink has a 2 fF rise, a 6 fF fall
+//!   and a nominal capacitance of 4 fF. OpenROAD loads its driver with
+//!   6 fF plus the wire for both switching and the internal energy table.
+//!   The comparison selects [`PinCapacitance::MaxEdge`]. The output pins
+//!   omit capacitance because OpenROAD includes the driver in its load.
 //! - **Slew.** `set_input_transition` on an input port, and the constant
 //!   `rise_transition` and `fall_transition` tables of the driver for an
 //!   internal net. `internal_slews_match_their_drivers` pins the latter to
@@ -108,7 +110,8 @@ use std::path::Path;
 
 use power_ir::liberty::{Boundary, Library};
 use power_ir::power::{
-    analyze, Activity, Connection, Instance, Net, Netlist, PinRole, Power, Report,
+    analyze, analyze_with_pin_capacitance, Activity, Connection, Instance, Net, Netlist,
+    PinCapacitance, PinRole, Power, Report,
 };
 use power_ir::spef::{annotate, parse, Spef};
 use serde::Deserialize;
@@ -426,7 +429,9 @@ const LIBERTY: &str = r#"library (oracle_cells) {
     pg_pin (VSS) { voltage_name : VSS ; pg_type : primary_ground ; }
     pin (I) {
       direction : input ;
-      capacitance : 6.0 ;
+      capacitance : 4.0 ;
+      rise_capacitance : 2.0 ;
+      fall_capacitance : 6.0 ;
     }
   }
 }
@@ -884,25 +889,22 @@ fn the_verilog_netlist_gives_the_report_of_the_hand_built_one() {
     assert_eq!(power_of(&design), power_of(&hand_built));
 }
 
-/// What `analyze` makes of `design` with the shared library.
+/// Power of `design` with the shared library and max-edge receiver loads.
 fn power_of(design: &Netlist) -> Report {
-    let library = Library::parse(LIBERTY).expect("the shared library parses");
-    // Every coordinate lies inside the breakpoints of its table, so the
-    // boundary policy never applies.
-    analyze(&library, design, Boundary::Clamp).expect("the design analyzes without diagnostics")
+    power_with(design, |_| {})
 }
 
-/// What `analyze` makes of the design once `mutate` has changed the
-/// library it reads.
-fn power_with(mutate: impl FnOnce(&mut Library)) -> Report {
+/// Power after a test changes the shared library.
+fn power_with(design: &Netlist, mutate: impl FnOnce(&mut Library)) -> Report {
     let mut library = Library::parse(LIBERTY).expect("the shared library parses");
     mutate(&mut library);
-    analyze(&library, &netlist(), Boundary::Clamp).expect("the design analyzes without diagnostics")
+    analyze_with_pin_capacitance(&library, design, Boundary::Clamp, PinCapacitance::MaxEdge)
+        .expect("the design analyzes without diagnostics")
 }
 
-/// What `analyze` makes of the design.
+/// Power of the fixture with its specified wire loads.
 fn power() -> Report {
-    power_with(|_| {})
+    power_of(&netlist())
 }
 
 /// The SPEF of the design as `power` reads it.
@@ -1401,6 +1403,26 @@ fn capture_agrees_with_power_ir_per_instance_and_in_total() {
 }
 
 #[test]
+fn nominal_sink_capacitance_underestimates_its_drivers_switching_and_internal_power() {
+    let (_, oracle) = Capture::load(Load::SetLoad);
+    let library = Library::parse(LIBERTY).unwrap();
+    let nominal = analyze(&library, &netlist(), Boundary::Clamp).unwrap();
+    let mismatches = differences(&subjects(&nominal), &oracle);
+    let affected = ["u4".to_owned(), Subject::TOTAL.to_owned()];
+    assert_eq!(mismatches.len(), 4, "{mismatches:?}");
+    for name in ["switching", "internal"] {
+        assert!(
+            exactly(&component(&mismatches, name), &affected),
+            "{mismatches:?}"
+        );
+    }
+    assert!(
+        mismatches.iter().all(|m| m.ours < m.recorded),
+        "{mismatches:?}"
+    );
+}
+
+#[test]
 fn the_multi_arc_instance_agrees_on_its_own() {
     let (_, oracle) = Capture::load(Load::SetLoad);
     let report = power();
@@ -1427,7 +1449,7 @@ fn doubled_internal_energy_fails_against_the_capture() {
         .iter()
         .filter(|entry| entry.power.internal_w > 0.0)
         .count();
-    let doubled = power_with(|library| {
+    let doubled = power_with(&netlist(), |library| {
         for table in library
             .cells
             .iter_mut()

@@ -526,6 +526,75 @@ fn voltage_unit_hand_calculations() {
 }
 
 #[test]
+fn edge_capacitances_are_independent_and_scaled_to_farads() {
+    let src = r#"library (edges) {
+      capacitive_load_unit (2, pf);
+      cell (c) {
+        pin (A) { rise_capacitance : 1; fall_capacitance : 3; }
+        pin (B) { rise_capacitance : 0; }
+        pin (C) { fall_capacitance : 0; }
+        pin (D) { capacitance : 2; }
+      }
+    }"#;
+    let library = Library::parse(src).unwrap();
+    let cell = library.cell("c").unwrap();
+    for (name, nominal, rise, fall) in [
+        ("A", None, Some(2e-12), Some(6e-12)),
+        ("B", None, Some(0.0), None),
+        ("C", None, None, Some(0.0)),
+        ("D", Some(4e-12), None, None),
+    ] {
+        let pin = cell.pin(name).unwrap();
+        assert_eq!(
+            (
+                pin.capacitance_f,
+                pin.rise_capacitance_f,
+                pin.fall_capacitance_f
+            ),
+            (nominal, rise, fall),
+            "pin {name}"
+        );
+    }
+}
+
+#[test]
+fn malformed_edge_capacitances_report_the_offending_line() {
+    for edge in ["rise_capacitance", "fall_capacitance"] {
+        let source = |unit: &str, declaration: &str| {
+            format!("library (edges) {{\n{unit}\ncell (c) {{ pin (A) {{\n{edge} {declaration}\n}} }} }}")
+        };
+        for declaration in [
+            "(1);",
+            ": garbage;",
+            ": 1 2;",
+            ": -1;",
+            ": NaN;",
+            ": inf;",
+            ": 1e308;",
+        ] {
+            // Two farads per unit makes the last, finite input overflow in SI.
+            let src = source("capacitive_load_unit (2, F);", declaration);
+            assert_eq!(parse_error(&src).line(), 4, "{edge} {declaration}");
+        }
+        assert_eq!(
+            parse_error(&source("", ": 0;")),
+            Error::MissingUnit {
+                line: 4,
+                unit: "capacitive_load_unit",
+            }
+        );
+        let repeated = format!(": 1;\n{edge} : 2;");
+        assert_eq!(
+            parse_error(&source("capacitive_load_unit (1, pf);", &repeated)),
+            Error::DuplicateAttribute {
+                line: 5,
+                attribute: edge.to_owned()
+            }
+        );
+    }
+}
+
+#[test]
 fn capacitance_unit_hand_calculations() {
     let cases = [
         ("capacitive_load_unit (1, ff) ;", 1e-15),

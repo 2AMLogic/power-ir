@@ -212,7 +212,8 @@
 //! The comparison on a routed SKY130 HD block (`docs/sky130-power.md`,
 //! `scripts/sky130-power.sh`) shows two more on a full library. The external
 //! program loads a net with the larger of `rise_capacitance` and
-//! `fall_capacitance` of each pin, where this model takes `capacitance`. It
+//! `fall_capacitance` of each receiver. Select [`PinCapacitance::MaxEdge`]
+//! with [`analyze_with_pin_capacitance`] to use this convention. OpenROAD
 //! reads the tables of the clock pins of an ideal clock at zero transition.
 //!
 //! # Lookup policy
@@ -236,8 +237,8 @@
 //!
 //! `P_switch = 0.5 * C_load * V_dd^2 * f_toggle`
 //!
-//! `C_load` is the wire capacitance of the net plus the `capacitance` of each
-//! of its receiver pins; the capacitance of the driving pin is not part of the
+//! `C_load` is the wire capacitance of the net plus the selected
+//! [`PinCapacitance`] of each receiver. The driving pin is excluded from the
 //! load it drives. Each net has at most one driver pin, and the whole of its
 //! switching power is charged once to the instance of that pin. A net without
 //! a driver pin, such as a primary input, carries no switching power and its
@@ -306,6 +307,35 @@ pub const MAX_DIAGNOSTICS: usize = 32;
 /// probability model enumerates every state of those signals, so a cell whose
 /// conditions name more is [`Diagnostic::ConditionFanIn`].
 pub const MAX_CONDITION_PINS: usize = 16;
+
+/// Which Liberty capacitance a receiver contributes to its driven net.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PinCapacitance {
+    /// Use only `capacitance`. This is the policy of [`analyze`].
+    #[default]
+    Nominal,
+    /// Take the larger of the declared rise and fall capacitances, the only
+    /// edge if just one is present, or the nominal value if neither is present.
+    MaxEdge,
+}
+
+impl PinCapacitance {
+    /// The receiver's contribution in farads, or `None` if it is missing.
+    /// For a hand-built pin, an invalid capacitance used by the policy is
+    /// returned so analysis can report it against the instance and pin.
+    pub fn farads(self, pin: &liberty::Pin) -> Option<f64> {
+        if self == Self::Nominal {
+            return pin.capacitance_f;
+        }
+        let edges = [pin.rise_capacitance_f, pin.fall_capacitance_f]
+            .into_iter()
+            .flatten();
+        if let Some(invalid) = edges.clone().find(|&f| !is_non_negative(f)) {
+            return Some(invalid);
+        }
+        edges.reduce(f64::max).or(pin.capacitance_f)
+    }
+}
 
 /// Switching activity of a net, in transitions per second and a probability.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -552,7 +582,7 @@ pub enum Diagnostic {
         /// The capacitance in farads.
         capacitance_f: f64,
     },
-    /// A receiver pin on a driven net declares no `capacitance`.
+    /// A driven receiver has no capacitance for the selected [`PinCapacitance`].
     MissingCapacitance {
         /// Instance name.
         instance: String,
@@ -909,7 +939,8 @@ impl fmt::Display for Diagnostics {
 
 impl std::error::Error for Diagnostics {}
 
-/// Computes the power of every instance of `netlist` and of the design.
+/// Computes the power of every instance of `netlist` and of the design
+/// using nominal receiver pin capacitances.
 ///
 /// The cells come from `library` and every table lookup treats a coordinate
 /// outside its breakpoints as `boundary` says. The module documentation
@@ -923,6 +954,21 @@ pub fn analyze(
     library: &Library,
     netlist: &Netlist,
     boundary: Boundary,
+) -> Result<Report, Diagnostics> {
+    analyze_with_pin_capacitance(library, netlist, boundary, PinCapacitance::Nominal)
+}
+
+/// Computes power as [`analyze`] does, selecting the capacitance of each
+/// receiver before summing the load for switching power and internal tables.
+///
+/// # Errors
+///
+/// Returns the bounded [`Diagnostics`] described by [`analyze`].
+pub fn analyze_with_pin_capacitance(
+    library: &Library,
+    netlist: &Netlist,
+    boundary: Boundary,
+    pin_capacitance: PinCapacitance,
 ) -> Result<Report, Diagnostics> {
     let mut diagnostics = Diagnostics::default();
     let supply_v = netlist.supply_v;
@@ -1050,7 +1096,7 @@ pub fn analyze(
             let pin = &instance.pins[connection_index].pin;
             let capacitance_f = cells[instance_index]
                 .and_then(|cell| cell.pin(pin))
-                .and_then(|pin| pin.capacitance_f);
+                .and_then(|pin| pin_capacitance.farads(pin));
             match capacitance_f {
                 Some(capacitance_f) if is_non_negative(capacitance_f) => load_f += capacitance_f,
                 Some(capacitance_f) => {

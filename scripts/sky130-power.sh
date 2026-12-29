@@ -8,6 +8,8 @@
 # Fetches the pinned inputs, checks every SHA-256, places, routes and extracts
 # the block in a pinned OpenROAD image, then runs both tools on that netlist
 # and SPEF. Everything is written under target/; nothing fetched is committed.
+# The comparison runs nominal and max-edge receiver loads at matched slews
+# and checks the arc weights independently.
 # OpenROAD runs as a separate program; nothing of it is linked or vendored.
 set -euo pipefail
 
