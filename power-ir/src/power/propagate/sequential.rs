@@ -26,6 +26,8 @@ use crate::liberty::{Pin, Sequential, Storage};
 /// A hold-only or stopped register retains the default prior and is quiet.
 /// Ordinary inputs are independent of the stored bit and sampled afresh at
 /// each clock edge. Their annotated toggle rates do not enter this formula.
+/// A next-state input wired to an output of the same instance is not an
+/// independent input: it takes that output's value for the stored bit.
 /// Both state variable names refer to the same stored bit. Output pin
 /// functions may use either or both names. Banks, state tables, and
 /// `state_function` outputs keep the default and produce a diagnostic.
@@ -42,7 +44,12 @@ use crate::liberty::{Pin, Sequential, Storage};
 /// discard transitions. The high probability is `d` for an enabled latch.
 /// A permanently closed latch retains the default prior. A latch enable
 /// sourced from the flat default is diagnosed. Data-dependent
-/// feedback inside the transparent latch function is unsupported.
+/// feedback inside the transparent latch function is unsupported, whether it
+/// names a state variable or is wired from the latch's own output.
+///
+/// When the clock or enable is unknown, an output that stable clear or preset
+/// values force is still estimated, as a static level, and the net is
+/// reported as [`PropagationReason::UnknownClock`].
 ///
 /// Clear and preset act as asynchronous overrides on this stationary bit.
 /// Their Boolean functions select the forced state for the output function.
@@ -80,6 +87,7 @@ pub(super) fn settled(old: Option<Signal>, new: Option<Signal>) -> bool {
         (a, b) => a == b,
     };
     clocks_settled
+        && old.unclocked == new.unclocked
         && old.uses_default == new.uses_default
         && (old.activity.static_probability() - new.activity.static_probability()).abs() <= 1e-12
         && rates_close(r, s)
@@ -89,6 +97,10 @@ pub(super) struct Register {
     latch: bool,
     control: Expression,
     data: Expression,
+    /// Data nets wired to outputs of this instance.
+    feedback: Vec<(usize, Output)>,
+    /// Independent nets sampled at a clock edge, sorted.
+    sampled: Vec<usize>,
     output: Output,
 }
 
@@ -112,30 +124,100 @@ impl Register {
         };
         let control = Expression::bind(control, pins, None, parsed)?;
         let data = Expression::bind(data, pins, Some(&model.variables), parsed)?;
+        let output = Output::bind(model, pins, pin)?;
+        let mut feedback = Vec::new();
+        for connection in &pins.instance.pins {
+            let Some(&net) = pins.index.get(connection.net.as_str()) else {
+                continue;
+            };
+            if connection.role != PinRole::Driver || !data.bindings.nets.contains(&net) {
+                continue;
+            }
+            // Outputs outside the model stay ordinary inputs.
+            let own = pins
+                .cell
+                .pin(&connection.pin)
+                .filter(|p| !p.three_state && !p.state_function)
+                .and_then(|p| Output::bind(model, pins, p).ok());
+            if let Some(own) = own {
+                feedback.push((net, own));
+            }
+        }
         if latch
-            && data
-                .bindings
-                .inputs
-                .iter()
-                .any(|i| matches!(i, Input::State(_)))
+            && (!feedback.is_empty()
+                || data
+                    .bindings
+                    .inputs
+                    .iter()
+                    .any(|i| matches!(i, Input::State(_))))
         {
             return Err(Reason::UnsupportedSequential);
+        }
+        let mut sampled = data.bindings.nets.clone();
+        for (_, own) in &feedback {
+            sampled.extend(&own.bindings.nets);
+        }
+        sampled.retain(|net| feedback.iter().all(|(own, _)| own != net));
+        sampled.sort_unstable();
+        sampled.dedup();
+        if sampled.len() > MAX_FUNCTION_PINS {
+            return Err(Reason::FanIn {
+                nets: sampled.len(),
+            });
         }
         Ok(Self {
             latch,
             control,
             data,
-            output: Output::bind(model, pins, pin)?,
+            feedback,
+            sampled,
+            output,
         })
     }
 
     pub(super) fn nets(&self) -> Vec<usize> {
         let mut nets = self.control.bindings.nets.clone();
-        nets.extend(&self.data.bindings.nets);
+        nets.extend(&self.sampled);
         nets.extend(&self.output.bindings.nets);
         nets.sort_unstable();
         nets.dedup();
         nets
+    }
+
+    /// The next state over every assignment of the sampled nets, given the
+    /// stored bit.
+    fn next_state(&self, q: bool) -> Vec<bool> {
+        let bit = |word: usize, net: usize| {
+            self.sampled
+                .binary_search(&net)
+                .is_ok_and(|i| word & (1 << i) != 0)
+        };
+        let mut high = vec![false; self.data.bindings.inputs.len()];
+        (0..1usize << self.sampled.len())
+            .map(|word| {
+                for (value, input) in high.iter_mut().zip(&self.data.bindings.inputs) {
+                    *value = match *input {
+                        Input::State(i) => [q, !q][i],
+                        Input::Net(i) => {
+                            let net = self.data.bindings.nets[i];
+                            match self.feedback.iter().find(|(own, _)| *own == net) {
+                                // An unspecified collision is diagnosed by
+                                // the output itself if it is attainable.
+                                Some((_, own)) => {
+                                    let mut controls = 0;
+                                    for (i, &net) in own.bindings.nets.iter().enumerate() {
+                                        controls |= usize::from(bit(word, net)) << i;
+                                    }
+                                    own.value(controls, q).unwrap_or(false)
+                                }
+                                None => bit(word, net),
+                            }
+                        }
+                    };
+                }
+                self.data.syntax.0.evaluate(&high)
+            })
+            .collect()
     }
 
     pub(super) fn evaluate(
@@ -144,11 +226,26 @@ impl Register {
         default: Activity,
     ) -> Result<Signal, Reason> {
         let control = self.control.evaluate(values, default)?;
+        let unknown = if self.latch {
+            control.uses_default
+        } else {
+            control.clock_toggles.is_none()
+        };
+        if unknown {
+            let level = self
+                .output
+                .forced(values, default)
+                .ok_or(Reason::UnknownClock)?;
+            return Ok(Signal {
+                unclocked: true,
+                ..Signal::data(Activity::Aggregate {
+                    toggles_per_s: 0.0,
+                    static_probability: if level { 1.0 } else { 0.0 },
+                })
+            });
+        }
         let prior = default.static_probability();
         let (q, toggles_per_s) = if self.latch {
-            if control.uses_default {
-                return Err(Reason::UnknownClock);
-            }
             let data = self.data.evaluate(values, default)?.activity;
             let a = data.static_probability();
             let rate = control.activity.toggles_per_s() / 2.0;
@@ -162,12 +259,21 @@ impl Register {
             }
         } else {
             let rate = control.clock_toggles.ok_or(Reason::UnknownClock)? / 2.0;
-            let inputs = self.data.bindings.signals(values, default);
+            let inputs: Vec<_> = self
+                .sampled
+                .iter()
+                .map(|&net| {
+                    values[net].unwrap_or(Signal {
+                        uses_default: true,
+                        ..Signal::data(default)
+                    })
+                })
+                .collect();
             if !inputs.iter().all(|s| s.activity.is_valid()) {
                 return Err(Reason::InvalidActivity);
             }
-            let a = probability(&self.data.table(false), &inputs, true);
-            let b = probability(&self.data.table(true), &inputs, false);
+            let a = probability(&self.next_state(false), &inputs, true);
+            let b = probability(&self.next_state(true), &inputs, false);
             if a + b == 0.0 || rate == 0.0 {
                 (prior, 0.0)
             } else {
@@ -248,6 +354,55 @@ impl Output {
         })
     }
 
+    /// The output for one assignment of the clear/preset nets and the stored
+    /// bit; `None` in a collision that leaves it unspecified.
+    fn value(&self, word: usize, q: bool) -> Option<bool> {
+        let mut high = vec![false; self.bindings.inputs.len()];
+        self.bindings.assign(&mut high, word, [q, !q]);
+        match (self.clear.evaluate(&high), self.preset.evaluate(&high)) {
+            (false, false) => Some(self.normal[usize::from(q)]),
+            (true, false) => Some(self.normal[0]),
+            (false, true) => Some(self.normal[1]),
+            (true, true) => self.collision,
+        }
+    }
+
+    /// The level of an output that does not depend on the stored bit or on any
+    /// attainable clear/preset assignment. An unestimated control may take
+    /// either value.
+    fn forced(&self, values: &[Option<Signal>], default: Activity) -> Option<bool> {
+        let inputs = self.bindings.signals(values, default);
+        if !inputs.iter().all(|s| s.activity.is_valid()) {
+            return None;
+        }
+        let known: Vec<_> = inputs
+            .iter()
+            .map(|&s| {
+                if s.uses_default {
+                    Signal::data(Activity::Aggregate {
+                        toggles_per_s: 0.0,
+                        static_probability: 0.5,
+                    })
+                } else {
+                    s
+                }
+            })
+            .collect();
+        let mut level = None;
+        for word in 0..1usize << known.len() {
+            if !attainable(word, &known) {
+                continue;
+            }
+            for q in [false, true] {
+                let value = self.value(word, q)?;
+                if *level.get_or_insert(value) != value {
+                    return None;
+                }
+            }
+        }
+        level
+    }
+
     fn evaluate(
         &self,
         values: &[Option<Signal>],
@@ -257,23 +412,14 @@ impl Output {
         let mut inputs = self.bindings.signals(values, default);
         let state_bit = 1usize << inputs.len();
         inputs.push(Signal::data(stored));
-        let mut high = vec![false; self.bindings.inputs.len()];
         let mut table = Vec::with_capacity(2 * state_bit);
         for word in 0..2 * state_bit {
             let q = word & state_bit != 0;
-            self.bindings.assign(&mut high, word, [q, !q]);
-            table.push(
-                match (self.clear.evaluate(&high), self.preset.evaluate(&high)) {
-                    (false, false) => self.normal[usize::from(q)],
-                    (true, false) => self.normal[0],
-                    (false, true) => self.normal[1],
-                    (true, true) => match self.collision {
-                        Some(value) => value,
-                        None if !attainable(word, &inputs[..inputs.len() - 1]) => false,
-                        None => return Err(Reason::UnsupportedSequential),
-                    },
-                },
-            );
+            table.push(match self.value(word, q) {
+                Some(value) => value,
+                None if !attainable(word, &inputs[..inputs.len() - 1]) => false,
+                None => return Err(Reason::UnsupportedSequential),
+            });
         }
         let mut output = evaluate(&table, &inputs)?;
         output.clock_toggles = None;

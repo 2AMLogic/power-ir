@@ -302,3 +302,102 @@ fn unsupported_models_are_bounded_sorted_and_annotations_take_priority() {
         }
     }
 }
+
+#[test]
+fn a_register_wired_to_its_own_output_samples_the_stored_bit() {
+    let lib = library_with(
+        r#"cell (dff) { ff (S,SN) { clocked_on : "C"; next_state : "D"; }
+              pin (C) {} pin (D) {} pin (Q) { function : "S"; } pin (QN) { function : "SN"; } }"#,
+    );
+    for (feedback, rate) in [("q", 0.0), ("qn", CLOCK_HZ)] {
+        let mut dff = gate("u", "dff", &[("C", "clk"), ("D", feedback)], "unused");
+        dff.pins.retain(|c| c.pin != "Y");
+        for (pin, net) in [("Q", "q"), ("QN", "qn")] {
+            dff.pins.push(Connection {
+                pin: pin.into(),
+                net: net.into(),
+                role: PinRole::Driver,
+            });
+        }
+        let mut input = design(vec![dff]);
+        input.nets.extend([net("q", None), net("qn", None)]);
+        let result = propagate_sequential_activity(&lib, &input, &["clk"]);
+        assert_eq!(result.diagnostics, Default::default(), "{feedback}");
+        assert_activity(&result, "q", 0.5, rate);
+        assert_activity(&result, "qn", 0.5, rate);
+    }
+}
+
+#[test]
+fn a_clock_mux_selecting_an_unknown_source_is_diagnosed() {
+    // S selects A, otherwise B.
+    let lib = library_with(
+        r#"cell (mux) { pin (S) {} pin (A) {} pin (B) {} pin (Y) { function : "(S A) + (!S B)"; } }"#,
+    );
+    for (a, b, level) in [("missing", "clk", 1.0), ("clk", "missing", 0.0)] {
+        let mut input = design(vec![
+            gate("m", "mux", &[("S", "sel"), ("A", a), ("B", b)], "ck"),
+            ff("u", "ck", "a", "q"),
+        ]);
+        input.nets.extend([
+            net("sel", Some(aggregate(0.0, level))),
+            net("missing", None),
+        ]);
+        let result = propagate_sequential_activity(&lib, &input, &["clk", "missing"]);
+        assert_eq!(
+            result.diagnostics.items,
+            [diagnostic("q", "u", Reason::UnknownClock)]
+        );
+        assert_eq!(activity(&result, "q"), None);
+    }
+}
+
+#[test]
+fn an_asserted_control_forces_the_output_of_an_unclocked_register() {
+    let lib = library_with(
+        r#"cell (dffr) { ff (S,SN) { clocked_on : "C"; next_state : "D"; clear : "R"; }
+              pin (C) {} pin (D) {} pin (R) {} pin (Y) { function : "S"; } }
+           cell (lats) { latch (S,SN) { enable : "G"; data_in : "D"; preset : "P"; }
+              pin (G) {} pin (D) {} pin (P) {} pin (Y) { function : "S"; } }"#,
+    );
+    let mut input = design(vec![
+        gate(
+            "r",
+            "dffr",
+            &[("C", "missing"), ("D", "a"), ("R", "hi")],
+            "r",
+        ),
+        gate(
+            "t",
+            "lats",
+            &[("G", "missing"), ("D", "a"), ("P", "hi")],
+            "t",
+        ),
+        gate(
+            "f",
+            "dffr",
+            &[("C", "missing"), ("D", "a"), ("R", "lo")],
+            "f",
+        ),
+        gate(
+            "x",
+            "dffr",
+            &[("C", "missing"), ("D", "a"), ("R", "missing")],
+            "x",
+        ),
+    ]);
+    input.nets.extend([
+        net("hi", Some(aggregate(0.0, 1.0))),
+        net("lo", Some(aggregate(0.0, 0.0))),
+        net("missing", None),
+    ]);
+    let result = propagate_sequential_activity(&lib, &input, &["clk"]);
+    assert_activity(&result, "r", 0.0, 0.0);
+    assert_activity(&result, "t", 1.0, 0.0);
+    assert_eq!(activity(&result, "f"), None);
+    assert_eq!(activity(&result, "x"), None);
+    assert_eq!(
+        result.diagnostics.items,
+        ["f", "r", "t", "x"].map(|n| diagnostic(n, n, Reason::UnknownClock))
+    );
+}

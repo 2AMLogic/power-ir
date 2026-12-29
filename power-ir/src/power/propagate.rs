@@ -73,7 +73,8 @@ pub enum PropagationReason {
     InvalidActivity,
 }
 
-/// One net that keeps the default activity although a pin drives it.
+/// One driven net that keeps the default activity, or whose register has an
+/// unknown clock or enable while clear or preset forces the net.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PropagationDiagnostic {
     /// Net name.
@@ -94,7 +95,12 @@ impl fmt::Display for PropagationDiagnostic {
                 driver.pin, driver.instance
             )?;
         }
-        f.write_str(" takes the default activity: ")?;
+        // A forced output keeps its estimate despite an unknown clock.
+        if self.reason == PropagationReason::UnknownClock {
+            f.write_str(": ")?;
+        } else {
+            f.write_str(" takes the default activity: ")?;
+        }
         match &self.reason {
             PropagationReason::MissingFunction => f.write_str("no function"),
             PropagationReason::UnsupportedFunction { position } => {
@@ -165,6 +171,8 @@ struct Signal {
     activity: Activity,
     clock_toggles: Option<f64>,
     uses_default: bool,
+    /// Forced by clear or preset although its clock or enable is unknown.
+    unclocked: bool,
 }
 
 impl Signal {
@@ -173,6 +181,7 @@ impl Signal {
             activity,
             clock_toggles: None,
             uses_default: false,
+            unclocked: false,
         }
     }
 }
@@ -291,16 +300,17 @@ fn propagate(library: &Library, netlist: &Netlist, clocks: Option<&[&str]>) -> P
         }
         let result = component.solve(&nodes, &mut values, netlist.default_activity);
         for (net, value) in component.nets.into_iter().zip(result) {
-            match value {
-                Ok(signal) => values[net] = Some(signal),
-                Err(reason) => {
-                    values[net] = None;
-                    let driver = &nodes[net]
-                        .as_ref()
-                        .expect("estimated net has a driver")
-                        .driver;
-                    found.insert(net, (Some(driver.clone()), reason));
-                }
+            values[net] = value.as_ref().ok().copied();
+            let reason = match value {
+                Ok(signal) => signal.unclocked.then_some(Reason::UnknownClock),
+                Err(reason) => Some(reason),
+            };
+            if let Some(reason) = reason {
+                let driver = &nodes[net]
+                    .as_ref()
+                    .expect("estimated net has a driver")
+                    .driver;
+                found.insert(net, (Some(driver.clone()), reason));
             }
         }
     }
@@ -482,6 +492,7 @@ impl Bindings {
                     activity: default,
                     clock_toggles: None,
                     uses_default: true,
+                    unclocked: false,
                 })
             })
             .collect()
@@ -556,6 +567,7 @@ fn evaluate(table: &[bool], inputs: &[Signal]) -> Result<Signal, Reason> {
     }
     let probability = probability(table, inputs, true);
     let mut clock_toggles = None;
+    let mut clock_selected = false;
     let mut uses_default = false;
     let mut toggles_per_s = 0.0;
     for (signal, input) in inputs.iter().enumerate() {
@@ -571,11 +583,16 @@ fn evaluate(table: &[bool], inputs: &[Signal]) -> Result<Signal, Reason> {
             .sum::<f64>()
             .min(1.0);
         uses_default |= input.uses_default && sensitized > 0.0;
-        // A closed clock gate still establishes a clock with zero rate.
+        clock_selected |= input.clock_toggles.is_some() && sensitized > 0.0;
         if let Some(rate) = input.clock_toggles {
             *clock_toggles.get_or_insert(0.0) += sensitized * rate;
         }
         toggles_per_s += sensitized * input.activity.toggles_per_s();
+    }
+    // With no clock input selected, only a provably static output (a closed
+    // gate) is a stopped clock. Anything else comes from an unresolved source.
+    if !clock_selected && (uses_default || toggles_per_s > 0.0) {
+        clock_toggles = None;
     }
     let activity = Activity::Aggregate {
         toggles_per_s,
@@ -587,6 +604,7 @@ fn evaluate(table: &[bool], inputs: &[Signal]) -> Result<Signal, Reason> {
             activity,
             clock_toggles,
             uses_default,
+            unclocked: false,
         })
         .ok_or(Reason::InvalidActivity)
 }
