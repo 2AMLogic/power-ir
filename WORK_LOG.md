@@ -10,6 +10,20 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-29
+
+- **Issue #62** (closed): Add IEEE 1481 SPEF parasitic capacitance reader for gate-level switching and internal power
+- **PR #64**: feat: read IEEE 1481 SPEF net parasitics and annotate power netlists
+
+### 2026-12-28
+
+- **PR #63**: Propagate vectorless activity across combinational gate netlists
+
+### 2026-12-27
+
+- **Issue #56** (closed): Remove the per-row merge buffer from PDN sparse matrix assembly
+- **PR #58**: refactor(pdn): write CSR rows directly without a per-row merge buffer
+
 ### 2026-12-26
 
 - **Issue #41** (closed): Replace the hand-written JSON parser in power-ir-wasm with serde_json (deeply nested input aborts the runner)
