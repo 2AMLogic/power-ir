@@ -7,7 +7,10 @@
 //!   solve with capacitance, supply inductance and load waveforms.
 //! - [`power`]: gate-level leakage, internal and switching power of a mapped
 //!   netlist.
+//! - [`spef`]: reader for the net parasitics of IEEE 1481 SPEF and their
+//!   annotation of a `power` netlist.
 
 pub mod liberty;
 pub mod pdn;
 pub mod power;
+pub mod spef;

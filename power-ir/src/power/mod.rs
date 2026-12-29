@@ -30,7 +30,10 @@
 //! net and a [`PinRole::Receiver`] only loads it. Every net carries its wire
 //! capacitance, its slew and an optional [`Activity`]; a net without one takes
 //! [`Netlist::default_activity`]. [`Netlist::supply_v`] is the one supply
-//! voltage of the design and applies to every power ground pin.
+//! voltage of the design and applies to every power ground pin. The wire
+//! capacitance is the wire alone, in farads: [`crate::spef`] reads it from
+//! the `*D_NET` blocks of a SPEF file and [`crate::spef::annotate`] sets it
+//! on the nets of a netlist by name.
 //!
 //! # Activity
 //!
