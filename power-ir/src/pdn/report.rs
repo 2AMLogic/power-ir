@@ -127,30 +127,31 @@ impl Model {
         if !(supply_volts.is_finite() && supply_volts > 0.0) {
             return Err(ReportError::InvalidSupplyVoltage { supply_volts });
         }
-        let mut nodes = Vec::new();
-        let mut drops = Vec::new();
+        let mut ranked = Vec::with_capacity(solution.voltages.len());
         for (id, voltage) in solution.voltages() {
             let Some(node) = self.node(id) else {
                 return Err(ReportError::UnknownNode { index: id.index() });
             };
             let drop_volts = supply_volts - voltage;
-            drops.push(drop_volts);
-            nodes.push(NodeDrop {
-                index: id.index(),
-                name: node.name.clone(),
-                voltage,
-                drop_mv: drop_volts * 1000.0,
-                drop_percent: drop_volts / supply_volts * 100.0,
-            });
+            ranked.push((
+                drop_volts,
+                NodeDrop {
+                    index: id.index(),
+                    name: node.name.clone(),
+                    voltage,
+                    drop_mv: drop_volts * 1000.0,
+                    drop_percent: drop_volts / supply_volts * 100.0,
+                },
+            ));
         }
         let currents: Vec<f64> = self.current_taps().iter().map(|tap| tap.current).collect();
         let supply_current_a = reproducible_sum(&currents);
         if !supply_current_a.is_finite() {
             return Err(ReportError::NonFinite { node: None });
         }
-        if let Some(node) = nodes
+        if let Some((_, node)) = ranked
             .iter()
-            .find(|node| !(node.drop_mv.is_finite() && node.drop_percent.is_finite()))
+            .find(|(_, node)| !(node.drop_mv.is_finite() && node.drop_percent.is_finite()))
         {
             return Err(ReportError::NonFinite {
                 node: Some(node.index),
@@ -158,14 +159,16 @@ impl Model {
         }
         // Rank by the unscaled signed drop: the scaled `drop_mv` can round two
         // different drops to the same value and hide the true worst node.
-        let mut ranked: Vec<(f64, NodeDrop)> = drops.into_iter().zip(nodes).collect();
         ranked.sort_by(|(da, a), (db, b)| db.total_cmp(da).then_with(|| a.index.cmp(&b.index)));
-        let mut nodes: Vec<NodeDrop> = ranked.into_iter().map(|(_, node)| node).collect();
-        let node_count = nodes.len();
-        let worst_drop = nodes.first().cloned();
-        let min_voltage = nodes.iter().map(|node| node.voltage).reduce(f64::min);
-        let max_voltage = nodes.iter().map(|node| node.voltage).reduce(f64::max);
-        nodes.truncate(max_items);
+        let node_count = ranked.len();
+        let worst_drop = ranked.first().map(|(_, node)| node.clone());
+        let min_voltage = ranked.iter().map(|(_, node)| node.voltage).reduce(f64::min);
+        let max_voltage = ranked.iter().map(|(_, node)| node.voltage).reduce(f64::max);
+        let worst_drop_nodes = ranked
+            .into_iter()
+            .take(max_items)
+            .map(|(_, node)| node)
+            .collect();
         Ok(IrDropReport {
             supply_volts,
             node_count,
@@ -175,7 +178,7 @@ impl Model {
             supply_current_a,
             max_items,
             truncated: node_count > max_items,
-            worst_drop_nodes: nodes,
+            worst_drop_nodes,
         })
     }
 }
