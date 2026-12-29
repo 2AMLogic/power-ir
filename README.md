@@ -6,6 +6,7 @@ Clean-room MIT Rust static/dynamic power analyzer, resistive/transient PDN IR-dr
 solver with island detection, Liberty power-table parsing and interpolation,
 gate-level power calculation with IEEE 1481 SPEF wire loads and `wq activity`
 measurements, opt-in vectorless propagation through combinational logic,
+flip-flops and latches,
 bounded power reports, PDN current-tap export, switching-current load waveforms
 derived from a power report for the transient solver, and JSON IR-drop reports.
 A mapped, flattened structural Verilog module can be read into the power model

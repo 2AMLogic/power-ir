@@ -1,8 +1,13 @@
 //! Zero-delay propagation of static probability and transition density
-//! through combinational cells. The model is documented on the parent module.
+//! through gate functions and, optionally, single-bit sequential cells.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::rc::Rc;
+
+mod sequential;
+pub use sequential::propagate_sequential_activity;
+use sequential::Register;
 
 use super::{Activity, Condition, Instance, Netlist, PinRole, MAX_DIAGNOSTICS};
 use crate::liberty::{Cell, Library};
@@ -56,13 +61,20 @@ pub enum PropagationReason {
     },
     /// The net lies on a combinational cycle.
     CombinationalCycle,
+    /// Sequential description outside the supported single-bit model.
+    UnsupportedSequential,
+    /// No clock can be traced to an annotated clock root (or no latch enable activity).
+    UnknownClock,
+    /// A component containing register feedback did not settle within the iteration bound.
+    SequentialFeedback,
     /// The net has more than one driving pin.
     MultipleDrivers,
     /// An input net has an invalid activity, or the density overflowed.
     InvalidActivity,
 }
 
-/// One net that keeps the default activity although a pin drives it.
+/// One driven net that keeps the default activity, or whose register has an
+/// unknown clock or enable while clear or preset forces the net.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PropagationDiagnostic {
     /// Net name.
@@ -83,7 +95,12 @@ impl fmt::Display for PropagationDiagnostic {
                 driver.pin, driver.instance
             )?;
         }
-        f.write_str(" takes the default activity: ")?;
+        // A forced output keeps its estimate despite an unknown clock.
+        if self.reason == PropagationReason::UnknownClock {
+            f.write_str(": ")?;
+        } else {
+            f.write_str(" takes the default activity: ")?;
+        }
         match &self.reason {
             PropagationReason::MissingFunction => f.write_str("no function"),
             PropagationReason::UnsupportedFunction { position } => {
@@ -102,6 +119,11 @@ impl fmt::Display for PropagationDiagnostic {
                 "function of {nets} nets, more than the {MAX_FUNCTION_PINS} supported"
             ),
             PropagationReason::CombinationalCycle => f.write_str("combinational cycle"),
+            PropagationReason::UnsupportedSequential => f.write_str("unsupported sequential model"),
+            PropagationReason::UnknownClock => f.write_str("unknown clock or enable activity"),
+            PropagationReason::SequentialFeedback => {
+                f.write_str("sequential feedback did not settle")
+            }
             PropagationReason::MultipleDrivers => f.write_str("multiple drivers"),
             PropagationReason::InvalidActivity => f.write_str("invalid input activity"),
         }
@@ -118,7 +140,7 @@ pub struct PropagationDiagnostics {
     pub omitted: usize,
 }
 
-/// The result of [`propagate_activity`].
+/// Estimated activity and diagnostics from combinational or sequential propagation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Propagation {
     /// The input netlist with [`super::Net::activity`] set on every net that
@@ -128,18 +150,40 @@ pub struct Propagation {
     pub diagnostics: PropagationDiagnostics,
 }
 
-/// A parsed function and the names it reads.
-type Function = Result<(Condition, Vec<String>), PropagationReason>;
+type Reason = PropagationReason;
+type Parsed = Result<Rc<(Condition, Vec<String>)>, Reason>;
 
-/// The function of one net to estimate.
 struct Node {
-    /// Index into the parsed functions.
-    function: usize,
-    /// Distinct input nets, in ascending net order.
+    model: Model,
     signals: Vec<usize>,
-    /// Position in `signals` of each name of the function.
-    signal_of: Vec<usize>,
     driver: DriverPin,
+}
+
+enum Model {
+    Gate(Expression),
+    Storage(Box<Register>),
+}
+
+/// Values of a net during propagation. Only a declared oscillator or a
+/// function sensitive to a clock can supply a sampling rate.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Signal {
+    activity: Activity,
+    clock_toggles: Option<f64>,
+    uses_default: bool,
+    /// Forced by clear or preset although its clock or enable is unknown.
+    unclocked: bool,
+}
+
+impl Signal {
+    fn data(activity: Activity) -> Self {
+        Self {
+            activity,
+            clock_toggles: None,
+            uses_default: false,
+            unclocked: false,
+        }
+    }
 }
 
 /// Estimates the activity of every combinationally driven net of `netlist`
@@ -150,6 +194,10 @@ struct Node {
 /// [`Propagation::diagnostics`]. It does not validate the netlist; that is
 /// [`super::analyze`]'s job on [`Propagation::netlist`].
 pub fn propagate_activity(library: &Library, netlist: &Netlist) -> Propagation {
+    propagate(library, netlist, None)
+}
+
+fn propagate(library: &Library, netlist: &Netlist, clocks: Option<&[&str]>) -> Propagation {
     let mut index: HashMap<&str, usize> = HashMap::with_capacity(netlist.nets.len());
     for (position, net) in netlist.nets.iter().enumerate() {
         index.entry(net.name.as_str()).or_insert(position);
@@ -170,34 +218,38 @@ pub fn propagate_activity(library: &Library, netlist: &Netlist) -> Propagation {
     }
 
     let mut found = BTreeMap::new();
-    let mut functions: Vec<Function> = Vec::new();
-    let mut parsed: HashMap<(&str, &str), usize> = HashMap::new();
-    let mut nodes: Vec<Option<Node>> = Vec::with_capacity(netlist.nets.len());
-    for (net, driver) in drivers.into_iter().enumerate() {
+    let mut parsed = HashMap::new();
+    let mut nodes = Vec::with_capacity(drivers.len());
+    for (net, driven) in drivers.into_iter().enumerate() {
         let mut node = None;
-        if let (None, Some((instance, pin, count))) = (netlist.nets[net].activity, driver) {
+        if let (None, Some((instance, pin, count))) = (netlist.nets[net].activity, driven) {
             let driver = DriverPin {
                 instance: instance.name.clone(),
                 pin: pin.to_owned(),
             };
             let cell = library.cell(&instance.cell);
             if count > 1 {
-                found.insert(net, (None, PropagationReason::MultipleDrivers));
-            } else if !cell.is_some_and(|cell| cell.sequential) {
-                let function = *parsed
-                    .entry((instance.cell.as_str(), pin))
-                    .or_insert_with(|| {
-                        functions.push(parse_function(cell, pin));
-                        functions.len() - 1
-                    });
-                match resolve(&functions[function], cell, instance, &index) {
-                    Ok((signals, signal_of)) => {
+                found.insert(net, (None, Reason::MultipleDrivers));
+            } else if clocks.is_some() || !cell.is_some_and(|cell| cell.sequential) {
+                let model = cell.ok_or(Reason::MissingFunction).and_then(|cell| {
+                    let pins = Pins {
+                        cell,
+                        instance,
+                        index: &index,
+                    };
+                    Model::bind(&pins, pin, clocks.is_some(), &mut parsed)
+                });
+                match model {
+                    Ok(model) => {
+                        let signals = match &model {
+                            Model::Storage(reg) => reg.nets(),
+                            Model::Gate(expr) => expr.bindings.nets.clone(),
+                        };
                         node = Some(Node {
-                            function,
+                            model,
                             signals,
-                            signal_of,
                             driver,
-                        });
+                        })
                     }
                     Err(reason) => {
                         found.insert(net, (Some(driver), reason));
@@ -208,44 +260,65 @@ pub fn propagate_activity(library: &Library, netlist: &Netlist) -> Propagation {
         nodes.push(node);
     }
 
-    let mut estimated = netlist.clone();
-    // Components arrive with every net they read before them.
-    for component in components(&nodes) {
-        let cyclic = component.len() > 1
-            || nodes[component[0]]
-                .as_ref()
-                .is_some_and(|node| node.signals.contains(&component[0]));
-        for net in component {
-            let Some(node) = &nodes[net] else {
-                continue;
-            };
-            let reason = if cyclic {
-                PropagationReason::CombinationalCycle
-            } else {
-                let Ok((function, _)) = &functions[node.function] else {
-                    continue;
-                };
-                let inputs: Vec<_> = node
-                    .signals
-                    .iter()
-                    .map(|&input| {
-                        estimated.nets[input]
-                            .activity
-                            .unwrap_or(netlist.default_activity)
-                    })
-                    .collect();
-                match evaluate(function, &node.signal_of, &inputs) {
-                    Some(activity) => {
-                        estimated.nets[net].activity = Some(activity);
-                        continue;
-                    }
-                    None => PropagationReason::InvalidActivity,
-                }
-            };
-            found.insert(net, (Some(node.driver.clone()), reason));
+    // Cut storage edges first. A real combinational loop can live inside a
+    // larger register-feedback component and must retain its own diagnostic.
+    let comb = components(nodes.len(), |net| match &nodes[net] {
+        Some(Node {
+            model: Model::Gate(_),
+            signals,
+            ..
+        }) => signals,
+        _ => &[],
+    });
+    for component in comb.iter().filter(|c| c.cyclic) {
+        for &net in &component.nets {
+            let driver = nodes[net].take().expect("cycle member has a driver").driver;
+            found.insert(net, (Some(driver), Reason::CombinationalCycle));
         }
     }
 
+    let mut values: Vec<_> = netlist
+        .nets
+        .iter()
+        .map(|net| net.activity.map(Signal::data))
+        .collect();
+    let order = if let Some(clocks) = clocks {
+        for clock in clocks {
+            if let Some(signal) = index.get(clock).and_then(|&i| values[i].as_mut()) {
+                signal.clock_toggles = Some(signal.activity.toggles_per_s());
+            }
+        }
+        components(nodes.len(), |net| {
+            nodes[net].as_ref().map_or(&[], |n| n.signals.as_slice())
+        })
+    } else {
+        comb
+    };
+    for component in order {
+        if nodes[component.nets[0]].is_none() {
+            continue;
+        }
+        let result = component.solve(&nodes, &mut values, netlist.default_activity);
+        for (net, value) in component.nets.into_iter().zip(result) {
+            values[net] = value.as_ref().ok().copied();
+            let reason = match value {
+                Ok(signal) => signal.unclocked.then_some(Reason::UnknownClock),
+                Err(reason) => Some(reason),
+            };
+            if let Some(reason) = reason {
+                let driver = &nodes[net]
+                    .as_ref()
+                    .expect("estimated net has a driver")
+                    .driver;
+                found.insert(net, (Some(driver.clone()), reason));
+            }
+        }
+    }
+
+    let mut estimated = netlist.clone();
+    for (net, value) in estimated.nets.iter_mut().zip(values) {
+        net.activity = value.map(|signal| signal.activity);
+    }
     let mut items: Vec<_> = found
         .into_iter()
         .map(|(net, (driver, reason))| PropagationDiagnostic {
@@ -263,132 +336,293 @@ pub fn propagate_activity(library: &Library, netlist: &Netlist) -> Propagation {
     }
 }
 
-/// The function of `pin` of `cell`, parsed.
-fn parse_function(cell: Option<&Cell>, pin: &str) -> Function {
-    let pin = cell
-        .and_then(|cell| cell.pin(pin))
-        .ok_or(PropagationReason::MissingFunction)?;
-    if pin.three_state {
-        return Err(PropagationReason::ThreeState);
+impl Model {
+    fn bind<'a>(
+        pins: &Pins<'a>,
+        pin: &str,
+        sequential: bool,
+        parsed: &mut HashMap<&'a str, Parsed>,
+    ) -> Result<Self, Reason> {
+        let pin = pins.cell.pin(pin).ok_or(Reason::MissingFunction)?;
+        if sequential && pin.state_function {
+            return Err(Reason::UnsupportedSequential);
+        }
+        if pin.three_state {
+            return Err(Reason::ThreeState);
+        }
+        if pins.cell.sequential {
+            return Ok(Self::Storage(Box::new(Register::bind(pins, pin, parsed)?)));
+        }
+        let source = pin.function.as_deref().ok_or(Reason::MissingFunction)?;
+        Ok(Self::Gate(Expression::bind(source, pins, None, parsed)?))
     }
-    let source = pin
-        .function
-        .as_deref()
-        .ok_or(PropagationReason::MissingFunction)?;
+
+    fn evaluate(&self, values: &[Option<Signal>], default: Activity) -> Result<Signal, Reason> {
+        match self {
+            Self::Gate(expr) => expr.evaluate(values, default),
+            Self::Storage(register) => register.evaluate(values, default),
+        }
+    }
+}
+
+struct Component {
+    nets: Vec<usize>,
+    cyclic: bool,
+}
+
+impl Component {
+    fn solve(
+        &self,
+        nodes: &[Option<Node>],
+        values: &mut [Option<Signal>],
+        default: Activity,
+    ) -> Vec<Result<Signal, Reason>> {
+        for _ in 0..sequential::MAX_ITERATIONS {
+            let next: Vec<_> = self
+                .nets
+                .iter()
+                .map(|&net| {
+                    nodes[net]
+                        .as_ref()
+                        .expect("estimated net has a driver")
+                        .model
+                        .evaluate(values, default)
+                })
+                .collect();
+            if !self.cyclic
+                || self
+                    .nets
+                    .iter()
+                    .zip(&next)
+                    .all(|(&net, new)| sequential::settled(values[net], new.as_ref().ok().copied()))
+            {
+                return next;
+            }
+            for (&net, result) in self.nets.iter().zip(next) {
+                values[net] = result.ok();
+            }
+        }
+        vec![Err(Reason::SequentialFeedback); self.nets.len()]
+    }
+}
+
+fn condition(source: &str, names: &mut Vec<String>) -> Result<Condition, Reason> {
     if source.len() > MAX_FUNCTION_BYTES {
-        return Err(PropagationReason::FunctionTooLong {
+        return Err(Reason::FunctionTooLong {
             bytes: source.len(),
         });
     }
+    Condition::parse(source, names).map_err(|position| Reason::UnsupportedFunction { position })
+}
+
+fn parse(source: &str) -> Parsed {
     let mut names = Vec::new();
-    let function = Condition::parse(source, &mut names)
-        .map_err(|position| PropagationReason::UnsupportedFunction { position })?;
-    Ok((function, names))
+    let expr = condition(source, &mut names)?;
+    Ok(Rc::new((expr, names)))
 }
 
-/// The distinct nets `function` reads on `instance`, and the net of each of
-/// its names.
-fn resolve(
-    function: &Function,
-    cell: Option<&Cell>,
-    instance: &Instance,
-    index: &HashMap<&str, usize>,
-) -> Result<(Vec<usize>, Vec<usize>), PropagationReason> {
-    let (_, names) = function.as_ref().map_err(Clone::clone)?;
-    let nets = names
-        .iter()
-        .map(|name| {
-            cell.and_then(|cell| cell.pin(name))
-                .and_then(|_| instance.connection(name))
-                .and_then(|connection| index.get(connection.net.as_str()).copied())
-                .ok_or_else(|| PropagationReason::UnresolvedInput { pin: name.clone() })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut signals = nets.clone();
-    signals.sort_unstable();
-    signals.dedup();
-    if signals.len() > MAX_FUNCTION_PINS {
-        return Err(PropagationReason::FanIn {
-            nets: signals.len(),
-        });
-    }
-    let signal_of = nets
-        .iter()
-        .map(|net| signals.partition_point(|signal| signal < net))
-        .collect();
-    Ok((signals, signal_of))
+struct Pins<'a> {
+    cell: &'a Cell,
+    instance: &'a Instance,
+    index: &'a HashMap<&'a str, usize>,
 }
 
-/// The activity of `function` over independent signals of activity `inputs`;
-/// `None` when an input is invalid or the density is not finite.
-fn evaluate(function: &Condition, signal_of: &[usize], inputs: &[Activity]) -> Option<Activity> {
-    if !inputs.iter().all(Activity::is_valid) {
-        return None;
-    }
-    let mut high = vec![false; signal_of.len()];
-    let table: Vec<bool> = (0..1usize << inputs.len())
-        .map(|state| {
-            for (value, &signal) in high.iter_mut().zip(signal_of) {
-                *value = state & (1 << signal) != 0;
-            }
-            function.evaluate(&high)
-        })
-        .collect();
-    // Probability of `state` over every signal but `skipped`.
-    let weight = |state: usize, skipped: Option<usize>| {
-        inputs
-            .iter()
-            .enumerate()
-            .filter(|&(signal, _)| Some(signal) != skipped)
-            .map(|(signal, input)| {
-                if state & (1 << signal) == 0 {
-                    1.0 - input.static_probability()
-                } else {
-                    input.static_probability()
-                }
+impl Pins<'_> {
+    fn net(&self, name: &str) -> Result<usize, Reason> {
+        self.cell
+            .pin(name)
+            .and_then(|_| self.instance.connection(name))
+            .and_then(|connection| self.index.get(connection.net.as_str()).copied())
+            .ok_or_else(|| Reason::UnresolvedInput {
+                pin: name.to_owned(),
             })
-            .product::<f64>()
-    };
-    let probability: f64 = (0..table.len())
-        .filter(|&state| table[state])
-        .map(|state| weight(state, None))
-        .sum();
+    }
+}
+
+enum Input {
+    Net(usize),
+    State(usize),
+}
+
+struct Bindings {
+    nets: Vec<usize>,
+    inputs: Vec<Input>,
+}
+
+impl Bindings {
+    fn new(names: &[String], pins: &Pins, variables: Option<&[String; 2]>) -> Result<Self, Reason> {
+        let mut nets = Vec::new();
+        let mut inputs = Vec::new();
+        for name in names {
+            if let Some(bit) = variables.and_then(|v| v.iter().position(|s| s == name)) {
+                inputs.push(Input::State(bit));
+            } else {
+                let net = pins.net(name)?;
+                nets.push(net);
+                inputs.push(Input::Net(net));
+            }
+        }
+        nets.sort_unstable();
+        nets.dedup();
+        if nets.len() > MAX_FUNCTION_PINS {
+            return Err(Reason::FanIn { nets: nets.len() });
+        }
+        for input in &mut inputs {
+            if let Input::Net(net) = input {
+                *net = nets.partition_point(|s| s < net);
+            }
+        }
+        Ok(Self { nets, inputs })
+    }
+
+    fn assign(&self, high: &mut [bool], word: usize, state: [bool; 2]) {
+        for (value, input) in high.iter_mut().zip(&self.inputs) {
+            *value = match *input {
+                Input::State(bit) => state[bit],
+                Input::Net(bit) => word & (1 << bit) != 0,
+            };
+        }
+    }
+
+    fn signals(&self, values: &[Option<Signal>], default: Activity) -> Vec<Signal> {
+        self.nets
+            .iter()
+            .map(|&net| {
+                values[net].unwrap_or(Signal {
+                    activity: default,
+                    clock_toggles: None,
+                    uses_default: true,
+                    unclocked: false,
+                })
+            })
+            .collect()
+    }
+}
+
+struct Expression {
+    syntax: Rc<(Condition, Vec<String>)>,
+    bindings: Bindings,
+}
+
+impl Expression {
+    fn bind<'a>(
+        source: &'a str,
+        pins: &Pins,
+        variables: Option<&[String; 2]>,
+        parsed: &mut HashMap<&'a str, Parsed>,
+    ) -> Result<Self, Reason> {
+        let syntax = parsed
+            .entry(source)
+            .or_insert_with(|| parse(source))
+            .clone()?;
+        let bindings = Bindings::new(&syntax.1, pins, variables)?;
+        Ok(Self { syntax, bindings })
+    }
+
+    fn table(&self, q: bool) -> Vec<bool> {
+        let mut high = vec![false; self.bindings.inputs.len()];
+        (0..1usize << self.bindings.nets.len())
+            .map(|word| {
+                self.bindings.assign(&mut high, word, [q, !q]);
+                self.syntax.0.evaluate(&high)
+            })
+            .collect()
+    }
+
+    fn evaluate(&self, values: &[Option<Signal>], default: Activity) -> Result<Signal, Reason> {
+        evaluate(&self.table(false), &self.bindings.signals(values, default))
+    }
+}
+
+/// Probability of an assignment over every signal but `skipped`.
+fn weight(state: usize, inputs: &[Signal], skipped: Option<usize>) -> f64 {
+    inputs
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| Some(i) != skipped)
+        .map(|(i, input)| {
+            let p = input.activity.static_probability();
+            if state & (1 << i) == 0 {
+                1.0 - p
+            } else {
+                p
+            }
+        })
+        .product()
+}
+
+fn probability(table: &[bool], inputs: &[Signal], level: bool) -> f64 {
+    table
+        .iter()
+        .enumerate()
+        .filter(|&(_, &bit)| bit == level)
+        .map(|(word, _)| weight(word, inputs, None))
+        .sum::<f64>()
+        .min(1.0)
+}
+
+fn evaluate(table: &[bool], inputs: &[Signal]) -> Result<Signal, Reason> {
+    if !inputs.iter().all(|s| s.activity.is_valid()) {
+        return Err(Reason::InvalidActivity);
+    }
+    let probability = probability(table, inputs, true);
+    let mut clock_toggles = None;
+    let mut clock_selected = false;
+    let mut uses_default = false;
     let mut toggles_per_s = 0.0;
     for (signal, input) in inputs.iter().enumerate() {
         let bit = 1 << signal;
-        let sensitized: f64 = (0..table.len())
+        let mut changing = (0..table.len())
             .filter(|&state| state & bit == 0 && table[state] != table[state | bit])
-            .map(|state| weight(state, Some(signal)))
-            .sum();
-        toggles_per_s += sensitized.min(1.0) * input.toggles_per_s();
+            .peekable();
+        if changing.peek().is_none() {
+            continue;
+        }
+        let sensitized = changing
+            .map(|state| weight(state, inputs, Some(signal)))
+            .sum::<f64>()
+            .min(1.0);
+        uses_default |= input.uses_default && sensitized > 0.0;
+        clock_selected |= input.clock_toggles.is_some() && sensitized > 0.0;
+        if let Some(rate) = input.clock_toggles {
+            *clock_toggles.get_or_insert(0.0) += sensitized * rate;
+        }
+        toggles_per_s += sensitized * input.activity.toggles_per_s();
+    }
+    // With no clock input selected, only a provably static output (a closed
+    // gate) is a stopped clock. Anything else comes from an unresolved source.
+    if !clock_selected && (uses_default || toggles_per_s > 0.0) {
+        clock_toggles = None;
     }
     let activity = Activity::Aggregate {
         toggles_per_s,
-        // Round-off can carry the sum of the state probabilities past one.
-        static_probability: probability.min(1.0),
+        static_probability: probability,
     };
-    activity.is_valid().then_some(activity)
+    activity
+        .is_valid()
+        .then_some(Signal {
+            activity,
+            clock_toggles,
+            uses_default,
+            unclocked: false,
+        })
+        .ok_or(Reason::InvalidActivity)
 }
 
 /// The strongly connected components of the graph from each node to the nets
 /// it reads, each after every component it reads (R. Tarjan, "Depth-first
 /// search and linear graph algorithms", SIAM J. Comput. 1(2), 1972). The
 /// traversal keeps its own stack, so a long chain cannot overflow.
-fn components(nodes: &[Option<Node>]) -> Vec<Vec<usize>> {
+fn components<'a>(count: usize, reads: impl Fn(usize) -> &'a [usize]) -> Vec<Component> {
     const UNSEEN: usize = usize::MAX;
     const DONE: usize = usize::MAX - 1;
-    let reads = |net: usize| {
-        nodes[net]
-            .as_ref()
-            .map_or(&[][..], |node| node.signals.as_slice())
-    };
-    let mut order = vec![UNSEEN; nodes.len()];
-    let mut low = vec![0; nodes.len()];
+    let mut order = vec![UNSEEN; count];
+    let mut low = vec![0; count];
     let mut stack = Vec::new();
     let mut path: Vec<(usize, usize)> = Vec::new();
     let mut components = Vec::new();
     let mut seen = 0;
-    for root in 0..nodes.len() {
+    for root in 0..count {
         if order[root] != UNSEEN {
             continue;
         }
@@ -419,7 +653,11 @@ fn components(nodes: &[Option<Node>]) -> Vec<Vec<usize>> {
                 for &member in &component {
                     order[member] = DONE;
                 }
-                components.push(component);
+                let cyclic = component.len() > 1 || reads(net).contains(&net);
+                components.push(Component {
+                    nets: component,
+                    cyclic,
+                });
             }
         }
     }

@@ -403,6 +403,21 @@ impl Parser {
         let brace_line = self.tokens.get(self.pos - 1).map_or(line, |v| v.line);
         let body = if expected_form(parent, name) == Some(Form::Group) {
             self.statements(Some((name, brace_line)))?
+        } else if parent == Some("cell") && matches!(name, "ff" | "latch") {
+            // Preserve the original delimiter checks, including inside opaque
+            // vendor attributes. An unreadable optional model must not reject
+            // power data the reader previously accepted.
+            let start = self.pos;
+            self.skip_body(brace_line)?;
+            let end = self.pos;
+            self.pos = start;
+            let body = self
+                .statements(Some((name, brace_line)))
+                .ok()
+                .filter(|_| self.pos == end)
+                .unwrap_or_default();
+            self.pos = end;
+            body
         } else {
             self.skip_body(brace_line)?;
             Vec::new()

@@ -4,9 +4,8 @@
 //! lifts `cell_leakage_power`, `leakage_power()`, `internal_power()` and pin
 //! `capacitance` into typed, SI-normalized structs. It keeps the pin
 //! `direction` for [`crate::verilog`]. For activity propagation
-//! it also keeps the pin `function` text, whether a pin declares
-//! `three_state` and whether a cell holds a sequential group. Every other group is
-//! skipped by balanced-brace matching and never interpreted, so timing, noise
+//! it also keeps output functions and single-bit flip-flop and latch models.
+//! Other groups are skipped by balanced-brace matching, so timing, noise
 //! and power-intent data cannot disturb the power data. Each table keeps the
 //! axis identity declared by its template, so a later lookup can resolve the
 //! axis order without reading the library again.
@@ -348,6 +347,43 @@ pub struct Pin {
     /// Whether the pin declares `three_state`, so that `function` alone does
     /// not describe the value of its net.
     pub three_state: bool,
+    /// Whether this output uses the state-table attribute `state_function`.
+    pub state_function: bool,
+}
+
+/// The sampling event and data function of one bit of storage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Storage {
+    /// An edge-triggered Liberty `ff` group.
+    FlipFlop {
+        /// Boolean expression whose rising edge captures the data.
+        clocked_on: String,
+        /// Value captured on that edge.
+        next_state: String,
+    },
+    /// A level-sensitive Liberty `latch` group.
+    Latch {
+        /// Boolean expression selecting the transparent phase.
+        enable: String,
+        /// Value passed during that phase.
+        data_in: String,
+    },
+}
+
+/// A single Liberty `ff` or `latch` (Liberty Reference Manual, ch. 2,
+/// groups of those names). Expressions retain the library's spelling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sequential {
+    /// First and second state variable, in declaration order.
+    pub variables: [String; 2],
+    /// Clock or enable and data.
+    pub storage: Storage,
+    /// Asynchronous clear expression, active when true.
+    pub clear: Option<String>,
+    /// Asynchronous preset expression, active when true.
+    pub preset: Option<String>,
+    /// Values of both state variables during simultaneous clear and preset.
+    pub clear_preset: [Option<String>; 2],
 }
 
 /// A cell of the library.
@@ -367,6 +403,8 @@ pub struct Cell {
     /// Whether the cell holds an `ff`, `latch`, `ff_bank`, `latch_bank` or
     /// `statetable` group, so its outputs depend on stored state.
     pub sequential: bool,
+    /// Model of an unambiguous single-bit sequential group.
+    pub sequential_model: Option<Sequential>,
 }
 
 impl Cell {
@@ -815,6 +853,7 @@ fn read_cell(group: &Group, name: &str, reader: &mut Reader) -> Result<Cell, Err
         pins: Vec::new(),
         internal_power: Vec::new(),
         sequential: false,
+        sequential_model: None,
     };
     let mut pin_names = HashSet::new();
     for statement in &group.body {
@@ -840,18 +879,71 @@ fn read_cell(group: &Group, name: &str, reader: &mut Reader) -> Result<Cell, Err
                     let name = unique_group_name(sub, &mut pin_names)?;
                     read_pin(sub, name, &mut cell, reader)?;
                 }
-                name => {
-                    cell.sequential |= matches!(
-                        name,
-                        "ff" | "latch" | "ff_bank" | "latch_bank" | "statetable"
-                    );
-                    reader.skip(name);
+                "ff" | "latch" | "ff_bank" | "latch_bank" | "statetable" => {
+                    cell.sequential_model = if cell.sequential {
+                        None
+                    } else {
+                        read_storage(sub)
+                    };
+                    cell.sequential = true;
+                    if cell.sequential_model.is_none() {
+                        reader.skip(&sub.name);
+                    }
                 }
+                name => reader.skip(name),
             },
             Statement::Attribute(_) => {}
         }
     }
     Ok(cell)
+}
+
+// Keep an unusable or ambiguous model out of propagation without rejecting
+// the rest of the cell's power data.
+fn read_storage(group: &Group) -> Option<Sequential> {
+    let [first, comma, second] = group.args.as_slice() else {
+        return None;
+    };
+    if comma.token != Token::Comma {
+        return None;
+    }
+    let first = string_value(first, "a state name").ok()?;
+    let second = string_value(second, "a state name").ok()?;
+    if first.is_empty() || second.is_empty() || first == second {
+        return None;
+    }
+    let attr = |name: &str| {
+        let mut matches = group.body.iter().filter_map(|s| match s {
+            Statement::Attribute(a) if a.name == name => Some(a),
+            _ => None,
+        });
+        let first = matches.next()?;
+        Some(
+            string_attribute(first, "a sequential attribute")
+                .ok()
+                .filter(|_| matches.next().is_none())
+                .unwrap_or_default()
+                .to_owned(),
+        )
+    };
+    let storage = match group.name.as_str() {
+        "ff" if attr("clocked_on_also").is_none() => Storage::FlipFlop {
+            clocked_on: attr("clocked_on")?,
+            next_state: attr("next_state")?,
+        },
+        "latch" if attr("enable_also").is_none() => Storage::Latch {
+            enable: attr("enable")?,
+            data_in: attr("data_in")?,
+        },
+        _ => return None,
+    };
+    Some(Sequential {
+        variables: [first.to_owned(), second.to_owned()],
+        storage,
+        clear: attr("clear"),
+        preset: attr("preset"),
+        clear_preset: [attr("clear_preset_var1"), attr("clear_preset_var2")],
+    })
 }
 
 fn read_pin(group: &Group, name: &str, cell: &mut Cell, reader: &mut Reader) -> Result<(), Error> {
@@ -861,6 +953,7 @@ fn read_pin(group: &Group, name: &str, cell: &mut Cell, reader: &mut Reader) -> 
         capacitance_f: None,
         function: None,
         three_state: false,
+        state_function: false,
     };
     let mut directions = 0;
     for statement in &group.body {
@@ -889,6 +982,9 @@ fn read_pin(group: &Group, name: &str, cell: &mut Cell, reader: &mut Reader) -> 
                     .ok()
                     .filter(|_| pin.function.is_none());
                 pin.function = Some(text.unwrap_or_default().to_owned());
+            }
+            Statement::Attribute(attribute) if attribute.name == "state_function" => {
+                pin.state_function = true;
             }
             Statement::Attribute(attribute) if attribute.name == "three_state" => {
                 pin.three_state = true;
