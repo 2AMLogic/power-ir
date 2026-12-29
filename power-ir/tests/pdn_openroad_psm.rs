@@ -74,6 +74,8 @@ use std::path::Path;
 use power_ir::pdn::geometry::{Geometry, Location, Strap, Via};
 use power_ir::pdn::{DcSolution, Model, NodeId, SolveOptions};
 
+#[path = "common/lef.rs"]
+mod lef;
 #[path = "common/ngspice.rs"]
 mod ngspice;
 #[path = "common/openroad.rs"]
@@ -389,27 +391,7 @@ impl Ours {
 // The files of the external program.
 
 fn lef(kind: Kind) -> String {
-    let net = kind.net();
-    let use_ = kind.use_();
-    format!(
-        "VERSION 5.8 ;\n\
-         BUSBITCHARS \"[]\" ;\n\
-         DIVIDERCHAR \"/\" ;\n\
-         UNITS\n DATABASE MICRONS {DBU} ;\nEND UNITS\n\
-         LAYER M1\n TYPE ROUTING ;\n DIRECTION HORIZONTAL ;\n PITCH 0.2 ;\n WIDTH 0.1 ;\n RESISTANCE RPERSQ {M1_OHM_SQ} ;\nEND M1\n\
-         LAYER V1\n TYPE CUT ;\n RESISTANCE {VIA_OHM} ;\nEND V1\n\
-         LAYER M2\n TYPE ROUTING ;\n DIRECTION VERTICAL ;\n PITCH 0.2 ;\n WIDTH 0.1 ;\n RESISTANCE RPERSQ {M2_OHM_SQ} ;\nEND M2\n\
-         VIA via12 DEFAULT\n \
-         LAYER M1 ;\n  RECT -0.5 -0.5 0.5 0.5 ;\n \
-         LAYER V1 ;\n  RECT -0.05 -0.05 0.05 0.05 ;\n \
-         LAYER M2 ;\n  RECT -0.5 -0.5 0.5 0.5 ;\n\
-         END via12\n\
-         SITE core\n CLASS CORE ;\n SIZE 1 BY 1 ;\nEND core\n\
-         MACRO load\n CLASS CORE ;\n ORIGIN 0 0 ;\n SIZE 1 BY 1 ;\n SITE core ;\n \
-         PIN {net}\n  DIRECTION INOUT ;\n  USE {use_} ;\n  PORT\n   LAYER M1 ;\n   RECT 0.4 0.4 0.6 0.6 ;\n  END\n END {net}\n\
-         END load\n\
-         END LIBRARY\n"
-    )
+    lef::lef(kind.net(), kind.use_(), DBU, M1_OHM_SQ, VIA_OHM, M2_OHM_SQ)
 }
 
 fn def(case: Case) -> String {
