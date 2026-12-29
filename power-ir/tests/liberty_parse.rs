@@ -3,7 +3,7 @@
 //! Every library below is an original, synthetic fixture. Unit expectations are
 //! hand calculations of the form `value x multiplier x SI prefix`.
 
-use power_ir::liberty::{Error, Library, Quantity, Variable, MAX_SKIPPED_GROUPS};
+use power_ir::liberty::{Error, Library, PgPin, PgType, Quantity, Variable, MAX_SKIPPED_GROUPS};
 
 macro_rules! assert_close {
     ($actual:expr, $expected:expr) => {{
@@ -162,10 +162,7 @@ library (syn) {
 #[test]
 fn unrelated_groups_are_skipped_and_reported() {
     let lib = Library::parse(LEAKAGE_LIB).unwrap();
-    assert_eq!(
-        lib.skipped_groups,
-        ["operating_conditions", "pg_pin", "timing"]
-    );
+    assert_eq!(lib.skipped_groups, ["operating_conditions", "timing"]);
     assert_eq!(lib.skipped_groups_omitted, 0);
     assert_close!(lib.cell("nand2").unwrap().leakage_power_w, 12.5e-9);
     assert_eq!(lib.cell("nand2").unwrap().state_leakage.len(), 2);
@@ -2045,4 +2042,139 @@ fn optional_storage_model_keeps_the_power_readers_delimiter_checks() {
     assert!(cell.sequential);
     assert!(cell.sequential_model.is_none());
     assert!(Library::parse(&source("next_state : D);")).is_err());
+}
+
+const PG_LIB: &str = r#"library (syn_pg) {
+  cell (retention) {
+    pg_pin (VDD) { pg_type : primary_power ; voltage_name : VDD ; std_cell_main_rail : true ; }
+    pg_pin (VSS) { pg_type : "primary_ground" ; voltage_name : "GND" ; }
+    pg_pin (VDDB) { pg_type : backup_power ; std_cell_main_rail : false ; }
+    pg_pin (VPW) {
+      pg_type : pwell ;
+      physical_connection : device_layer ;
+    }
+    pg_pin (VNW) { pg_type : nwell ; }
+    pin (A) { direction : input ; }
+  }
+  cell (plain) { pin (A) { direction : input ; } }
+}
+"#;
+
+#[test]
+fn reads_power_and_ground_pins() {
+    let lib = Library::parse(PG_LIB).unwrap();
+    let cell = lib.cell("retention").unwrap();
+    let expected = [
+        ("VDD", PgType::PrimaryPower, Some("VDD"), Some(true)),
+        ("VSS", PgType::PrimaryGround, Some("GND"), None),
+        ("VDDB", PgType::BackupPower, None, Some(false)),
+        ("VPW", PgType::Pwell, None, None),
+        ("VNW", PgType::Nwell, None, None),
+    ]
+    .map(|(name, pg_type, voltage_name, std_cell_main_rail)| PgPin {
+        name: name.to_owned(),
+        pg_type,
+        voltage_name: voltage_name.map(str::to_owned),
+        std_cell_main_rail,
+    });
+    assert_eq!(cell.pg_pins, expected);
+    assert_eq!(cell.pg_pin("VSS"), Some(&expected[1]));
+    assert!(cell.pg_pin("A").is_none());
+    assert!(cell.pin("VDD").is_none());
+    assert_eq!(cell.pin("A").unwrap().name, "A");
+    assert_eq!(cell.pins.len(), 1);
+    assert!(lib.skipped_groups.is_empty());
+    assert!(lib.cell("plain").unwrap().pg_pins.is_empty());
+}
+
+#[test]
+fn every_pg_type_keyword_is_recognized() {
+    for (name, pg_type) in [
+        ("primary_power", PgType::PrimaryPower),
+        ("primary_ground", PgType::PrimaryGround),
+        ("backup_power", PgType::BackupPower),
+        ("backup_ground", PgType::BackupGround),
+        ("internal_power", PgType::InternalPower),
+        ("internal_ground", PgType::InternalGround),
+        ("pwell", PgType::Pwell),
+        ("nwell", PgType::Nwell),
+        ("deepnwell", PgType::DeepNwell),
+        ("deeppwell", PgType::DeepPwell),
+    ] {
+        assert_eq!(PgType::from_name(name), Some(pg_type));
+    }
+    assert_eq!(PgType::from_name("power"), None);
+}
+
+#[test]
+fn rejects_colliding_and_malformed_pg_pins() {
+    // The body of a cell, starting at line 3.
+    let parse = |body: &str| {
+        let src = format!("library (l) {{\ncell (c) {{\n{body}\n}}\n}}\n");
+        Library::parse(&src).map(|_| ())
+    };
+    let pg = "pg_pin (V) { pg_type : primary_power ; }";
+    let signal = "pin (V) { direction : input ; }";
+    for (first, second, group) in [
+        (pg, pg, "pg_pin"),
+        (signal, pg, "pg_pin"),
+        (pg, signal, "pin"),
+    ] {
+        assert_eq!(
+            parse(&format!("{first}\n{second}")),
+            Err(Error::DuplicateGroupName {
+                line: 4,
+                group: group.into(),
+                name: "V".into(),
+            })
+        );
+    }
+    let missing = Err(Error::MissingAttribute {
+        line: 3,
+        attribute: "pg_type",
+    });
+    assert_eq!(parse("pg_pin (V) { voltage_name : V ; }"), missing);
+    for body in [
+        "pg_pin () { pg_type : primary_power ; }",
+        "pg_pin (\"\") { pg_type : primary_power ; }",
+        "pg_pin (V, W) { pg_type : primary_power ; }",
+        "pg_pin (V) ;",
+        "pg_pin : V ;",
+    ] {
+        let error = parse(body).expect_err(body);
+        assert_eq!(error.line(), 3, "{body}: {error}");
+    }
+    // The defective attribute is at line 4.
+    for attribute in [
+        "pg_type : supply ;",
+        "pg_type : ;",
+        "pg_type : primary_power primary_ground ;",
+        "pg_type (primary_power) ;",
+        "voltage_name : ;",
+        "voltage_name : \"\" ;",
+        "voltage_name : V W ;",
+        "voltage_name (V) ;",
+        "std_cell_main_rail : yes ;",
+        "std_cell_main_rail : ;",
+        "std_cell_main_rail (true) ;",
+    ] {
+        let pg_type = if attribute.starts_with("pg_type") {
+            ""
+        } else {
+            "pg_type : primary_power ;"
+        };
+        let body = format!("pg_pin (V) {{ {pg_type}\n{attribute} }}");
+        let error = parse(&body).expect_err(&body);
+        assert!(
+            matches!(error, Error::UnexpectedToken { line: 4, .. }),
+            "{body}: {error}"
+        );
+    }
+    assert_eq!(
+        parse("pg_pin (V) { pg_type : pwell ;\npg_type : nwell ; }"),
+        Err(Error::DuplicateAttribute {
+            line: 4,
+            attribute: "pg_type".into(),
+        })
+    );
 }

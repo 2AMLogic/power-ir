@@ -11,7 +11,9 @@ bounded power reports, PDN current-tap export, switching-current load waveforms
 derived from a power report for the transient solver, and JSON IR-drop reports.
 A mapped, flattened structural Verilog module can be read into the power model
 (`power_ir::verilog`), with the parser of the sibling
-[chronos](https://github.com/2AMLogic/chronos) pinned by revision.
+[chronos](https://github.com/2AMLogic/chronos) pinned by revision. In a powered
+netlist, each instance's `pg_pin` connections are reported with their rail net,
+apart from the signal model; power is not yet allocated per rail.
 It also builds PDN models from strap and via geometry and solves transient rail droop with
 decoupling capacitance and package RL.
 The workspace tests include a clean-room licence and provenance gate, plus

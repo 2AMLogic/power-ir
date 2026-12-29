@@ -1,9 +1,10 @@
 //! Liberty (`.lib`) reader for the power-related subset of a cell library.
 //!
-//! The reader walks the `library`, `cell` and `pin` groups of one library and
-//! lifts `cell_leakage_power`, `leakage_power()`, `internal_power()` and pin
+//! The reader walks the `library`, `cell`, `pin` and `pg_pin` groups of one
+//! library and lifts `cell_leakage_power`, `leakage_power()`, `internal_power()` and pin
 //! `capacitance` into typed, SI-normalized structs. It keeps the pin
-//! `direction` for [`crate::verilog`]. For activity propagation
+//! `direction`, and the power and ground pins of each cell, for
+//! [`crate::verilog`]. For activity propagation
 //! it also keeps output functions and single-bit flip-flop and latch models.
 //! Other groups are skipped by balanced-brace matching, so timing, noise
 //! and power-intent data cannot disturb the power data. Each table keeps the
@@ -31,6 +32,9 @@
 //!   `lu_table_template` group (pp. 1-50 to 1-55); ch. 3, `internal_power`
 //!   group (pp. 3-70 to 3-77) and the `fall_power`, `power` and `rise_power`
 //!   groups (pp. 3-78 to 3-81).
+//! - Power and ground pins: Reference Manual, ch. 2, the `pg_pin` group of a
+//!   `cell`, with its `pg_type`, `voltage_name` and `std_cell_main_rail`
+//!   attributes.
 //!
 //! # Units
 //!
@@ -129,7 +133,14 @@
 //! published, and directly inside a `cell` group, where common libraries place
 //! them. A negative or missing `cell_leakage_power` falls back to
 //! `default_cell_leakage_power` (Reference Manual, ch. 2, p. 2-6).
-//! Cell names must be unique within the library, pin names within their cell,
+//!
+//! A `pg_pin` group must name one pin and declare a `pg_type` of
+//! [`PgType`]. `voltage_name`, when declared, is one nonempty name and
+//! `std_cell_main_rail` is `true` or `false`. Its other attributes and groups
+//! are not interpreted.
+//!
+//! Cell names must be unique within the library, the names of `pin` and
+//! `pg_pin` groups together within their cell,
 //! and each referenced template name must identify exactly one definition
 //! across both supported template group types.
 
@@ -386,6 +397,63 @@ pub struct Sequential {
     pub clear_preset: [Option<String>; 2],
 }
 
+/// The `pg_type` of a `pg_pin`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PgType {
+    /// `primary_power`.
+    PrimaryPower,
+    /// `primary_ground`.
+    PrimaryGround,
+    /// `backup_power`.
+    BackupPower,
+    /// `backup_ground`.
+    BackupGround,
+    /// `internal_power`.
+    InternalPower,
+    /// `internal_ground`.
+    InternalGround,
+    /// `pwell`.
+    Pwell,
+    /// `nwell`.
+    Nwell,
+    /// `deepnwell`.
+    DeepNwell,
+    /// `deeppwell`.
+    DeepPwell,
+}
+
+impl PgType {
+    /// The type a Liberty keyword names, or `None` for any other text.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "primary_power" => Some(Self::PrimaryPower),
+            "primary_ground" => Some(Self::PrimaryGround),
+            "backup_power" => Some(Self::BackupPower),
+            "backup_ground" => Some(Self::BackupGround),
+            "internal_power" => Some(Self::InternalPower),
+            "internal_ground" => Some(Self::InternalGround),
+            "pwell" => Some(Self::Pwell),
+            "nwell" => Some(Self::Nwell),
+            "deepnwell" => Some(Self::DeepNwell),
+            "deeppwell" => Some(Self::DeepPwell),
+            _ => None,
+        }
+    }
+}
+
+/// A power, ground or well pin of a cell, from a `pg_pin` group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PgPin {
+    /// Pin name.
+    pub name: String,
+    /// `pg_type`.
+    pub pg_type: PgType,
+    /// `voltage_name`; `None` when absent.
+    pub voltage_name: Option<String>,
+    /// `std_cell_main_rail`; `None` when absent.
+    pub std_cell_main_rail: Option<bool>,
+}
+
 /// A cell of the library.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Cell {
@@ -398,6 +466,8 @@ pub struct Cell {
     pub state_leakage: Vec<StateLeakage>,
     /// `pin` groups in document order.
     pub pins: Vec<Pin>,
+    /// `pg_pin` groups in document order.
+    pub pg_pins: Vec<PgPin>,
     /// `internal_power` groups in document order, pin-level and cell-level.
     pub internal_power: Vec<InternalPower>,
     /// Whether the cell holds an `ff`, `latch`, `ff_bank`, `latch_bank` or
@@ -411,6 +481,11 @@ impl Cell {
     /// The pin with the given name.
     pub fn pin(&self, name: &str) -> Option<&Pin> {
         self.pins.iter().find(|pin| pin.name == name)
+    }
+
+    /// The power or ground pin with the given name.
+    pub fn pg_pin(&self, name: &str) -> Option<&PgPin> {
+        self.pg_pins.iter().find(|pin| pin.name == name)
     }
 }
 
@@ -559,8 +634,8 @@ pub enum Error {
         /// Name of the repeated attribute.
         attribute: String,
     },
-    /// More than one cell, pin or referenced template has the same name
-    /// within its parent.
+    /// More than one cell, `pin` or `pg_pin`, or referenced template has the
+    /// same name within its parent.
     DuplicateGroupName {
         /// Line of the repeated group declaration.
         line: usize,
@@ -851,6 +926,7 @@ fn read_cell(group: &Group, name: &str, reader: &mut Reader) -> Result<Cell, Err
         leakage_power_w: reader.default_leakage_w,
         state_leakage: Vec::new(),
         pins: Vec::new(),
+        pg_pins: Vec::new(),
         internal_power: Vec::new(),
         sequential: false,
         sequential_model: None,
@@ -878,6 +954,11 @@ fn read_cell(group: &Group, name: &str, reader: &mut Reader) -> Result<Cell, Err
                 "pin" => {
                     let name = unique_group_name(sub, &mut pin_names)?;
                     read_pin(sub, name, &mut cell, reader)?;
+                }
+                "pg_pin" => {
+                    // One namespace with `pin`: a connection names either.
+                    let name = unique_group_name(sub, &mut pin_names)?;
+                    cell.pg_pins.push(read_pg_pin(sub, name, reader)?);
                 }
                 "ff" | "latch" | "ff_bank" | "latch_bank" | "statetable" => {
                     cell.sequential_model = if cell.sequential {
@@ -1001,6 +1082,56 @@ fn read_pin(group: &Group, name: &str, cell: &mut Cell, reader: &mut Reader) -> 
     }
     cell.pins.push(pin);
     Ok(())
+}
+
+fn read_pg_pin(group: &Group, name: &str, reader: &mut Reader) -> Result<PgPin, Error> {
+    let invalid = |line, expected| Error::UnexpectedToken { line, expected };
+    if name.is_empty() {
+        return Err(invalid(group.line, "a pin name"));
+    }
+    let mut pg_type = None;
+    let mut voltage_name = None;
+    let mut std_cell_main_rail = None;
+    for statement in &group.body {
+        match statement {
+            Statement::Attribute(attribute) => match attribute.name.as_str() {
+                "pg_type" => {
+                    let expected = "a supported pg_type";
+                    let text = string_attribute(attribute, expected)?;
+                    pg_type = Some(
+                        PgType::from_name(text).ok_or_else(|| invalid(attribute.line, expected))?,
+                    );
+                }
+                "voltage_name" => {
+                    let expected = "a voltage name";
+                    let text = string_attribute(attribute, expected)?;
+                    if text.is_empty() {
+                        return Err(invalid(attribute.line, expected));
+                    }
+                    voltage_name = Some(text.to_owned());
+                }
+                "std_cell_main_rail" => {
+                    let expected = "`true` or `false`";
+                    std_cell_main_rail = Some(match string_attribute(attribute, expected)? {
+                        "true" => true,
+                        "false" => false,
+                        _ => return Err(invalid(attribute.line, expected)),
+                    });
+                }
+                _ => {}
+            },
+            Statement::Group(sub) => reader.skip(&sub.name),
+        }
+    }
+    Ok(PgPin {
+        name: name.to_owned(),
+        pg_type: pg_type.ok_or(Error::MissingAttribute {
+            line: group.line,
+            attribute: "pg_type",
+        })?,
+        voltage_name,
+        std_cell_main_rail,
+    })
 }
 
 fn read_leakage_power(group: &Group, units: &Units) -> Result<StateLeakage, Error> {
