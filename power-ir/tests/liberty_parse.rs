@@ -529,7 +529,7 @@ fn edge_capacitances_are_independent_and_scaled_to_farads() {
       cell (c) {
         pin (A) { rise_capacitance : 1; fall_capacitance : 3; }
         pin (B) { rise_capacitance : 0; }
-        pin (C) { fall_capacitance : 0; }
+        pin (C) { fall_capacitance : -0.00E-400; }
         pin (D) { capacitance : 2; }
       }
     }"#;
@@ -565,6 +565,7 @@ fn malformed_edge_capacitances_report_the_offending_line() {
             ": garbage;",
             ": 1 2;",
             ": -1;",
+            ": -1e-400;",
             ": NaN;",
             ": inf;",
             ": 1e308;",

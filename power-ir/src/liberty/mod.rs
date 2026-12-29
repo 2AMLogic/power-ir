@@ -1526,8 +1526,13 @@ impl Reader<'_> {
 
     fn edge_capacitance(&self, attribute: &Attribute) -> Result<f64, Error> {
         let scale = self.capacitance_scale(attribute.line)?;
-        let value = single_number(attribute)?;
-        if value < 0.0 {
+        let token = single(attribute, "a number")?;
+        let text = string_value(token, "a number")?;
+        let value = number(text, token.line)?;
+        // Even when a negative literal rounds to -0.0, its significand
+        // distinguishes it from a genuine signed zero.
+        let mut significand = text.bytes().take_while(|&b| !matches!(b, b'e' | b'E'));
+        if value.is_sign_negative() && significand.any(|b| matches!(b, b'1'..=b'9')) {
             return Err(Error::UnexpectedToken {
                 line: attribute.line,
                 expected: "a non-negative pin capacitance",
