@@ -185,6 +185,14 @@
 //! `rise_power` up with the falling transition of the input and `fall_power`
 //! with the rising one.
 //!
+//! The comparison on a routed SKY130 HD block (`docs/sky130-power.md`,
+//! `scripts/sky130-power.sh`) shows three more on a full library. The
+//! external program loads a net with the larger of `rise_capacitance` and
+//! `fall_capacitance` of each pin, where this model takes `capacitance`. It
+//! reads the tables of the clock pins of an ideal clock at zero transition.
+//! And it weighs each output arc by the probability that the output is
+//! sensitised to its related pin, which this model does not.
+//!
 //! # Lookup policy
 //!
 //! - An input-transition axis uses the net slew on the connected receiver
