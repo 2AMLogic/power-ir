@@ -92,6 +92,9 @@
 //! that cannot be estimated keeps the default too, is reported as a
 //! [`PropagationDiagnostic`], and the logic below it is still estimated.
 //!
+//! [`propagate_sequential_activity`] also estimates flip-flops and latches
+//! with explicit clock roots. Its documentation gives the model and limits.
+//!
 //! `tests/power_openroad/propagation.rs` compares the estimates with OpenROAD
 //! `26Q3-1510-g6cb3f2b704` through the power of a five-instance design with
 //! activity on its primary inputs only, and records where the two tools'
@@ -253,8 +256,9 @@ use std::fmt;
 use crate::liberty::{self, Boundary, Cell, Library, LookupError, Quantity};
 
 pub use propagate::{
-    propagate_activity, DriverPin, Propagation, PropagationDiagnostic, PropagationDiagnostics,
-    PropagationReason, MAX_FUNCTION_BYTES, MAX_FUNCTION_PINS,
+    propagate_activity, propagate_sequential_activity, DriverPin, Propagation,
+    PropagationDiagnostic, PropagationDiagnostics, PropagationReason, MAX_FUNCTION_BYTES,
+    MAX_FUNCTION_PINS,
 };
 pub use report::{HierarchyGroup, PowerTotal, RankedPower, Summary, SummaryError};
 pub use taps::{current_taps, TapError, TapMapping};

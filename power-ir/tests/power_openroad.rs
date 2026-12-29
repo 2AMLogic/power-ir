@@ -120,6 +120,8 @@ mod openroad;
 /// The second design: only its primary inputs carry activity.
 #[path = "power_openroad/propagation.rs"]
 mod propagation;
+#[path = "power_openroad/sequential.rs"]
+mod sequential;
 
 /// Seconds per picosecond.
 const PS: f64 = 1e-12;

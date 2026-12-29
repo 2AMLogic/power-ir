@@ -2036,3 +2036,13 @@ fn two_dimensional_templates_reject_repeated_quantities() {
         }
     }
 }
+
+#[test]
+fn optional_storage_model_keeps_the_power_readers_delimiter_checks() {
+    let source = |body| format!("library (t) {{ cell (x) {{ ff (A, B) {{ {body} }} }} }}");
+    let lib = Library::parse(&source("vendor tokens;")).unwrap();
+    let cell = lib.cell("x").unwrap();
+    assert!(cell.sequential);
+    assert!(cell.sequential_model.is_none());
+    assert!(Library::parse(&source("next_state : D);")).is_err());
+}

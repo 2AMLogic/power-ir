@@ -1,6 +1,9 @@
 //! Analytic tests for vectorless activity propagation. The library is an
 //! original synthetic fixture and every expected value is a hand calculation.
 
+#[path = "power_propagation/sequential.rs"]
+mod sequential;
+
 use std::collections::HashSet;
 
 use power_ir::liberty::{Boundary, Library};
