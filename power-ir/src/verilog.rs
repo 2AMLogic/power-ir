@@ -19,13 +19,24 @@
 //!
 //! # Cells and pins
 //!
-//! Every instance names a cell of the [`Library`] and every connection a pin
-//! the cell declares, open connections `.A()` included. A pin of
+//! Every instance names a cell of the [`Library`] and every connection a `pin`
+//! or `pg_pin` the cell declares, open connections `.A()` included. A pin of
 //! `direction : input` becomes a [`PinRole::Receiver`] and one of `output` a
 //! [`PinRole::Driver`]. `inout`, `internal` and a missing direction are
 //! errors. The Liberty reader does not list the pins of `bus` or `bundle`
-//! groups, nor `pg_pin`s, so a connection to one, as in a powered netlist, is
-//! an unknown pin. Every pin is one bit wide.
+//! groups, so a connection to one is an unknown pin. Every pin is one bit
+//! wide.
+//!
+//! # Power and ground
+//!
+//! A connection of a `pg_pin`, as in a powered netlist, is a [`PgBinding`] of
+//! [`Design::pg_bindings`], which names the rail net its node has under the
+//! rules of [Aliases](#aliases). It is not part of the signal model: it is not
+//! in [`Instance::pins`], and a node a `pg_pin` is connected to is in neither
+//! [`Netlist::nets`] nor [`Design::aliases`]. A node cannot be on both a `pin`
+//! and a `pg_pin`, and a constant written on a `pg_pin` names no rail; both
+//! are errors. An omitted or open connection makes no binding. A declared
+//! rail that no `pg_pin` is connected to is an ordinary net.
 //!
 //! # Names
 //!
@@ -102,13 +113,28 @@ pub struct Options {
     pub wire_capacitance_f: f64,
 }
 
+/// A power or ground pin of an instance connected to a rail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PgBinding {
+    /// Instance name.
+    pub instance: String,
+    /// Name of the cell's `pg_pin`.
+    pub pin: String,
+    /// Name of the rail net, resolved through `assign`.
+    pub net: String,
+}
+
 /// A module read by [`read`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct Design {
     /// Module name.
     pub module: String,
     /// Instances in source order; nets in declaration order, ports first.
+    /// Holds the signal pins and nets only.
     pub netlist: Netlist,
+    /// The `pg_pin` connections, by instance and then by connection, both in
+    /// source order.
+    pub pg_bindings: Vec<PgBinding>,
     /// Every name `assign` joined to a net under another name, with the name
     /// of that net.
     pub aliases: BTreeMap<String, String>,
@@ -161,6 +187,14 @@ pub enum ErrorKind {
     ConflictingConstants(String),
     /// An output pin drives a constant.
     DrivenConstant(String),
+    /// A constant is written on a `pg_pin`.
+    ConstantPgPin { instance: String, pin: String },
+    /// This connection puts a `pin` and a `pg_pin` on one node.
+    SignalPgConflict {
+        instance: String,
+        pin: String,
+        net: String,
+    },
 }
 
 impl fmt::Display for ErrorKind {
@@ -189,6 +223,15 @@ impl fmt::Display for ErrorKind {
             Self::DrivenInput(net) => write!(f, "an output pin drives input port net {net:?}"),
             Self::ConflictingConstants(net) => write!(f, "net {net:?} is tied to both 0 and 1"),
             Self::DrivenConstant(net) => write!(f, "an output pin drives constant net {net:?}"),
+            Self::ConstantPgPin { instance, pin } => write!(
+                f,
+                "instance {instance:?} ties power or ground pin {pin:?} to a constant"
+            ),
+            Self::SignalPgConflict { instance, pin, net } => write!(
+                f,
+                "pin {pin:?} of instance {instance:?} puts net {net:?} on both \
+                 a signal pin and a power or ground pin"
+            ),
         }
     }
 }
@@ -452,6 +495,9 @@ fn elaborate(module: &Module<'_>, library: &Library, options: &Options) -> Resul
     let cells: HashMap<&str, _> = library.cells.iter().map(|c| (c.name.as_str(), c)).collect();
     let mut literals = [false; 2];
     let mut instances = Vec::with_capacity(module.instances.len());
+    let mut pg_bindings = Vec::new();
+    // Per node root, whether the pins on it are `pg_pin`s.
+    let mut on_pg: Vec<Option<bool>> = vec![None; nets.bits.len()];
     for instance in &module.instances {
         let cell = cells.get(instance.cell).ok_or_else(|| {
             error(
@@ -470,22 +516,24 @@ fn elaborate(module: &Module<'_>, library: &Library, options: &Options) -> Resul
             let at = at!(connection.pin_span);
             let pin = || connection.pin.to_owned();
             let cell_name = || instance.cell.to_owned();
-            let direction = directions.get(connection.pin).ok_or_else(|| {
-                error(
-                    at,
-                    ErrorKind::UnknownPin {
-                        cell: cell_name(),
-                        pin: pin(),
-                    },
-                )
-            })?;
-            let role = match direction {
-                Some(Direction::Input) => PinRole::Receiver,
-                Some(Direction::Output) => PinRole::Driver,
-                _ => {
+            // `None` for a `pg_pin`.
+            let role = match directions.get(connection.pin) {
+                Some(Some(Direction::Input)) => Some(PinRole::Receiver),
+                Some(Some(Direction::Output)) => Some(PinRole::Driver),
+                Some(_) => {
                     return Err(error(
                         at,
                         ErrorKind::PinDirection {
+                            cell: cell_name(),
+                            pin: pin(),
+                        },
+                    ))
+                }
+                None if cell.pg_pin(connection.pin).is_some() => None,
+                None => {
+                    return Err(error(
+                        at,
+                        ErrorKind::UnknownPin {
                             cell: cell_name(),
                             pin: pin(),
                         },
@@ -514,6 +562,36 @@ fn elaborate(module: &Module<'_>, library: &Library, options: &Options) -> Resul
                         found: bits.len(),
                     },
                 ));
+            };
+            if let Bit::Net(id) = bit {
+                let is_pg = role.is_none();
+                if on_pg[roots[id]].replace(is_pg).is_some_and(|p| p != is_pg) {
+                    return Err(error(
+                        at,
+                        ErrorKind::SignalPgConflict {
+                            instance: instance.name.into(),
+                            pin: pin(),
+                            net: name_of(id).clone(),
+                        },
+                    ));
+                }
+            }
+            let Some(role) = role else {
+                let Bit::Net(id) = bit else {
+                    return Err(error(
+                        at,
+                        ErrorKind::ConstantPgPin {
+                            instance: instance.name.into(),
+                            pin: pin(),
+                        },
+                    ));
+                };
+                pg_bindings.push(PgBinding {
+                    instance: instance.name.into(),
+                    pin: pin(),
+                    net: name_of(id).clone(),
+                });
+                continue;
             };
             let net = match bit {
                 Bit::Net(id) => {
@@ -568,6 +646,9 @@ fn elaborate(module: &Module<'_>, library: &Library, options: &Options) -> Resul
     let mut emitted = vec![false; nets.bits.len()];
     for (id, bit) in nets.bits.iter().enumerate() {
         let root = roots[id];
+        if on_pg[root] == Some(true) {
+            continue;
+        }
         if !std::mem::replace(&mut emitted[root], true) {
             design_nets.push(net(name_of(id), constant[root]));
         }
@@ -589,6 +670,7 @@ fn elaborate(module: &Module<'_>, library: &Library, options: &Options) -> Resul
             nets: design_nets,
             instances,
         },
+        pg_bindings,
         aliases,
     })
 }

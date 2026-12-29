@@ -510,7 +510,7 @@ fn expected_form(parent: Option<&str>, name: &str) -> Option<Form> {
     match (parent, name) {
         (None, "library")
         | (Some("library"), "cell" | "lu_table_template" | "power_lut_template")
-        | (Some("cell"), "pin" | "leakage_power" | "internal_power")
+        | (Some("cell"), "pin" | "pg_pin" | "leakage_power" | "internal_power")
         | (Some("pin"), "internal_power")
         | (Some("internal_power"), "rise_power" | "fall_power") => Some(Form::Group),
         (
@@ -523,6 +523,7 @@ fn expected_form(parent: Option<&str>, name: &str) -> Option<Form> {
         )
         | (Some("cell"), "cell_leakage_power")
         | (Some("pin"), "capacitance" | "rise_capacitance" | "fall_capacitance")
+        | (Some("pg_pin"), "pg_type" | "voltage_name" | "std_cell_main_rail")
         | (Some("leakage_power"), "value" | "when" | "related_pg_pin")
         | (Some("internal_power"), "when" | "related_pin" | "related_pg_pin") => Some(Form::Simple),
         (Some("library"), "capacitive_load_unit")

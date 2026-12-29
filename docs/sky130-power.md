@@ -124,7 +124,7 @@ The causes column names every cause of the instance, not of the one component.
   unconnected output of the tie cell, and no partially unannotated one.
 * `power-ir` diagnostics: none from `verilog::read`, `spef::parse` or
   `power::analyze`. Its Liberty reader skips the groups `operating_conditions`,
-  `wire_load`, `normalized_driver_waveform`, `pg_pin`, `timing`, `ff`,
+  `wire_load`, `normalized_driver_waveform`, `timing`, `ff`,
   `statetable`, `latch` and `test_cell`, all named, none omitted.
 * OpenROAD warnings: `STA-0310`, activity cannot be set on clock ports. The
   clock port takes its activity from the clock, which is the value set on
