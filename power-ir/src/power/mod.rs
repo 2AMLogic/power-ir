@@ -3,9 +3,7 @@
 //! [`analyze`] joins a Liberty library, as read by [`crate::liberty`], with a
 //! mapped gate-level netlist, [`Netlist`], and returns the power of every
 //! instance and of the whole design in watts. Every quantity is SI and the
-//! one list the analysis can grow, its diagnostics, is bounded, so the same
-//! functions serve a library caller and a future report or `wavequery`
-//! adapter.
+//! diagnostics returned by the analysis are bounded.
 //!
 //! # Specification
 //!
@@ -39,9 +37,8 @@
 //!
 //! [`Activity`] is the normalized form of a switching-activity summary, in
 //! transitions per second and a probability, with no time window, unit or
-//! file format of its own. An adapter that reads such a summary converts a
-//! toggle count `n` over a window of `t` seconds to `n / t` and a duty ratio
-//! to `static_probability`.
+//! file format of its own. [`crate::wavequery::annotate`] converts edge counts
+//! from `wq activity` to these rates and high dwell to `static_probability`.
 //!
 //! - `toggles_per_s`, or the sum of `rise_per_s` and `fall_per_s`, is the
 //!   number of transitions of the net per second.

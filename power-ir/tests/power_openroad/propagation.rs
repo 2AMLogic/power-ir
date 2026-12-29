@@ -259,9 +259,8 @@ fn netlist() -> Netlist {
 }
 
 /// What `power` reports, with or without propagation.
-fn report(propagate: bool) -> Report {
+fn report(mut netlist: Netlist, propagate: bool) -> Report {
     let library = Library::parse(&liberty()).expect("the library parses");
-    let mut netlist = netlist();
     if propagate {
         let result = propagate_activity(&library, &netlist);
         assert_eq!(result.diagnostics.items, []);
@@ -303,7 +302,7 @@ fn propagated_capture_holds_the_files_of_the_run() {
 #[test]
 fn propagated_capture_agrees_with_power_ir() {
     let (_, recorded) = load();
-    let report = report(true);
+    let report = report(netlist(), true);
     eprintln!(
         "largest relative difference from the capture: {:.3e}",
         largest_relative_difference(&subjects(&report), &recorded)
@@ -311,12 +310,44 @@ fn propagated_capture_agrees_with_power_ir() {
     assert_agrees(&report, &recorded);
 }
 
+#[test]
+fn waveform_inputs_agree_with_the_propagated_capture() {
+    use power_ir::wavequery::{annotate, Options};
+
+    let mut design = netlist();
+    for net in &mut design.nets {
+        net.activity = None;
+    }
+    let options = Options {
+        scope: Some("top"),
+        ..Default::default()
+    };
+    let summary = include_str!("../fixtures/wavequery/inputs.json");
+    let annotation = annotate(summary, &mut design, &options).unwrap();
+    assert_eq!(annotation.annotated, INPUTS.len());
+    assert!(annotation.unmatched.items.is_empty());
+    assert_eq!(annotation.unannotated.total, DRIVEN.len());
+    for &(name, toggles, duty) in INPUTS {
+        let input = design
+            .nets
+            .iter()
+            .find(|n| n.name == name)
+            .unwrap()
+            .activity
+            .unwrap();
+        assert!((input.toggles_per_s() * PERIOD_S - toggles).abs() < 1e-15);
+        assert_eq!(input.static_probability(), duty);
+    }
+    let (_, recorded) = load();
+    assert_agrees(&report(design, true), &recorded);
+}
+
 /// The observables are sensitive to the estimates: the flat default
 /// disagrees in every component of the total.
 #[test]
 fn the_flat_default_fails_against_the_propagated_capture() {
     let (_, recorded) = load();
-    let components: Vec<_> = differences(&subjects(&report(false)), &recorded)
+    let components: Vec<_> = differences(&subjects(&report(netlist(), false)), &recorded)
         .into_iter()
         .filter(|mismatch| mismatch.subject == Subject::TOTAL)
         .map(|mismatch| mismatch.component)
@@ -334,7 +365,7 @@ fn live_openroad_agrees_with_the_propagated_design() {
     let (_, recorded) = load();
     let mismatches = differences(&oracle_subjects(&run.oracle), &recorded);
     assert!(mismatches.is_empty(), "{}", joined(&mismatches));
-    assert_agrees(&report(true), &run.oracle);
+    assert_agrees(&report(netlist(), true), &run.oracle);
 }
 
 #[test]

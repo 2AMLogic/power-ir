@@ -9,8 +9,10 @@
 //!   netlist.
 //! - [`spef`]: reader for the net parasitics of IEEE 1481 SPEF and their
 //!   annotation of a `power` netlist.
+//! - [`wavequery`]: annotate netlist activity from VCD and FST summaries.
 
 pub mod liberty;
 pub mod pdn;
 pub mod power;
 pub mod spef;
+pub mod wavequery;

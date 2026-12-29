@@ -1,0 +1,51 @@
+$timescale 1 ns $end
+$scope module tb $end
+$scope module dut $end
+$scope module u $end
+$var wire 1 ! pulse $end
+$upscope $end
+$var wire 1 " \flag.with/slash $end
+$var wire 1 # tap [8] $end
+$var wire 4 $ down [7:4] $end
+$var wire 4 % up [0:3] $end
+$var wire 2 & plain $end
+$var wire 1 ' floating $end
+$upscope $end
+$upscope $end
+$enddefinitions $end
+#0
+0!
+1"
+0#
+b0000 $
+b0000 %
+b01 &
+x'
+#1
+1!
+b0001 $
+b0001 %
+#3
+0!
+1!
+b0011 $
+b0011 %
+z#
+#4
+z'
+#5
+x#
+#6
+1#
+b0111 $
+b0111 %
+#7
+0'
+1'
+z'
+#8
+0!
+b1111 $
+b1111 %
+#11
+1!
