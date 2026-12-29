@@ -999,6 +999,7 @@ fn missing_and_ambiguous_references_are_diagnosed_with_their_names() {
             sequential: false,
             pins: vec![Pin {
                 name: "I".into(),
+                direction: None,
                 capacitance_f: Some(-PF),
                 function: None,
                 three_state: false,

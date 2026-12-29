@@ -12,6 +12,9 @@ keywords = ["eda", "power-analysis", "ir-drop", "electromigration", "pdn"]
 categories = ["science", "command-line-utilities"]
 
 [dependencies]
+# The structural Verilog parser of the sibling `chronos` (MIT), pinned; only
+# its `netlist::parse` is used. See `src/verilog.rs`.
+chronos = { git = "https://github.com/2AMLogic/chronos", rev = "f51958c2a77b8a2791b63d4e15d7c27ced36df23", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 

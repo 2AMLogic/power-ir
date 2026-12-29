@@ -849,6 +849,38 @@ fn inputs(load: Load) -> Vec<(&'static str, String)> {
     }
 }
 
+/// The committed Verilog text of the design, read by `power`, gives the
+/// netlist of [`netlist`] once the values Verilog does not carry are set.
+#[test]
+fn the_verilog_netlist_gives_the_report_of_the_hand_built_one() {
+    let text = &parse_capture(CAPTURE).inputs["top.v"];
+    assert_eq!(text, &verilog());
+    let library = Library::parse(LIBERTY).expect("the shared library parses");
+    let options = power_ir::verilog::Options {
+        supply_v: SUPPLY_V,
+        default_activity: Activity::vectorless(0.0),
+        slew_s: 0.0,
+        wire_capacitance_f: 0.0,
+    };
+    let mut design = power_ir::verilog::read(text, &library, &options)
+        .expect("the Verilog of the design reads")
+        .netlist;
+    let hand_built = netlist();
+    assert_eq!(design.instances, hand_built.instances);
+    assert_eq!(design.nets.len(), hand_built.nets.len());
+    for net in &mut design.nets {
+        let values = hand_built
+            .nets
+            .iter()
+            .find(|other| other.name == net.name)
+            .expect("a net of the design");
+        net.wire_capacitance_f = values.wire_capacitance_f;
+        net.slew_s = values.slew_s;
+        net.activity = values.activity;
+    }
+    assert_eq!(power_of(&design), power_of(&hand_built));
+}
+
 /// What `analyze` makes of `design` with the shared library.
 fn power_of(design: &Netlist) -> Report {
     let library = Library::parse(LIBERTY).expect("the shared library parses");
