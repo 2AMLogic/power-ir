@@ -995,6 +995,7 @@ fn missing_and_ambiguous_references_are_diagnosed_with_their_names() {
             name: "load".into(),
             leakage_power_w: 0.0,
             state_leakage: Vec::new(),
+            pg_pins: Vec::new(),
             internal_power: Vec::new(),
             sequential: false,
             sequential_model: None,

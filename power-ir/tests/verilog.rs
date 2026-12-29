@@ -4,8 +4,8 @@
 use std::collections::BTreeMap;
 
 use power_ir::liberty::{Boundary, Direction, Library};
-use power_ir::power::{analyze, Activity, Net, PinRole};
-use power_ir::verilog::{read, Design, Error, ErrorKind, Options};
+use power_ir::power::{analyze, Activity, Net, PinRole, Summary};
+use power_ir::verilog::{read, Design, Error, ErrorKind, Options, PgBinding};
 use power_ir::{spef, wavequery};
 use serde_json::{json, Value};
 
@@ -520,5 +520,173 @@ fn escaped_names_against_both_annotators() {
         let report = wavequery::annotate(&json, &mut design.netlist, &options).unwrap();
         assert_eq!(report.annotated, 1, "{name}");
         assert_eq!(net(&design, name).activity, Some(measured(2.0)));
+    }
+}
+
+const PG_LIBERTY: &str = r#"library (powered) {
+  capacitive_load_unit (1, ff) ;
+  leakage_power_unit : "1nW" ;
+  cell (bufx) {
+    cell_leakage_power : 1.0 ;
+    pg_pin (VDD) { pg_type : primary_power ; }
+    pg_pin (VSS) { pg_type : primary_ground ; }
+    pg_pin (VPB) { pg_type : nwell ; }
+    pin (A) { direction : input ; capacitance : 2.0 ; }
+    pin (Y) {
+      direction : output ;
+      internal_power () {
+        related_pin : "A" ; related_pg_pin : VDD ;
+        rise_power (scalar) { values ("1.0") ; }
+        fall_power (scalar) { values ("1.0") ; }
+      }
+    }
+  }
+}
+"#;
+
+fn powered(src: &str) -> Result<Design, Error> {
+    read(src, &Library::parse(PG_LIBERTY).unwrap(), &OPTIONS)
+}
+
+fn bindings(list: &[(&str, &str, &str)]) -> Vec<PgBinding> {
+    list.iter()
+        .map(|&(instance, pin, net)| PgBinding {
+            instance: instance.into(),
+            pin: pin.into(),
+            net: net.into(),
+        })
+        .collect()
+}
+
+const POWERED: &str = "module top (in, out, VDD, VSS, aux);
+input in; output out; inout VDD, VSS; inout [0:0] aux;
+wire n, gnd, a_rail, z_rail, b_rail;
+assign gnd = VSS;
+assign z_rail = a_rail;
+assign a_rail = b_rail;
+bufx u0 (.A(in), .Y(n), .VDD(VDD), .VPB(VDD), .VSS(gnd));
+bufx u1 (.A(n), .Y(out), .VDD(aux[0]), .VPB(z_rail), .VSS(VSS));
+bufx u2 (.A(n), .VDD(), .VSS(implicit_rail));
+endmodule
+";
+
+#[test]
+fn binds_power_and_ground_pins_to_rails() {
+    let design = powered(POWERED).unwrap();
+    assert_eq!(
+        design.pg_bindings,
+        bindings(&[
+            ("u0", "VDD", "VDD"),
+            ("u0", "VPB", "VDD"),
+            ("u0", "VSS", "VSS"),
+            ("u1", "VDD", "aux[0]"),
+            ("u1", "VPB", "a_rail"),
+            ("u1", "VSS", "VSS"),
+            ("u2", "VSS", "implicit_rail"),
+        ])
+    );
+    assert_eq!(powered(POWERED).unwrap(), design);
+    assert_eq!(names(&design), ["in", "out", "n"]);
+    assert!(design.aliases.is_empty());
+    let pins: Vec<_> = connections(&design).into_keys().collect();
+    assert_eq!(pins, ["u0.A", "u0.Y", "u1.A", "u1.Y", "u2.A"]);
+}
+
+#[test]
+fn power_pins_do_not_change_the_signal_analysis() {
+    let with = powered(POWERED).unwrap();
+    let without = powered(
+        "module top (in, out);
+         input in; output out; wire n;
+         bufx u0 (.A(in), .Y(n));
+         bufx u1 (.A(n), .Y(out));
+         bufx u2 (.A(n));
+         endmodule
+",
+    )
+    .unwrap();
+    assert!(without.pg_bindings.is_empty());
+    assert_eq!(with.netlist, without.netlist);
+
+    let library = Library::parse(PG_LIBERTY).unwrap();
+    let json = |design: &Design| {
+        let report = analyze(&library, &design.netlist, Boundary::Clamp).unwrap();
+        assert!(report.total.switching_w > 0.0);
+        assert!(report.total.internal_w > 0.0);
+        assert!(report.total.leakage_w > 0.0);
+        Summary::new(&report, 2).unwrap().to_string()
+    };
+    assert_eq!(json(&with), json(&without));
+}
+
+#[test]
+fn defective_power_connections_are_errors() {
+    let conflict = |instance: &str, pin: &str, net: &str| ErrorKind::SignalPgConflict {
+        instance: instance.into(),
+        pin: pin.into(),
+        net: net.into(),
+    };
+    // Each body starts at line 3, column 1.
+    let cases = [
+        (
+            "wire [1:0] v; bufx u (.VDD(v));",
+            (3, 24),
+            ErrorKind::WidthMismatch {
+                expected: 1,
+                found: 2,
+            },
+        ),
+        (
+            "bufx u (.A(a), .VDD(a));",
+            (3, 17),
+            conflict("u", "VDD", "a"),
+        ),
+        ("bufx u (.VDD(a), .A(a));", (3, 19), conflict("u", "A", "a")),
+        (
+            "wire r, s; assign s = r; bufx u (.VDD(r)); bufx v (.A(s));",
+            (3, 53),
+            conflict("v", "A", "r"),
+        ),
+        (
+            "wire r, s; assign s = r; bufx u (.Y(s)); bufx v (.VSS(r));",
+            (3, 51),
+            conflict("v", "VSS", "r"),
+        ),
+        (
+            "bufx u (.VDD(1'b1));",
+            (3, 10),
+            ErrorKind::ConstantPgPin {
+                instance: "u".into(),
+                pin: "VDD".into(),
+            },
+        ),
+        (
+            "bufx u (.VDD(a), .VDD(a));",
+            (3, 19),
+            ErrorKind::DuplicatePin {
+                instance: "u".into(),
+                pin: "VDD".into(),
+            },
+        ),
+        (
+            "bufx u (.VDD(), .VDD(a));",
+            (3, 18),
+            ErrorKind::DuplicatePin {
+                instance: "u".into(),
+                pin: "VDD".into(),
+            },
+        ),
+        (
+            "bufx u (.VCC(a));",
+            (3, 10),
+            ErrorKind::UnknownPin {
+                cell: "bufx".into(),
+                pin: "VCC".into(),
+            },
+        ),
+    ];
+    for (body, (line, column), kind) in cases {
+        let src = format!("module top (a, y);\ninput a; output y;\n{body}\nendmodule\n");
+        assert_eq!(powered(&src), Err(Error { line, column, kind }), "{body}");
     }
 }
