@@ -21,18 +21,23 @@ instance, component and model), `provenance.txt`, the Tcl and the logs to
 No defect was found in the netlist, SPEF, table lookup, leakage or switching
 arithmetic of `power-ir`: **0 instances are unexplained.** Leakage agrees on
 every instance. Internal and switching power differ on almost every instance,
-for three reasons of convention or model and the slews each tool used. One of
-them, the weighting of output arcs, is a limitation of `power-ir` and is filed
-as [#79](https://github.com/2AMLogic/power-ir/issues/79).
+for two conventions and the slews each tool used.
+
+The first run of this comparison also found a limitation of `power-ir`: it
+shared the output arcs of a cell by toggle rate alone
+([#79](https://github.com/2AMLogic/power-ir/issues/79)). That moved 652
+instances and left the internal total 0.241 % from OpenROAD. `power-ir` now
+weighs each arc by sensitisation too, and the figures below are of that model.
 
 | Component | `power-ir` W | OpenROAD W | Difference of `power-ir` | Instances above threshold |
 |---|---:|---:|---:|---:|
 | leakage | 4.432462e-9 | 4.432461e-9 | +0.000 % | 0 |
-| internal | 1.140915e-3 | 1.138170e-3 | +0.241 % | 1100 |
+| internal | 1.139103e-3 | 1.138170e-3 | +0.082 % | 1097 |
 | switching | 5.150477e-4 | 5.255360e-4 | −1.996 % | 1093 |
 
-The small difference of the internal total hides differences of up to tens of
-percent on single instances, which cancel.
+The small difference of the internal total hides differences of up to 10 %
+on single instances. With OpenROAD given `power-ir`'s slews the largest is
+0.72 %.
 
 **Threshold.** A value differs when it is more than 1e-12 W and more than 1e-5
 relative from the other. OpenROAD computes in single precision.
@@ -47,13 +52,15 @@ value move.
 |---|---|---:|
 | Input slew | OpenROAD's own value moves when it is given the slews `power-ir` was given | 1097 |
 | Pin capacitance convention | `power-ir` moves when each pin takes the larger of `rise_capacitance` and `fall_capacitance` | 1093 |
-| Arc weighting (#79) | the replayed internal power moves with OpenROAD's duty factor | 652 |
+| Arc weighting (#79, resolved) | the replayed internal power moves with OpenROAD's duty factor | 0 |
 | Unexplained | the replay still differs from OpenROAD at the same slews | 0 |
 
-The *replay* is `power-ir`'s result with the two conventions below applied. It
-matches OpenROAD on every instance and component when both have the same
-slews, which is what leaves nothing unexplained. It is computed by the
-comparison program only; the library is unchanged.
+The *replay* is `power-ir`'s result with the pin capacitance convention below
+applied and the arcs weighted by the comparison program's own implementation
+of OpenROAD's rule. It matches OpenROAD on every instance and component when
+both have the same slews, which is what leaves nothing unexplained. Its arc
+weighting step no longer moves any instance away from the library's result;
+the pin capacitance step still does.
 
 * **Input slew.** `power-ir` takes one slew per net. OpenROAD has one per pin
   and edge. The mapping is the mean of both edges over the receiver pins of
@@ -75,8 +82,9 @@ comparison program only; the library is unchanged.
   arc, a duty and a weight. The weight follows the related pin's toggle rate
   times the duty: the probability that the output is sensitised to the pin,
   or 0.5 when the pin is not in the output's function (`CLK`, `RESET_B`,
-  `SET_B`). `power-ir` uses the toggle rate alone. No internal-power group of
-  the cells used here has a `when`, so conditional arcs are not exercised.
+  `SET_B`). `power-ir` uses the same rule (the
+  `power` module documents its fallbacks). No internal-power group of the
+  cells used here has a `when`, so conditional arcs are not exercised.
 
 ### Largest differences
 
@@ -85,15 +93,15 @@ slews. The program lists ten per component; five are shown here.
 
 | Component | Instance | Cell | `power-ir` W | OpenROAD W | Same slews W | Causes |
 |---|---|---|---:|---:|---:|---|
-| internal | `_1396_` | `a222oi_1` | 6.591054e-7 | 7.643520e-7 | 7.553929e-7 | slew, capacitance, weighting |
-| internal | `_1463_` | `a222oi_1` | 4.466320e-7 | 5.245661e-7 | 5.208473e-7 | slew, capacitance, weighting |
-| internal | `_1581_` | `o22ai_1` | 3.632761e-7 | 4.381035e-7 | 4.398716e-7 | slew, capacitance, weighting |
-| internal | `_1637_` | `o31ai_1` | 3.871896e-7 | 3.195498e-7 | 3.182143e-7 | slew, capacitance, weighting |
-| internal | `_1272_` | `nand2_1` | 2.258351e-7 | 1.588590e-7 | 1.617649e-7 | slew, capacitance, weighting |
+| internal | `_1876_` | `dfrtp_1` | 2.599734e-6 | 2.580965e-6 | 2.581180e-6 | slew, capacitance |
+| internal | `_1843_` | `dfrtp_1` | 4.980738e-6 | 4.962166e-6 | 4.980642e-6 | slew, capacitance |
+| internal | `_1849_` | `dfrtp_1` | 5.091551e-6 | 5.073861e-6 | 5.091451e-6 | slew, capacitance |
+| internal | `_1845_` | `dfrtp_1` | 5.065745e-6 | 5.049178e-6 | 5.065649e-6 | slew, capacitance |
+| internal | `_1847_` | `dfrtp_1` | 4.802844e-6 | 4.787297e-6 | 4.802767e-6 | slew, capacitance |
 | switching | `_1876_` | `dfrtp_1` | 4.373705e-5 | 4.410408e-5 | 4.410408e-5 | slew, capacitance |
-| switching | `_1685_` | `nand2_1` | 8.279266e-6 | 8.468239e-6 | 8.468239e-6 | slew, capacitance, weighting |
-| switching | `_1639_` | `nand2_1` | 6.216072e-6 | 6.359691e-6 | 6.359691e-6 | slew, capacitance, weighting |
-| switching | `_1700_` | `nand2_1` | 6.156602e-6 | 6.300221e-6 | 6.300221e-6 | slew, capacitance, weighting |
+| switching | `_1685_` | `nand2_1` | 8.279266e-6 | 8.468239e-6 | 8.468239e-6 | slew, capacitance |
+| switching | `_1639_` | `nand2_1` | 6.216072e-6 | 6.359691e-6 | 6.359691e-6 | slew, capacitance |
+| switching | `_1700_` | `nand2_1` | 6.156602e-6 | 6.300221e-6 | 6.300221e-6 | slew, capacitance |
 | switching | `_1268_` | `nor2_1` | 6.007610e-6 | 6.150241e-6 | 6.150241e-6 | slew, capacitance |
 
 The causes column names every cause of the instance, not of the one component.
@@ -136,9 +144,9 @@ The causes column names every cause of the instance, not of the one component.
 
 ## Versions, hardware and pinned files
 
-Recorded on 2026-12-29 at revision `a7a5482` (the commit that adds the script),
-in one run of about 2 minutes on an AWS dispatch worker: Linux 7.0.0-1021-aws
-x86_64, Intel Xeon Platinum 8488C, 16 CPUs visible, rustc 1.100.0
+Recorded on 2026-12-29 at revision `17aca81` (the commit that adds the
+sensitisation weighting), in one run of about 5 minutes on an AWS dispatch
+worker: Linux 7.0.0-1021-aws x86_64, Intel Xeon Platinum 8488C, 16 CPUs visible, rustc 1.100.0
 (0ef1bc386 2026-11-09), release profile, host shared with other work.
 
 * Image `openroad/orfs@sha256:bb7f31697fb8466ab61852fc796376cc16d9df38f762ccb733218b8a5e55824b`,
