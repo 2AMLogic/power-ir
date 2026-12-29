@@ -1,16 +1,16 @@
 //! Analytic tests for gate-level leakage, internal and switching power.
 //!
 //! The library and the netlists below are original, synthetic fixtures. The
-//! library declares `10ps`, `1V`, `1pF` and `1nW`, so one internal-energy
+//! main library declares `10ps`, `1V`, `1pF` and `1nW`, so one internal-energy
 //! table unit is `1pF x (1V)^2 = 1pJ` and one leakage value is `1nW`. Every
 //! expected watt value is a hand calculation with the formulas documented on
 //! `power`.
 
 use power_ir::liberty::{Boundary, Cell, Library, LookupError, Pin, Units};
 use power_ir::power::{
-    analyze, Activity, Connection, Diagnostic, Edge, Instance, Net, Netlist, PinRole, Power,
-    MAX_CONDITION_PINS, MAX_DIAGNOSTICS, VECTORLESS_STATIC_PROBABILITY,
-    VECTORLESS_TOGGLES_PER_CYCLE,
+    analyze, analyze_with_pin_capacitance, Activity, Connection, Diagnostic, Edge, Instance, Net,
+    Netlist, PinCapacitance, PinRole, Power, Summary, MAX_CONDITION_PINS, MAX_DIAGNOSTICS,
+    VECTORLESS_STATIC_PROBABILITY, VECTORLESS_TOGGLES_PER_CYCLE,
 };
 
 macro_rules! assert_close {
@@ -23,7 +23,7 @@ macro_rules! assert_close {
     }};
 }
 
-/// Joules per picojoule, the table unit of every fixture.
+/// Joules per picojoule, the table unit of the main fixture.
 const PJ: f64 = 1e-12;
 /// Seconds per picosecond.
 const PS: f64 = 1e-12;
@@ -272,6 +272,111 @@ fn u1_internal_w(p_in_high: f64, input_cost_w: f64) -> f64 {
 /// Leakage of an `inv` whose input is high with probability `p`.
 fn inv_leakage_w(p: f64) -> f64 {
     (p * 10.0 + (1.0 - p) * 2.0) * NW
+}
+
+#[test]
+fn per_receiver_maxima_set_both_switching_and_internal_load() {
+    let design = fanout_netlist();
+    let baseline = fanout_library("capacitance : 12;", "capacitance : 0.5;");
+    let edges = fanout_library(
+        "capacitance : 12; rise_capacitance : 2; fall_capacitance : 5;",
+        "capacitance : 0.5; rise_capacitance : 4; fall_capacitance : 1;",
+    );
+    let original = analyze(&baseline, &design, CLAMP).unwrap();
+    let nominal = analyze(&edges, &design, CLAMP).unwrap();
+    assert_eq!(original, nominal);
+    let json = |report| Summary::new(report, 2).unwrap().to_string();
+    assert_eq!(json(&original).as_bytes(), json(&nominal).as_bytes());
+
+    // 1 fF wire + 5 fF on A + 4 fF on B. The output pin adds nothing.
+    // The table energies at 10 fF are 20 fJ rising and 40 fJ falling.
+    let report =
+        analyze_with_pin_capacitance(&edges, &design, CLAMP, PinCapacitance::MaxEdge).unwrap();
+    let driver = report.instance("u1").unwrap().power;
+    assert_close!(
+        driver.switching_w,
+        0.5 * 10e-15 * 1.2_f64.powi(2) * 10.0 * MHZ
+    );
+    assert_close!(driver.internal_w, (20e-15 + 40e-15) * 5.0 * MHZ);
+}
+
+fn fanout_library(a: &str, b: &str) -> Library {
+    let driver = r#"
+      power_lut_template (load) {
+        variable_1 : total_output_net_capacitance; index_1 ("0, 20");
+      }
+      cell (inv) {
+        pin (A) {}
+        pin (Z) {
+          capacitance : 30; rise_capacitance : 40; fall_capacitance : 50;
+          internal_power () {
+            related_pin : "A";
+            rise_power (load) { values ("0, 40"); }
+            fall_power (load) { values ("0, 80"); }
+          }
+        }
+      }"#;
+    Library::parse(&format!(
+        "library (fanout) {{ capacitive_load_unit (1, fF); {driver}
+                  cell (sink) {{ pin (A) {{ {a} }} pin (B) {{ {b} }} }} }}"
+    ))
+    .unwrap()
+}
+
+fn fanout_netlist() -> Netlist {
+    let mut design = driver_netlist();
+    design.supply_v = 1.2;
+    design.nets[1].wire_capacitance_f = 1e-15;
+    design.instances.push(instance(
+        "u2",
+        "sink",
+        vec![
+            connection("A", "n1", PinRole::Receiver),
+            connection("B", "n1", PinRole::Receiver),
+        ],
+    ));
+    design
+}
+
+#[test]
+fn max_edge_uses_available_edges_before_nominal_and_reports_missing_loads() {
+    let design = fanout_netlist();
+    let missing = vec![Diagnostic::MissingCapacitance {
+        instance: "u2".into(),
+        pin: "A".into(),
+    }];
+    for (attributes, receiver_ff) in [
+        ("rise_capacitance : 1; fall_capacitance : 3;", 3.0),
+        ("rise_capacitance : 2;", 2.0),
+        ("fall_capacitance : 4;", 4.0),
+        ("capacitance : 8; fall_capacitance : 0;", 0.0),
+        ("capacitance : 5;", 5.0),
+    ] {
+        let library = fanout_library(attributes, "capacitance : 0;");
+        let report =
+            analyze_with_pin_capacitance(&library, &design, CLAMP, PinCapacitance::MaxEdge)
+                .unwrap();
+        let switching = report.instance("u1").unwrap().power.switching_w;
+        assert_close!(
+            switching,
+            0.5 * (1.0 + receiver_ff) * 1e-15 * 1.2_f64.powi(2) * 10.0 * MHZ
+        );
+    }
+    let edge_only = fanout_library(
+        "rise_capacitance : 1; fall_capacitance : 3;",
+        "capacitance : 0;",
+    );
+    assert_eq!(
+        analyze(&edge_only, &design, CLAMP).unwrap_err().items,
+        missing
+    );
+    let absent = fanout_library("", "capacitance : 0;");
+    assert_eq!(
+        analyze_with_pin_capacitance(&absent, &design, CLAMP, PinCapacitance::MaxEdge)
+            .unwrap_err()
+            .items,
+        missing
+    );
 }
 
 #[test]
@@ -1003,6 +1108,8 @@ fn missing_and_ambiguous_references_are_diagnosed_with_their_names() {
                 name: "I".into(),
                 direction: None,
                 capacitance_f: Some(-PF),
+                rise_capacitance_f: None,
+                fall_capacitance_f: None,
                 function: None,
                 three_state: false,
                 state_function: false,
@@ -1161,12 +1268,24 @@ fn receiver_capacitance_and_derived_load_must_be_finite() {
         .find(|cell| cell.name == "sink")
         .unwrap();
     sink.pins[0].capacitance_f = Some(f64::INFINITY);
+    sink.pins[0].rise_capacitance_f = Some(PF);
+    sink.pins[0].fall_capacitance_f = Some(-PF);
     assert_eq!(
         analyze(&library, &netlist, CLAMP).unwrap_err().items,
         [Diagnostic::InvalidPinCapacitance {
             instance: "u2".into(),
             pin: "I".into(),
             capacitance_f: f64::INFINITY,
+        }]
+    );
+    assert_eq!(
+        analyze_with_pin_capacitance(&library, &netlist, CLAMP, PinCapacitance::MaxEdge)
+            .unwrap_err()
+            .items,
+        [Diagnostic::InvalidPinCapacitance {
+            instance: "u2".into(),
+            pin: "I".into(),
+            capacitance_f: -PF,
         }]
     );
 

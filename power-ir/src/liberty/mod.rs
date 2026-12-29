@@ -1,10 +1,10 @@
 //! Liberty (`.lib`) reader for the power-related subset of a cell library.
 //!
 //! The reader walks the `library`, `cell`, `pin` and `pg_pin` groups of one
-//! library and lifts `cell_leakage_power`, `leakage_power()`, `internal_power()` and pin
-//! `capacitance` into typed, SI-normalized structs. It keeps the pin
-//! `direction`, and the power and ground pins of each cell, for
-//! [`crate::verilog`]. For activity propagation
+//! library and lifts `cell_leakage_power`, `leakage_power()`, `internal_power()`
+//! and pin `capacitance`, `rise_capacitance` and `fall_capacitance` into typed,
+//! SI-normalized structs. It keeps the pin `direction`, and the power and
+//! ground pins of each cell, for [`crate::verilog`]. For activity propagation
 //! it also keeps output functions and single-bit flip-flop and latch models.
 //! Other groups are skipped by balanced-brace matching, so timing, noise
 //! and power-intent data cannot disturb the power data. Each table keeps the
@@ -349,8 +349,12 @@ pub struct Pin {
     /// The `direction` of the pin; `None` when it declares none, repeats the
     /// attribute or gives any other value. [`crate::verilog`] needs it.
     pub direction: Option<Direction>,
-    /// Pin capacitance in farads; `None` when the pin declares none.
+    /// Nominal pin capacitance in farads, when declared.
     pub capacitance_f: Option<f64>,
+    /// Rising-edge pin capacitance in farads, when declared.
+    pub rise_capacitance_f: Option<f64>,
+    /// Falling-edge pin capacitance in farads, when declared.
+    pub fall_capacitance_f: Option<f64>,
     /// The `function` expression as the library spells it; `None` when the
     /// pin declares none. A declaration that is repeated or is not a single
     /// string is kept as the empty string, which no consumer can evaluate.
@@ -1032,6 +1036,8 @@ fn read_pin(group: &Group, name: &str, cell: &mut Cell, reader: &mut Reader) -> 
         name: name.to_owned(),
         direction: None,
         capacitance_f: None,
+        rise_capacitance_f: None,
+        fall_capacitance_f: None,
         function: None,
         three_state: false,
         state_function: false,
@@ -1055,6 +1061,12 @@ fn read_pin(group: &Group, name: &str, cell: &mut Cell, reader: &mut Reader) -> 
                     attribute,
                     reader.capacitance_scale(attribute.line)?,
                 )?);
+            }
+            Statement::Attribute(attribute) if attribute.name == "rise_capacitance" => {
+                pin.rise_capacitance_f = Some(reader.edge_capacitance(attribute)?);
+            }
+            Statement::Attribute(attribute) if attribute.name == "fall_capacitance" => {
+                pin.fall_capacitance_f = Some(reader.edge_capacitance(attribute)?);
             }
             Statement::Attribute(attribute) if attribute.name == "function" => {
                 // Lenient: an unusable declaration must not reject a library
@@ -1510,6 +1522,23 @@ impl Reader<'_> {
             line,
             unit: "capacitive_load_unit",
         })
+    }
+
+    fn edge_capacitance(&self, attribute: &Attribute) -> Result<f64, Error> {
+        let scale = self.capacitance_scale(attribute.line)?;
+        let token = single(attribute, "a number")?;
+        let text = string_value(token, "a number")?;
+        let value = number(text, token.line)?;
+        // Even when a negative literal rounds to -0.0, its significand
+        // distinguishes it from a genuine signed zero.
+        let mut significand = text.bytes().take_while(|&b| !matches!(b, b'e' | b'E'));
+        if value.is_sign_negative() && significand.any(|b| matches!(b, b'1'..=b'9')) {
+            return Err(Error::UnexpectedToken {
+                line: attribute.line,
+                expected: "a non-negative pin capacitance",
+            });
+        }
+        scale_value(value, scale, attribute.line)
     }
 
     fn skip(&mut self, name: &str) {

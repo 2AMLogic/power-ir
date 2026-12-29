@@ -13,7 +13,8 @@ use std::process::Command;
 
 use power_ir::liberty::{evaluate, Boundary, Library, Quantity};
 use power_ir::power::{
-    analyze, propagate_activity, Activity, Connection, Instance, Net, Netlist, PinRole, Power,
+    analyze_with_pin_capacitance, propagate_activity, Activity, Connection, Instance, Net, Netlist,
+    PinCapacitance, PinRole, Power,
 };
 use power_ir::{spef, verilog};
 use serde::Deserialize;
@@ -150,41 +151,6 @@ fn output_load_pf(sdc: &str) -> Result<f64> {
         .ok_or("the SDC states no load on all outputs")?
         .trim()
         .parse()?)
-}
-
-/// `library` with the capacitance of every pin replaced by the larger of its
-/// `rise_capacitance` and `fall_capacitance`, in picofarads in this file:
-/// what the external program was observed to load a net with.
-fn larger_edge_capacitance(library: &Library, source: &str) -> Result<Library> {
-    let mut larger: HashMap<(&str, &str), f64> = HashMap::new();
-    let (mut cell, mut pin) = ("", "");
-    for line in source.lines().map(str::trim) {
-        let quoted = || line.split('"').nth(1).unwrap_or_default();
-        if line.starts_with("cell (") {
-            cell = quoted();
-        } else if line.starts_with("pin (") {
-            pin = quoted();
-        } else if line.starts_with("rise_capacitance :") || line.starts_with("fall_capacitance :") {
-            let value: f64 = line
-                .split(':')
-                .nth(1)
-                .unwrap_or_default()
-                .trim_end_matches(';')
-                .trim()
-                .parse()?;
-            let entry = larger.entry((cell, pin)).or_insert(0.0);
-            *entry = entry.max(value * 1e-12);
-        }
-    }
-    let mut library = library.clone();
-    for c in &mut library.cells {
-        for p in &mut c.pins {
-            if let Some(&value) = larger.get(&(c.name.as_str(), p.name.as_str())) {
-                p.capacitance_f = Some(value);
-            }
-        }
-    }
-    Ok(library)
 }
 
 /// The probability that the output `out` of `cell` follows a change of its
@@ -325,7 +291,7 @@ fn replay_internal(
     Some(internal_w)
 }
 
-/// The load of every net: its wire and the pins it drives.
+/// The wire and max-edge receiver load of each net for the arc-weighting replay.
 fn loads_f(library: &Library, netlist: &Netlist, topo: &Topology) -> Vec<f64> {
     netlist
         .nets
@@ -337,10 +303,8 @@ fn loads_f(library: &Library, netlist: &Netlist, topo: &Topology) -> Vec<f64> {
                     .iter()
                     .filter(|p| p.2 == PinRole::Receiver)
                     .filter_map(|(i, pin, _)| {
-                        library
-                            .cell(&netlist.instances[*i].cell)?
-                            .pin(pin)?
-                            .capacitance_f
+                        let pin = library.cell(&netlist.instances[*i].cell)?.pin(pin)?;
+                        PinCapacitance::MaxEdge.farads(pin)
                     })
                     .sum::<f64>()
         })
@@ -549,13 +513,13 @@ const COMPONENTS: [Component; 3] = [
 struct Row<'a> {
     name: &'a str,
     cell: &'a str,
-    /// `power_ir::power::analyze`, unchanged.
+    /// Power with nominal receiver pin capacitances.
     ours: Power,
     /// The external program with its own slews.
     natural: Power,
     /// The external program with the slews `ours` was given.
     assigned: Power,
-    /// `analyze` with the larger-edge pin capacitance.
+    /// Power with [`PinCapacitance::MaxEdge`].
     larger_cap: Power,
     /// `larger_cap` with the external program's arc weighting.
     replay: Power,
@@ -641,8 +605,7 @@ fn activity_mismatches(
 fn main() -> Result<()> {
     let a = args()?;
     fs::create_dir_all(&a.out)?;
-    let lib_source = fs::read_to_string(&a.lib)?;
-    let library = Library::parse(&lib_source)?;
+    let library = Library::parse(&fs::read_to_string(&a.lib)?)?;
     let source = fs::read_to_string(&a.netlist)?;
     let design = verilog::read(
         &source,
@@ -735,18 +698,18 @@ fn main() -> Result<()> {
         &script(&a, &netlist, &topo, &activity, Some(&slews_ns), "assigned")?,
     )?;
 
-    let power = |library: &Library, netlist: &Netlist| {
-        analyze(library, netlist, Boundary::Extrapolate).map_err(|d| format!("power-ir: {d}"))
+    let power = |netlist: &Netlist, pin_capacitance| {
+        analyze_with_pin_capacitance(&library, netlist, Boundary::Extrapolate, pin_capacitance)
+            .map_err(|d| format!("power-ir: {d}"))
     };
-    let report = power(&library, &netlist)?;
-    let library_max = larger_edge_capacitance(&library, &lib_source)?;
-    let larger = power(&library_max, &netlist)?;
+    let report = power(&netlist, PinCapacitance::Nominal)?;
+    let larger = power(&netlist, PinCapacitance::MaxEdge)?;
     // What the reported clock slew would have given.
     let mut clocked = netlist.clone();
     for net in clocked.nets.iter_mut().filter(|n| n.name == CLOCK) {
         net.slew_s = clock_reported_ns * 1e-9;
     }
-    let clock_moved = power(&library, &clocked)?
+    let clock_moved = power(&clocked, PinCapacitance::Nominal)?
         .instances
         .iter()
         .zip(&report.instances)
@@ -759,7 +722,7 @@ fn main() -> Result<()> {
         .enumerate()
         .map(|(i, n)| (n.name.as_str(), i))
         .collect();
-    let loads = loads_f(&library_max, &netlist, &topo);
+    let loads = loads_f(&library, &netlist, &topo);
     let mut rows = Vec::with_capacity(netlist.instances.len());
     let mut missing = Vec::new();
     for ((entry, again), instance) in report
@@ -776,7 +739,7 @@ fn main() -> Result<()> {
             continue;
         };
         let internal_w =
-            replay_internal(&library_max, &netlist, &index, &loads, instance).unwrap_or(f64::NAN);
+            replay_internal(&library, &netlist, &index, &loads, instance).unwrap_or(f64::NAN);
         rows.push(Row {
             name: &entry.instance,
             cell: &instance.cell,

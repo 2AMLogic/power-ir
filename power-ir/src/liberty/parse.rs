@@ -522,7 +522,7 @@ fn expected_form(parent: Option<&str>, name: &str) -> Option<Form> {
             | "nom_voltage",
         )
         | (Some("cell"), "cell_leakage_power")
-        | (Some("pin"), "capacitance")
+        | (Some("pin"), "capacitance" | "rise_capacitance" | "fall_capacitance")
         | (Some("pg_pin"), "pg_type" | "voltage_name" | "std_cell_main_rail")
         | (Some("leakage_power"), "value" | "when" | "related_pg_pin")
         | (Some("internal_power"), "when" | "related_pin" | "related_pg_pin") => Some(Form::Simple),

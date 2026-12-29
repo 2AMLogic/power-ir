@@ -275,7 +275,9 @@ library (oracle_cells) {
     pg_pin (VSS) { voltage_name : VSS ; pg_type : primary_ground ; }
     pin (I) {
       direction : input ;
-      capacitance : 6.0 ;
+      capacitance : 4.0 ;
+      rise_capacitance : 2.0 ;
+      fall_capacitance : 6.0 ;
     }
   }
 }
