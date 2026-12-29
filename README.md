@@ -16,7 +16,7 @@ It also builds PDN models from strap and via geometry and solves transient rail 
 decoupling capacitance and package RL.
 The workspace tests include a clean-room licence and provenance gate, plus
 differential checks against `ngspice`, OpenROAD `report_power` and OpenROAD
-`psm` (`analyze_power_grid`, on two small self-authored grids).
+`psm` (`analyze_power_grid`, on self-authored grids).
 The DC solve has also been timed on generated grids of about 10,000 to
 1,000,000 nodes, and compared with `psm` at the 25,600 load terminals of a
 generated grid of 77,120 nodes. The figures, hardware, reference version,
