@@ -14,6 +14,11 @@
 //! names no instance of the report is not used. The taps cover every
 //! instance of the report, whatever a [`Summary`](super::Summary) ranks.
 //!
+//! The taps are the whole load of the report, averaged over a cycle.
+//! [`current_waveforms`](super::current_waveforms) spreads the same load
+//! over the cycle as the waveforms a transient run takes instead; installing
+//! both on one model counts the load twice.
+//!
 //! # Examples
 //!
 //! Two instances draw 10 mW and 20 mW from one load node behind a 2 Ω
