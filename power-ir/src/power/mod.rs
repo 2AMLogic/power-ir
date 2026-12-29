@@ -94,8 +94,9 @@
 //!
 //! `tests/power_openroad/propagation.rs` compares the estimates with OpenROAD
 //! `26Q3-1510-g6cb3f2b704` through the power of a five-instance design with
-//! activity on its primary inputs only, and records where the two tools'
-//! internal-power arc splits differ.
+//! activity on its primary inputs only. Its XOR has duty one for both inputs
+//! and the two inputs of its AND have one slew, so that comparison does not
+//! cover the duty weighting of "Internal power".
 //!
 //! # Conditions
 //!
@@ -195,9 +196,9 @@
 //! precision round-off of the external program.
 //!
 //! The NAND declares its `function`, so the split above is compared too: its
-//! `A` net toggles `0.25` times per cycle and is high with probability `0.7`,
-//! and its `B` net `0.3` and `0.4`. The duties are `0.4` and `0.7`, the arcs
-//! take `0.1/0.31` and `0.21/0.31` of its output transitions, and its
+//! `A` net toggles `0.25` times per cycle and is high with probability `0.4`,
+//! and its `B` net `0.3` and `0.7`. The duties are `0.7` and `0.4`, the arcs
+//! take `0.175/0.295` and `0.12/0.295` of its output transitions, and its
 //! internal power agrees with `report_power`. Two conventions of the external
 //! program differ from this
 //! model by design and are kept out of that netlist: it counts the
