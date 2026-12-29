@@ -1541,3 +1541,77 @@ fn diagnostics_are_bounded_and_count_what_they_omit() {
     );
     assert!(diagnostics.to_string().contains("omitted"));
 }
+
+#[test]
+fn waveform_and_spef_feed_propagation_and_asymmetric_power() {
+    use power_ir::{power::propagate_activity, spef, wavequery};
+
+    let cell = r#"
+        cell (inv) {
+          pin (A) {
+            internal_power () {
+              rise_power (scalar) { values ("2") ; }
+              fall_power (scalar) { values ("5") ; }
+            }
+          }
+          pin (Z) { function : "!A" ; }
+        }
+    "#;
+    let library = parse_library(&format!("{cell}{SINK}"));
+    let mut design = Netlist {
+        supply_v: 1.2,
+        default_activity: Activity::vectorless(1e6),
+        nets: vec![net("pulse", 0.0, 100.0, None), net("out", 0.0, 100.0, None)],
+        instances: vec![
+            instance(
+                "u1",
+                "inv",
+                vec![
+                    connection("A", "pulse", PinRole::Receiver),
+                    connection("Z", "out", PinRole::Driver),
+                ],
+            ),
+            instance(
+                "load",
+                "sink",
+                vec![connection("I", "out", PinRole::Receiver)],
+            ),
+        ],
+    };
+    let parasitics = spef::parse(
+        "*SPEF \"IEEE 1481-1999\"\n*DESIGN \"top\"\n*C_UNIT 1 PF\n*D_NET out 4\n*END\n",
+    )
+    .unwrap();
+    assert_eq!(spef::annotate(&parasitics, &mut design, 10).annotated, 1);
+    let options = wavequery::Options {
+        scope: Some(wavequery::Scope::UnambiguousPath("tb.dut.u")),
+        ..Default::default()
+    };
+    let waveform = include_str!("fixtures/wavequery/activity.json");
+    assert_eq!(
+        wavequery::annotate(waveform, &mut design, &options)
+            .unwrap()
+            .annotated,
+        1
+    );
+    assert_eq!(design.nets[1].activity, None);
+
+    let result = propagate_activity(&library, &design);
+    assert!(result.diagnostics.items.is_empty());
+    let (rise, fall) = (3e8, 2e8);
+    assert_eq!(
+        result.netlist.nets[0].activity,
+        Some(edges(rise, fall, 0.7))
+    );
+    let out = result.netlist.nets[1].activity.unwrap();
+    assert_close!(out.static_probability(), 0.3);
+    assert_close!(out.toggles_per_s(), rise + fall);
+    let report = analyze(&library, &result.netlist, CLAMP).unwrap();
+    // 4 pF of wire and the sink's 3 pF, at 1.2 V. Only the input pin
+    // dissipates internal energy, 2 pJ per rise and 5 pJ per fall.
+    assert_close!(
+        report.total.switching_w,
+        0.5 * 7.0 * PF * 1.2_f64.powi(2) * (rise + fall)
+    );
+    assert_close!(report.total.internal_w, (2.0 * rise + 5.0 * fall) * PJ);
+}
