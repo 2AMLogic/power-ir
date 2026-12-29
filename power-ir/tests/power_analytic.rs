@@ -1584,7 +1584,7 @@ fn waveform_and_spef_feed_propagation_and_asymmetric_power() {
     .unwrap();
     assert_eq!(spef::annotate(&parasitics, &mut design, 10).annotated, 1);
     let options = wavequery::Options {
-        scope: Some("tb.dut.u"),
+        scope: Some(wavequery::Scope::UnambiguousPath("tb.dut.u")),
         ..Default::default()
     };
     let waveform = include_str!("fixtures/wavequery/activity.json");

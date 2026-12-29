@@ -1,12 +1,13 @@
 use std::collections::BTreeMap;
 
 use power_ir::power::{Activity, Net, Netlist, MAX_DIAGNOSTICS};
-use power_ir::wavequery::{annotate, Error, Options, UnknownDwell};
+use power_ir::wavequery::{annotate, Error, Options, Scope, UnknownDwell};
 use serde_json::{json, Value};
 
 const VCD: &str = include_str!("fixtures/wavequery/activity.json");
 const LIMITED: &str = include_str!("fixtures/wavequery/limited.json");
 const FST: &str = include_str!("fixtures/wavequery/inputs.json");
+const SCOPES: &str = include_str!("fixtures/wavequery/scopes.json");
 const PRIOR: Activity = Activity::Aggregate {
     toggles_per_s: 25.0,
     static_probability: 0.25,
@@ -48,7 +49,7 @@ fn vcd_matches_ranges_scope_and_literal_names_and_preserves_glitches() {
             design.nets.push(net(&format!("down[{}]", 4 + i)));
         }
         let options = Options {
-            scope: Some("tb.dut"),
+            scope: Some(Scope::UnambiguousPath("tb.dut")),
             signal_map: BTreeMap::from([(r"tb.dut.\flag.with/slash", [ESCAPED].as_slice())]),
             ..Default::default()
         };
@@ -104,7 +105,7 @@ fn truncated_summary_requires_opt_in_and_scope_ends_at_a_boundary() {
     let mut design = design(&["pulse", "u/pulse", "floating", "t/u/pulse"]);
     let original = design.clone();
     let mut options = Options {
-        scope: Some("tb.dut.u"),
+        scope: Some(Scope::UnambiguousPath("tb.dut.u")),
         ..Default::default()
     };
     assert!(matches!(
@@ -113,17 +114,124 @@ fn truncated_summary_requires_opt_in_and_scope_ends_at_a_boundary() {
     ));
     assert_eq!(design, original);
     options.allow_truncated = true;
-    options.scope = Some("tb.du");
+    options.scope = Some(Scope::UnambiguousPath("tb.du"));
     let outside = annotate(LIMITED, &mut design, &options).unwrap();
     assert_eq!(outside.annotated, 0);
     assert_eq!(outside.unmatched.items, ["tb.dut.u.pulse"]);
     assert_eq!(design, original);
-    options.scope = Some("tb.dut");
+    options.scope = Some(Scope::UnambiguousPath("tb.dut"));
     let report = annotate(LIMITED, &mut design, &options).unwrap();
     assert!(report.truncated);
     assert_eq!(report.annotated, 1);
     assert_eq!(report.unannotated.items, ["floating", "pulse", "t/u/pulse"]);
     assert_eq!(design.nets[1].activity, Some(edges(3e8, 2e8, 0.7)));
+}
+
+#[test]
+fn partial_netlist_annotates_pulse_and_reports_unrelated_escaped_signal() {
+    let mut design = design(&["u/pulse"]);
+    let options = Options {
+        scope: Some(Scope::UnambiguousPath("tb.dut")),
+        ..Default::default()
+    };
+    let report = annotate(VCD, &mut design, &options).unwrap();
+    assert_eq!(design.nets[0].activity, Some(edges(3e8, 2e8, 0.7)));
+    assert_eq!(report.annotated, 1);
+    assert_eq!(report.unmatched.total, 6);
+    assert_eq!(
+        report.unmatched.items,
+        [
+            r"tb.dut.\flag.with/slash",
+            "tb.dut.down[7:4]",
+            "tb.dut.floating",
+            "tb.dut.plain",
+            "tb.dut.tap[8]",
+            "tb.dut.up[0:3]",
+        ]
+    );
+    assert_eq!(report.unknown_dwell.total, 2);
+}
+
+#[test]
+fn escaped_vector_requires_a_mapping_only_for_plausible_bits() {
+    let mut capture: Value = serde_json::from_str(VCD).unwrap();
+    capture["signals"][3]["name"] = json!(r"tb.dut.\blk.name.\data/bus[7:4]");
+    let options = Options {
+        scope: Some(Scope::UnambiguousPath("tb.dut")),
+        ..Default::default()
+    };
+    // The suffix can be a declaration range or part of the escaped name.
+    for target in [
+        r"\blk.name /\data/bus [4]",
+        r"\blk.name /\data/bus[7:4] [0]",
+    ] {
+        let mut design = design(&["u/pulse", target]);
+        let original = design.clone();
+        assert!(matches!(
+            annotate(&capture.to_string(), &mut design, &options),
+            Err(Error::AmbiguousName(_))
+        ));
+        assert_eq!(design, original);
+    }
+    let mut design = design(&["u/pulse", r"\blk.name /\data/bus [3]"]);
+    let report = annotate(&capture.to_string(), &mut design, &options).unwrap();
+    assert_eq!(report.annotated, 1);
+    assert_eq!(report.unmatched.total, 6);
+    assert_eq!(design.nets[1].activity, Some(PRIOR));
+}
+
+#[test]
+fn duplicate_display_paths_outside_scope_do_not_compete_for_a_target() {
+    let mut design = design(&["flag"]);
+    let options = Options {
+        scope: Some(Scope::UnambiguousPath("top.observer")),
+        ..Default::default()
+    };
+    let report = annotate(SCOPES, &mut design, &options).unwrap();
+    assert_eq!(report.annotated, 1);
+    assert_eq!(design.nets[0].activity, Some(edges(0.0, 0.0, 0.0)));
+    assert_eq!(report.unmatched.total, 2);
+    assert_eq!(report.unmatched.items, ["top.dut.shadow.flag"; 2]);
+}
+
+#[test]
+fn declaration_indices_keep_a_dotted_sibling_out_of_the_dut() {
+    let mut design = design(&["shadow/flag"]);
+    let options = Options {
+        scope: Some(Scope::Declarations {
+            path: "top.dut",
+            indices: [0].into(),
+        }),
+        ..Default::default()
+    };
+    let mut capture: Value = serde_json::from_str(SCOPES).unwrap();
+    // Move the selected declaration away from array position zero.
+    capture["signals"].as_array_mut().unwrap().reverse();
+    let report = annotate(&capture.to_string(), &mut design, &options).unwrap();
+    assert_eq!(report.annotated, 1);
+    assert_eq!(design.nets[0].activity, Some(edges(0.0, 0.0, 0.0)));
+    assert_eq!(
+        report.unmatched.items,
+        ["top.dut.shadow.flag", "top.observer.flag"]
+    );
+
+    design.nets[0].activity = Some(PRIOR);
+    // As in a partial dump, only the escaped sibling's flag was measured.
+    capture["signals"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|s| s["index"] == 1);
+    let report = annotate(&capture.to_string(), &mut design, &options).unwrap();
+    assert_eq!(report.annotated, 0);
+    assert_eq!(report.unmatched.items, ["top.dut.shadow.flag"]);
+    assert_eq!(design.nets[0].activity, Some(PRIOR));
+    // The excluded declaration still has to cover the measurement window.
+    capture["signals"][0]["bits"][0]["dwell_ticks"]["1"] = json!(0);
+    assert!(matches!(
+        annotate(&capture.to_string(), &mut design, &options),
+        Err(Error::InvalidDwell { .. })
+    ));
+    assert_eq!(design.nets[0].activity, Some(PRIOR));
 }
 
 #[test]
@@ -177,7 +285,7 @@ fn invalid_measurements_return_typed_errors_without_applying_a_prefix() {
     let mut vcd: Value = serde_json::from_str(VCD).unwrap();
     vcd["signals"][3]["bits"][1]["bit"] = json!(0);
     let outside = Options {
-        scope: Some("unused"),
+        scope: Some(Scope::UnambiguousPath("unused")),
         ..Default::default()
     };
     assert!(matches!(
@@ -276,7 +384,7 @@ fn previews_are_capped_in_name_order_under_reordered_inputs() {
         design.nets.push(net(&format!("missing{i:03}")));
         let mut next = bit.clone();
         next["bit"] = json!(1);
-        signals.push(json!({"name": name, "width": 2, "bits": [bit, next]}));
+        signals.push(json!({"index": i, "name": name, "width": 2, "bits": [bit, next]}));
     }
     json["signals"] = signals.into();
     let mut other = design.clone();

@@ -15,10 +15,12 @@
 //! slashes. A vector's bit zero is its rightmost declared index, or index
 //! zero without a range. A single index stays part of the name.
 //!
-//! Wavequery's display path loses the terminator of Verilog escaped names.
-//! Supply an exact signal-to-net mapping for those names using
-//! [`Options::signal_map`]. Multiple candidates for an automatic match and
-//! multiple measurements of the same target are errors.
+//! Automatic matching assumes dots in the waveform display path are hierarchy
+//! separators. A literal dot in an identifier can have the same spelling,
+//! even without a visible backslash. When scope membership is uncertain,
+//! use [`Scope::Declarations`] with indices established from the original
+//! waveform hierarchy. For ambiguous names within that scope, supply exact
+//! targets in [`Options::signal_map`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -27,17 +29,53 @@ use serde::{Deserialize, Serialize};
 
 use crate::power::{Activity, Netlist, MAX_DIAGNOSTICS};
 
+/// Which waveform declarations may annotate a design, and the prefix to strip.
+#[derive(Debug)]
+pub enum Scope<'a> {
+    /// Select by dotted display path when the caller knows the prefix and its
+    /// trailing dot are unambiguous hierarchy boundaries in this waveform.
+    UnambiguousPath(&'a str),
+    /// Select only these producer declaration indices from this waveform.
+    /// The path is the scope's display spelling, e.g. `"tb.dut"`, or `""`
+    /// for the waveform root.
+    /// Obtain the indices from the actual declarations in the source file.
+    Declarations {
+        path: &'a str,
+        indices: BTreeSet<usize>,
+    },
+}
+
 /// Controls name matching and partial waveform input.
 #[derive(Debug, Default)]
 pub struct Options<'a> {
-    /// Waveform scope to strip, e.g. `Some("tb.dut")`. Signals outside it
-    /// are reported as unmatched. `None` matches the full waveform path.
-    pub scope: Option<&'a str>,
+    /// Signals outside this scope are reported as unmatched. With `None`,
+    /// automatic matching uses full display paths.
+    pub scope: Option<Scope<'a>>,
     /// Accept all whole signals supplied by a truncated summary.
     pub allow_truncated: bool,
     /// Full waveform display name to exact netlist names in producer bit
     /// order (rightmost first). Applied within the selected scope.
     pub signal_map: BTreeMap<&'a str, &'a [&'a str]>,
+}
+
+impl Options<'_> {
+    fn relative_name<'s>(&self, signal: &'s Signal) -> Option<&'s str> {
+        let path = match &self.scope {
+            None => return Some(&signal.name),
+            Some(Scope::UnambiguousPath(path)) => path,
+            Some(Scope::Declarations { path, indices }) => {
+                if !indices.contains(&signal.index) {
+                    return None;
+                }
+                path
+            }
+        };
+        if path.is_empty() {
+            Some(&signal.name)
+        } else {
+            signal.name.strip_prefix(*path)?.strip_prefix('.')
+        }
+    }
 }
 
 /// The first [`MAX_DIAGNOSTICS`] items in name order, plus the full count.
@@ -197,6 +235,7 @@ impl Summary {
 
 #[derive(Deserialize)]
 struct Signal {
+    index: usize,
     name: String,
     width: usize,
     bits: Vec<Bit>,
@@ -244,7 +283,7 @@ impl Bit {
 
 /// Project a netlist path into Wavequery's display spelling. The contents
 /// of an escaped identifier are literal until its terminating whitespace.
-fn display_name(net: &str) -> String {
+fn display_name(net: &str, keep_escapes: bool) -> String {
     let mut name = String::new();
     let mut escaped = false;
     for c in net.chars() {
@@ -252,6 +291,9 @@ fn display_name(net: &str) -> String {
             escaped = false;
         } else if !escaped && c == '\\' {
             escaped = true;
+            if keep_escapes {
+                name.push(c);
+            }
         } else if !escaped && c == '/' {
             name.push('.');
         } else {
@@ -278,6 +320,19 @@ fn declared_range(name: &str, width: usize) -> Result<Option<(&str, i64, i64)>, 
     Ok(Some((base, left, right)))
 }
 
+/// A missing range leaves a scalar name intact or numbers a vector from zero.
+fn bit_name(name: &str, width: usize, position: usize, range: Option<(&str, i64, i64)>) -> String {
+    match range {
+        Some((base, left, right)) => {
+            let offset = position as i128;
+            let index = i128::from(right) + if left >= right { offset } else { -offset };
+            format!("{base}[{index}]")
+        }
+        None if width > 1 => format!("{name}[{position}]"),
+        None => name.into(),
+    }
+}
+
 /// Netlist indices by exact spelling and by projected waveform path.
 struct Targets<'a> {
     exact: BTreeMap<&'a str, usize>,
@@ -293,28 +348,41 @@ impl<'a> Targets<'a> {
                 return Err(Error::DuplicateTarget(net.name.clone()));
             }
             // A flattened escape or a collision requires an exact mapping.
-            let index = (!net.name.contains('\\')).then_some(i);
-            automatic
-                .entry(display_name(&net.name))
-                .and_modify(|v| *v = None)
-                .or_insert(index);
+            let bare = display_name(&net.name, false);
+            if net.name.contains('\\') {
+                automatic.insert(bare, None);
+                // A producer may retain escape markers while dropping their
+                // terminating whitespace between hierarchy components.
+                automatic.insert(display_name(&net.name, true), None);
+            } else {
+                automatic
+                    .entry(bare)
+                    .and_modify(|v| *v = None)
+                    .or_insert(Some(i));
+            }
         }
         Ok(Self { exact, automatic })
     }
 
+    fn could_match_escaped(&self, key: &str) -> bool {
+        // Only a backslash at the start of a component can be its escape
+        // marker. An embedded backslash is part of the identifier.
+        let bare = key.strip_prefix('\\').unwrap_or(key).replace(".\\", ".");
+        self.automatic.contains_key(key)
+            || self.automatic.contains_key(&bare)
+            || self.exact.contains_key(bare.as_str())
+    }
+
     fn resolve(&self, signal: &Signal, options: &Options<'_>) -> Result<Vec<Option<usize>>, Error> {
         let name = signal.name.as_str();
-        let escaped = name.contains('\\');
-        let relative = match options.scope {
-            None => Some(name),
-            Some(scope) => name
-                .strip_prefix(scope)
-                .and_then(|rest| rest.strip_prefix('.')),
-        };
-        let range = if escaped {
-            None
-        } else {
-            declared_range(relative.unwrap_or(name), signal.width)?
+        let relative = options.relative_name(signal);
+        let spelling = relative.unwrap_or(name);
+        let escaped = spelling.contains('\\');
+        // Wavequery drops escape terminators. A bracket suffix after an
+        // escape can belong to the identifier or describe a vector range.
+        let range = match declared_range(spelling, signal.width) {
+            Err(_) if escaped => None,
+            result => result?,
         };
         let Some(relative) = relative else {
             return Ok(vec![None; signal.width]);
@@ -329,21 +397,18 @@ impl<'a> Targets<'a> {
                 .map(|&net| self.exact.get(net).copied().map(Some).ok_or_else(invalid))
                 .collect();
         }
-        if escaped {
-            return Err(Error::AmbiguousName(name.into()));
-        }
         (0..signal.width)
             .map(|position| {
-                let key = match range {
-                    Some((base, left, right)) => {
-                        let offset = position as i128;
-                        let index =
-                            i128::from(right) + if left >= right { offset } else { -offset };
-                        format!("{base}[{index}]")
+                let spelling = |range| bit_name(relative, signal.width, position, range);
+                let key = spelling(range);
+                if escaped {
+                    if self.could_match_escaped(&key)
+                        || (range.is_some() && self.could_match_escaped(&spelling(None)))
+                    {
+                        return Err(Error::AmbiguousName(name.into()));
                     }
-                    None if signal.width > 1 => format!("{relative}[{position}]"),
-                    None => relative.into(),
-                };
+                    return Ok(None);
+                }
                 match self.automatic.get(&key) {
                     Some(None) => Err(Error::AmbiguousName(key)),
                     Some(&index) => Ok(index),
@@ -358,10 +423,12 @@ impl<'a> Targets<'a> {
 /// overwritten only on matched nets. On any error the netlist is unchanged.
 ///
 /// ```
-/// use power_ir::{power::Netlist, wavequery::{annotate, Annotation, Error, Options}};
+/// use power_ir::{power::Netlist, wavequery::{annotate, Annotation, Error, Options, Scope}};
 ///
 /// fn apply_trace(json: &str, design: &mut Netlist) -> Result<Annotation, Error> {
-///     let mut options = Options { scope: Some("tb.dut"), ..Default::default() };
+///     // Indices 0 and 1 belong to tb.dut in this waveform's declarations.
+///     let scope = Scope::Declarations { path: "tb.dut", indices: [0, 1].into() };
+///     let mut options = Options { scope: Some(scope), ..Default::default() };
 ///     options.signal_map.insert(r"tb.dut.\gate.ready", &["ready"]);
 ///     annotate(json, design, &options)
 /// }
@@ -379,18 +446,18 @@ pub fn annotate(
 
     let targets = Targets::new(netlist)?;
     let mut pending = vec![None; netlist.nets.len()];
-    let mut seen = BTreeSet::new();
+    let mut matched_names = BTreeSet::new();
     let mut unmatched = Preview::new();
     let mut unknown_dwell = Preview::new();
     for mut signal in summary.signals {
         let name = signal.name.as_str();
-        if !seen.insert(signal.name.clone()) {
-            return Err(Error::AmbiguousName(signal.name));
-        }
         if name.is_empty() || signal.width == 0 || signal.width != signal.bits.len() {
             return Err(Error::InvalidWidth(signal.name));
         }
         let indices = targets.resolve(&signal, options)?;
+        if indices.iter().any(Option::is_some) && !matched_names.insert(signal.name.clone()) {
+            return Err(Error::AmbiguousName(signal.name));
+        }
         let mut missed = false;
         signal.bits.sort_unstable_by_key(|b| b.bit);
         for (position, bit) in signal.bits.into_iter().enumerate() {

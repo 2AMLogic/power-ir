@@ -17,8 +17,17 @@ wq activity activity.vcd --scope tb.dut --start 1 --end 11 --limit 1 > limited.j
 iverilog -o inputs-sim inputs.v
 vvp inputs-sim -fst
 wq activity inputs.fst --scope top --start 0 --end 400 > inputs.json
+iverilog -o scopes-sim scopes.v
+vvp scopes-sim -fst
+wq activity scopes.fst --scope top > scopes.json
 ```
 
-The FST was recorded with Icarus Verilog 13.0. Over 400 ns, `in_a`, `in_b`
-and `in_c` complete 4, 7 and 12 pulses and spend 120, 320 and 180 ns high.
+Both FST files were recorded with Icarus Verilog 13.0. Over the 400 ns window
+in `inputs.fst`, `in_a`, `in_b` and `in_c` complete 4, 7 and 12 pulses and
+spend 120, 320 and 180 ns high.
 These are the rates and duties of the committed OpenROAD propagation run.
+
+In `scopes.fst`, declaration 0 is the quiet flag under `dut` and its child
+`shadow`. Declaration 1 is the flag under the single instance `\dut.shadow`
+and rises twice in 4 ns. Both display as `top.dut.shadow.flag`. Declaration 2
+is the separate observer flag.

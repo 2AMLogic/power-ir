@@ -312,14 +312,14 @@ fn propagated_capture_agrees_with_power_ir() {
 
 #[test]
 fn waveform_inputs_agree_with_the_propagated_capture() {
-    use power_ir::wavequery::{annotate, Options};
+    use power_ir::wavequery::{annotate, Options, Scope};
 
     let mut design = netlist();
     for net in &mut design.nets {
         net.activity = None;
     }
     let options = Options {
-        scope: Some("top"),
+        scope: Some(Scope::UnambiguousPath("top")),
         ..Default::default()
     };
     let summary = include_str!("../fixtures/wavequery/inputs.json");
