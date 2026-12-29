@@ -16,6 +16,9 @@ decoupling capacitance and package RL.
 The workspace tests include a clean-room licence and provenance gate, plus
 differential checks against `ngspice`, OpenROAD `report_power` and OpenROAD
 `psm` (`analyze_power_grid`, on two small self-authored grids).
+An opt-in script also compares gate power on a routed 1,103-instance SKY130 HD
+block; the method, the result and the differences are in
+[`docs/sky130-power.md`](docs/sky130-power.md).
 
 ## Why build this
 
