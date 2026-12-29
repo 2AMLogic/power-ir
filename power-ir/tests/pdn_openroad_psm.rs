@@ -352,13 +352,19 @@ impl Ours {
         let solution = model
             .solve(&SolveOptions::default())
             .expect("the grid solves");
-        let pad_amps = model
+        let pad_amps: Vec<f64> = model
             .currents(&solution)
             .expect("the currents resolve")
             .pads
             .iter()
             .map(|pad| pad.amps())
             .collect();
+        assert_eq!(
+            pad_amps.len(),
+            topology.pads.len(),
+            "{}: expected one current per declared pad",
+            case.name()
+        );
         Self {
             model,
             solution,
