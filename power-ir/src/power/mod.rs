@@ -166,9 +166,10 @@
 //! `D(X_i)` under "Propagation": the other distinct input nets are
 //! independent with their `static_probability`, and pins tied to the net of
 //! `X_i` change with it. It uses the activity of the nets as [`analyze`] has
-//! them, so a net without one has probability 0.5. A related pin that `F`
-//! does not name, such as the clock or reset of a flip-flop whose `function`
-//! is a state variable, has duty 0.5.
+//! them, so a net without one has the probability of
+//! [`Netlist::default_activity`]. A related pin that `F` does not name, such
+//! as the clock or reset of a flip-flop whose `function` is a state variable,
+//! has duty 0.5.
 //!
 //! The arcs of a power pin are shared by toggle rate alone, every duty being
 //! one, when the pin has no `function`, one that is `three_state`, longer
@@ -1223,8 +1224,10 @@ fn instance_power(
                     let weight = pins
                         .iter()
                         .filter_map(|&pin| {
+                            // An open pin has no net and no duty.
+                            let net = net_of(pin)?;
                             let duty = duties.as_ref().map_or(1.0, |duties| duties[pin]);
-                            Some(nets.activity[net_of(pin)?].toggles_per_s() * duty)
+                            Some(nets.activity[net].toggles_per_s() * duty)
                         })
                         .fold(0.0, f64::max);
                     InstanceArc {

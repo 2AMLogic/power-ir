@@ -58,8 +58,9 @@ value move.
 The *replay* is `power-ir`'s result with the pin capacitance convention below
 applied and the arcs weighted by the comparison program's own implementation
 of OpenROAD's rule. It matches OpenROAD on every instance and component when
-both have the same slews, which is what leaves nothing unexplained. It no
-longer moves any instance away from the library's result.
+both have the same slews, which is what leaves nothing unexplained. Its arc
+weighting step no longer moves any instance away from the library's result;
+the pin capacitance step still does.
 
 * **Input slew.** `power-ir` takes one slew per net. OpenROAD has one per pin
   and edge. The mapping is the mean of both edges over the receiver pins of

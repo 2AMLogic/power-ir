@@ -1623,7 +1623,8 @@ const SPLIT_RATE: f64 = MHZ;
 /// The internal power in watts of one cell whose output `Z` has a scalar arc
 /// per entry of `arcs`, `(related pin, picojoules)`, and `attributes`. Each
 /// pin of `inputs` is `(pin, net, static probability)`; every net toggles
-/// [`SPLIT_RATE`] times per second.
+/// [`SPLIT_RATE`] times per second. A pin with an empty net name is declared
+/// but left unconnected.
 fn split_power(attributes: &str, arcs: &[(&str, u32)], inputs: &[(&str, &str, f64)]) -> f64 {
     let pins: String = inputs
         .iter()
@@ -1639,6 +1640,9 @@ fn split_power(attributes: &str, arcs: &[(&str, u32)], inputs: &[(&str, &str, f6
     let mut nets = vec![net("out", 0.0, 0.0, Some(aggregate(SPLIT_RATE, 0.5)))];
     let mut connections = vec![connection("Z", "out", PinRole::Driver)];
     for &(pin, name, probability) in inputs {
+        if name.is_empty() {
+            continue;
+        }
         connections.push(connection(pin, name, PinRole::Receiver));
         if nets.iter().all(|net| net.name != name) {
             let activity = aggregate(SPLIT_RATE, probability);
@@ -1693,6 +1697,18 @@ fn a_related_pin_outside_the_function_has_duty_one_half() {
     // Both arcs of a state-variable function are outside it.
     let actual = split_power("function : \"IQ\" ;", TWO_AND_SIX, UNEQUAL);
     assert_close!(actual, split_watts(4.0));
+}
+
+#[test]
+fn an_unconnected_related_pin_has_no_weight() {
+    // B is open and the function does not name it, so A keeps its duty and
+    // takes every transition.
+    let inputs = [("A", "a", 0.9), ("B", "", 0.5)];
+    let actual = split_power("function : \"A\" ;", TWO_AND_SIX, &inputs);
+    assert_close!(actual, split_watts(2.0));
+    // The function names the open B, so the duty of A is unknown.
+    let actual = split_power(A_AND_B, TWO_AND_SIX, &inputs);
+    assert_close!(actual, split_watts(2.0));
 }
 
 #[test]
