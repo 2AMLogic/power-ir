@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-29T01:29:05Z (snapshot; compare against live labels)_
+_Generated: 2026-12-30T01:42:36Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -63,11 +63,12 @@ Issues carrying `loom:curated`.
 
 - **#3**: Wire and via current-density and Black's-law electromigration (EM) margin checker *(curated)*
 - **#50**: Ingest DEF 5.8 SPECIALNETS + LEF layer/via resistance and instance power for end-to-end IR-drop and EM sign-off *(curated)* *(held)*
-- **#61**: Propagate vectorless static probabilities and transition rates across combinational gate netlists *(curated)* *(held)*
 
 ## Proposed (Architect / Hermit)
 
-- **#60**: Collect IR-drop ranking keys and node records together *(hermit)*
+- **#83**: Simplify: serialize the power summary with serde_json instead of a hand-written JSON encoder *(hermit)*
+- **#89**: Remove placeholder RHS assembly from PDN correction matrices *(hermit)*
+- **#90**: Share the ngspice launcher across PDN differential tests *(hermit)*
 
 ## Epics
 
@@ -85,7 +86,7 @@ _None._
 | Held, no other bucket | 1 |
 | PRs awaiting review | 0 |
 | Approved PRs awaiting merge | 0 |
-| Curated | 3 |
-| Architect / Hermit proposals | 1 |
+| Curated | 2 |
+| Architect / Hermit proposals | 3 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
