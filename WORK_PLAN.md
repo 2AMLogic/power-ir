@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-30T01:42:36Z (snapshot; compare against live labels)_
+_Generated: 2026-12-31T14:46:01Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -66,9 +66,8 @@ Issues carrying `loom:curated`.
 
 ## Proposed (Architect / Hermit)
 
-- **#83**: Simplify: serialize the power summary with serde_json instead of a hand-written JSON encoder *(hermit)*
-- **#89**: Remove placeholder RHS assembly from PDN correction matrices *(hermit)*
-- **#90**: Share the ngspice launcher across PDN differential tests *(hermit)*
+- **#89**: Remove placeholder RHS assembly from PDN correction matrices *(hermit)* *(held)*
+- **#94**: Simplify: build the workbench response with serde_json and remove JsonWriter *(hermit)*
 
 ## Epics
 
@@ -87,6 +86,6 @@ _None._
 | PRs awaiting review | 0 |
 | Approved PRs awaiting merge | 0 |
 | Curated | 2 |
-| Architect / Hermit proposals | 3 |
+| Architect / Hermit proposals | 2 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
