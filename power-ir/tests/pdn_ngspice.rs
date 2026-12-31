@@ -15,7 +15,8 @@ use power_ir::pdn::{DcSolution, Model, NodeId, SolveOptions};
 #[path = "common/ngspice.rs"]
 mod ngspice;
 
-use ngspice::{ngspice_operating_point, Scratch};
+use ngspice::launch::Scratch;
+use ngspice::ngspice_operating_point;
 
 /// Largest accepted difference between a solver voltage and the ngspice
 /// operating point, in volts.

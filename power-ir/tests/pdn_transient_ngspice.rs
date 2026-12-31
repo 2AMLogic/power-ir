@@ -10,14 +10,15 @@
 //! only the input values, so the oracle never sees the solver's arithmetic.
 //! Without an `ngspice` executable on `PATH` the test skips.
 
+#[path = "common/ngspice_launch.rs"]
+mod launch;
 mod transient_mesh;
 
 use std::ffi::OsStr;
 use std::fs;
-use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::Path;
 
+use launch::{run_ngspice, Scratch};
 use power_ir::pdn::transient::{Dynamics, Method, TransientOptions};
 use power_ir::pdn::{BranchKind, Model, NodeId, Pad, SolveOptions};
 use transient_mesh::{transient_mesh, MESH_STEP, MESH_STEPS};
@@ -31,17 +32,6 @@ fn tolerance(method: Method) -> f64 {
     match method {
         Method::BackwardEuler => 2e-4,
         Method::TrBdf2 => 1e-5,
-    }
-}
-
-/// A deck directory that removes itself when the test is done with it.
-struct Scratch {
-    dir: PathBuf,
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.dir);
     }
 }
 
@@ -201,39 +191,7 @@ fn ngspice_transient(
         deck(model, dynamics, step, steps),
     )
     .expect("write the deck");
-    // Resolve relative (including empty) PATH entries against the caller,
-    // before the simulator changes into the scratch directory.
-    let candidates: Vec<PathBuf> = match lookup.search_path {
-        Some(search_path) => std::env::split_paths(search_path)
-            .map(|entry| lookup.caller.join(entry).join("ngspice"))
-            .collect(),
-        None => vec![PathBuf::from("ngspice")],
-    };
-    let mut denied = None;
-    let output = candidates.iter().find_map(|program| {
-        match Command::new(program)
-            .args(["-b", "-n"])
-            .arg("deck.cir")
-            .current_dir(&scratch.dir)
-            .output()
-        {
-            Ok(output) => Some(output),
-            Err(error) => match error.kind() {
-                ErrorKind::NotFound | ErrorKind::NotADirectory => None,
-                ErrorKind::PermissionDenied => {
-                    denied = Some(error);
-                    None
-                }
-                _ => panic!("{case}: cannot run ngspice: {error}"),
-            },
-        }
-    });
-    let Some(output) = output else {
-        if let Some(error) = denied {
-            panic!("{case}: cannot run ngspice: {error}");
-        }
-        return None;
-    };
+    let output = run_ngspice(case, &scratch.dir, lookup.caller, lookup.search_path)?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     if !output.status.success() {
