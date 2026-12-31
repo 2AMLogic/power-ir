@@ -354,7 +354,7 @@ fn json_escapes_instance_names_and_paths() {
             "\"switching_w\":0.0,\"total_w\":1.0},\"hierarchy\":[",
             "{\"path\":\"a\",\"instance_count\":1,\"leakage_w\":1.0,\"internal_w\":0.0,",
             "\"switching_w\":0.0,\"total_w\":1.0}],\"top\":[",
-            "{\"rank\":1,\"instance\":\"a/\\\"q\\\"\\\\tab\\tline\\n\\u0001\\u007f\",",
+            "{\"rank\":1,\"instance\":\"a/\\\"q\\\"\\\\tab\\tline\\n\\u0001\u{7f}\",",
             "\"leakage_w\":1.0,\"internal_w\":0.0,\"switching_w\":0.0,\"total_w\":1.0}]}"
         )
     );
