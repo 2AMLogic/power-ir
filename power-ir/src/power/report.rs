@@ -34,14 +34,17 @@
 //!
 //! The layout is fixed: an object of `schema`, `total_count`, `top_k`,
 //! `truncated`, `design`, `hierarchy` and `top`, in that order, with no
-//! whitespace. Every power is a number in watts, written as the shortest
-//! decimal that round-trips, and strings are escaped as RFC 8259 requires.
-//! JSON has no number for a non-finite value: [`Summary::new`] rejects one,
-//! and a value made non-finite in a summary afterwards renders as `null`.
+//! whitespace. It is written by `serde_json`: every power is a number in
+//! watts, in a shortest form that round-trips, and strings are escaped as
+//! RFC 8259 requires. JSON has no number for a non-finite value:
+//! [`Summary::new`] rejects one, and a value made non-finite in a summary
+//! afterwards renders as `null`.
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
-use std::fmt::{self, Write};
+use std::fmt;
+
+use serde::Serialize;
 
 use super::{InstancePower, Power, Report};
 
@@ -49,7 +52,7 @@ use super::{InstancePower, Power, Report};
 const SCHEMA: &str = "power-ir/power-report/1";
 
 /// Power summed over a set of instances, in watts.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
 pub struct PowerTotal {
     /// Sum of the expected leakage power.
     pub leakage_w: f64,
@@ -73,13 +76,14 @@ impl PowerTotal {
 }
 
 /// The instances of a [`Report`] under one hierarchy path.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct HierarchyGroup {
     /// The path, a prefix ending in a slash of every instance name counted.
     pub path: String,
     /// Instances under the path, at any depth.
     pub instance_count: usize,
     /// Sum of their power.
+    #[serde(flatten)]
     pub total: PowerTotal,
 }
 
@@ -277,88 +281,52 @@ fn add(total: &mut PowerTotal, entry: &InstancePower) -> Result<(), SummaryError
     }
 }
 
+/// The JSON layout of a [`Summary`], in field order.
+#[derive(Serialize)]
+struct SummaryJson<'a> {
+    schema: &'static str,
+    total_count: usize,
+    top_k: usize,
+    truncated: bool,
+    design: PowerTotal,
+    hierarchy: &'a [HierarchyGroup],
+    top: Vec<RankedJson<'a>>,
+}
+
+/// The JSON layout of a [`RankedPower`], with its computed total.
+#[derive(Serialize)]
+struct RankedJson<'a> {
+    rank: usize,
+    instance: &'a str,
+    #[serde(flatten)]
+    power: PowerTotal,
+}
+
 impl fmt::Display for Summary {
     /// Renders the summary as one line of JSON, as this module documents.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("{\"schema\":")?;
-        string(f, SCHEMA)?;
-        write!(
-            f,
-            ",\"total_count\":{},\"top_k\":{},\"truncated\":{},\"design\":{{",
-            self.total_count, self.top_k, self.truncated
-        )?;
-        watts(f, self.design)?;
-        f.write_str("},\"hierarchy\":[")?;
-        for (index, group) in self.hierarchy.iter().enumerate() {
-            if index > 0 {
-                f.write_char(',')?;
-            }
-            f.write_str("{\"path\":")?;
-            string(f, &group.path)?;
-            write!(f, ",\"instance_count\":{},", group.instance_count)?;
-            watts(f, group.total)?;
-            f.write_char('}')?;
-        }
-        f.write_str("],\"top\":[")?;
-        for (index, entry) in self.top.iter().enumerate() {
-            if index > 0 {
-                f.write_char(',')?;
-            }
-            write!(f, "{{\"rank\":{},\"instance\":", entry.rank)?;
-            string(f, &entry.instance)?;
-            f.write_char(',')?;
-            watts(
-                f,
-                PowerTotal {
-                    leakage_w: entry.power.leakage_w,
-                    internal_w: entry.power.internal_w,
-                    switching_w: entry.power.switching_w,
-                    total_w: entry.power.total_w(),
-                },
-            )?;
-            f.write_char('}')?;
-        }
-        f.write_str("]}")
+        let json = SummaryJson {
+            schema: SCHEMA,
+            total_count: self.total_count,
+            top_k: self.top_k,
+            truncated: self.truncated,
+            design: self.design,
+            hierarchy: &self.hierarchy,
+            top: self
+                .top
+                .iter()
+                .map(|entry| RankedJson {
+                    rank: entry.rank,
+                    instance: &entry.instance,
+                    power: PowerTotal {
+                        leakage_w: entry.power.leakage_w,
+                        internal_w: entry.power.internal_w,
+                        switching_w: entry.power.switching_w,
+                        total_w: entry.power.total_w(),
+                    },
+                })
+                .collect(),
+        };
+        f.write_str(&serde_json::to_string(&json).map_err(|_| fmt::Error)?)
     }
-}
-
-/// Writes the four power fields of an object.
-fn watts(f: &mut fmt::Formatter<'_>, total: PowerTotal) -> fmt::Result {
-    f.write_str("\"leakage_w\":")?;
-    number(f, total.leakage_w)?;
-    f.write_str(",\"internal_w\":")?;
-    number(f, total.internal_w)?;
-    f.write_str(",\"switching_w\":")?;
-    number(f, total.switching_w)?;
-    f.write_str(",\"total_w\":")?;
-    number(f, total.total_w)
-}
-
-/// Writes a finite number as its shortest round-trip decimal, and any other
-/// value as `null`.
-fn number(f: &mut fmt::Formatter<'_>, value: f64) -> fmt::Result {
-    if value.is_finite() {
-        write!(f, "{value:?}")
-    } else {
-        f.write_str("null")
-    }
-}
-
-/// Writes a string with the escapes RFC 8259 requires.
-fn string(f: &mut fmt::Formatter<'_>, value: &str) -> fmt::Result {
-    f.write_char('"')?;
-    for c in value.chars() {
-        match c {
-            '"' => f.write_str("\\\"")?,
-            '\\' => f.write_str("\\\\")?,
-            '\n' => f.write_str("\\n")?,
-            '\r' => f.write_str("\\r")?,
-            '\t' => f.write_str("\\t")?,
-            '\u{08}' => f.write_str("\\b")?,
-            '\u{0c}' => f.write_str("\\f")?,
-            c if c.is_control() => write!(f, "\\u{:04x}", u32::from(c))?,
-            c => f.write_char(c)?,
-        }
-    }
-    f.write_char('"')
 }
