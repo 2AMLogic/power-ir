@@ -1,24 +1,16 @@
-//! The deck writer, launcher and `.op` parser shared by the differential
+//! The deck writer, `.op` run and parser shared by the DC differential
 //! tests against `ngspice`.
 
 use std::ffi::OsStr;
 use std::fs;
-use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::Path;
 
 use power_ir::pdn::{Model, NodeId, Pad};
 
-/// A deck directory that removes itself when the test is done with it.
-pub struct Scratch {
-    pub dir: PathBuf,
-}
+#[path = "ngspice_launch.rs"]
+pub mod launch;
 
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.dir);
-    }
-}
+use launch::{run_ngspice, Scratch};
 
 /// The SPICE deck of `model`: model node `i` becomes `n{i}`, and the ground
 /// reference is the SPICE node `0` every source returns to.
@@ -106,43 +98,7 @@ pub fn ngspice_output(
     let scratch = Scratch { dir };
     let path = scratch.dir.join("deck.cir");
     fs::write(&path, deck(model)).expect("write the deck");
-    // Resolve relative (including empty) PATH entries against the caller,
-    // before the simulator changes into the scratch directory. Each candidate
-    // is run by its own path: an absolute directory holding a colon cannot be
-    // joined back into a PATH list.
-    let candidates: Vec<PathBuf> = match search_path {
-        Some(search_path) => std::env::split_paths(search_path)
-            .map(|entry| caller.join(entry).join("ngspice"))
-            .collect(),
-        None => vec![PathBuf::from("ngspice")],
-    };
-    // As in a PATH search, a candidate that may not be run is reported only
-    // when no later one runs.
-    let mut denied = None;
-    let output = candidates.iter().find_map(|program| {
-        match Command::new(program)
-            .args(["-b", "-n"])
-            .arg("deck.cir")
-            .current_dir(&scratch.dir)
-            .output()
-        {
-            Ok(output) => Some(output),
-            Err(error) => match error.kind() {
-                ErrorKind::NotFound | ErrorKind::NotADirectory => None,
-                ErrorKind::PermissionDenied => {
-                    denied = Some(error);
-                    None
-                }
-                _ => panic!("{case}: cannot run ngspice: {error}"),
-            },
-        }
-    });
-    let Some(output) = output else {
-        if let Some(error) = denied {
-            panic!("{case}: cannot run ngspice: {error}");
-        }
-        return None;
-    };
+    let output = run_ngspice(case, &scratch.dir, caller, search_path)?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
