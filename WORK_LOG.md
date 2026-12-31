@@ -10,6 +10,13 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-31
+
+- **PR #93**: Serialize the power summary with serde_json
+- **PR #92**: Share the ngspice launcher across PDN differential tests
+- **Issue #83** (closed): Simplify: serialize the power summary with serde_json instead of a hand-written JSON encoder
+- **Issue #90** (closed): Share the ngspice launcher across PDN differential tests
+
 ### 2026-12-29
 
 - **Issue #85** (closed): Parse Liberty pin rise_capacitance and fall_capacitance and add a max-edge load option
