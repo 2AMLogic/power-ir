@@ -1,0 +1,8 @@
+# Retire these pins once Repo Skills covers Loom's staging allowlist, per-run snapshots
+# and verified branch landing (power-ir #59).
+.claude/commands/repo/update-tools.md
+.claude/skills/repo/references/update-tools-landing.md
+.claude/skills/repo/references/update-tools-update.md
+.agents/skills/repo-update-tools/SKILL.md
+.agents/skills/repo/references/update-tools-landing.md
+.agents/skills/repo/references/update-tools-update.md
